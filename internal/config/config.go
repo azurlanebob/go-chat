@@ -1,0 +1,68 @@
+package config
+
+import (
+	"os"
+	"strconv"
+	"strings"
+)
+
+type Config struct {
+	Port               string
+	LogLevel           string
+	AppEnv             string
+	RedisSentinelHosts []string
+	RedisMasterName    string
+	RedisPassword      string
+	TiDBHost           string
+	TiDBPort           string
+	TiDBUser           string
+	TiDBPassword       string
+	TiDBDatabase       string
+	TiDBTLS            bool
+	GeminiAPIKey       string
+	GeminiModel        string
+	MaxTurnsPerRound   int
+}
+
+func Load() Config {
+	maxTurns := 3
+	if v := os.Getenv("MAX_TURNS_PER_ROUND"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 && parsed <= 5 {
+			maxTurns = parsed
+		}
+	}
+
+	var sentinels []string
+	for _, raw := range strings.Split(os.Getenv("REDIS_SENTINEL_HOSTS"), ",") {
+		host := strings.TrimSpace(raw)
+		host = strings.TrimPrefix(host, "tcp://")
+		if host != "" {
+			sentinels = append(sentinels, host)
+		}
+	}
+
+	return Config{
+		Port:               getEnv("PORT", "8083"),
+		LogLevel:           getEnv("LOG_LEVEL", "info"),
+		AppEnv:             getEnv("APP_ENV", "production"),
+		RedisSentinelHosts: sentinels,
+		RedisMasterName:    getEnv("REDIS_MASTER_NAME", "mymaster"),
+		RedisPassword:      os.Getenv("REDIS_PASSWORD"),
+		TiDBHost:           os.Getenv("TIDB_HOST"),
+		TiDBPort:           getEnv("TIDB_PORT", "4000"),
+		TiDBUser:           os.Getenv("TIDB_USER"),
+		TiDBPassword:       os.Getenv("TIDB_PASSWORD"),
+		TiDBDatabase:       getEnv("TIDB_DATABASE", "azurlane"),
+		TiDBTLS:            getEnv("TIDB_TLS", "true") == "true",
+		GeminiAPIKey:       os.Getenv("GEMINI_API_KEY"),
+		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
+		MaxTurnsPerRound:   maxTurns,
+	}
+}
+
+func getEnv(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}

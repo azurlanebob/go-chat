@@ -1,0 +1,281 @@
+package director
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
+)
+
+// SceneDirector orchestrates narrator scene descriptions and sequential multi-NPC replies.
+type SceneDirector struct {
+	repo             repository.MessageRepository
+	cache            repository.HotCache
+	broker           repository.PubSubBroker
+	streamer         LLMStreamer
+	maxTurnsPerRound int
+	logger           *slog.Logger
+
+	mu    sync.RWMutex
+	rooms map[string]domain.RoomContext
+}
+
+func NewSceneDirector(
+	repo repository.MessageRepository,
+	cache repository.HotCache,
+	broker repository.PubSubBroker,
+	streamer LLMStreamer,
+	maxTurns int,
+	logger *slog.Logger,
+) *SceneDirector {
+	if maxTurns <= 0 {
+		maxTurns = 3
+	}
+	return &SceneDirector{
+		repo:             repo,
+		cache:            cache,
+		broker:           broker,
+		streamer:         streamer,
+		maxTurnsPerRound: maxTurns,
+		logger:           logger,
+		rooms:            make(map[string]domain.RoomContext),
+	}
+}
+
+// GetOrDefaultRoom returns the active scene and NPC roster for a room.
+func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
+	d.mu.RLock()
+	rc, ok := d.rooms[roomID]
+	d.mu.RUnlock()
+	if ok {
+		return rc
+	}
+
+	defaultRoom := domain.RoomContext{
+		RoomID: roomID,
+		Scene: domain.SceneSnapshot{
+			Location:   "港邊酒館",
+			Weather:    "晴朗微風",
+			TimeOfDay:  "黃昏",
+			Atmosphere: "溫暖熱鬧",
+		},
+		NPCs: []domain.NPC{
+			{
+				ID:            "npc-innkeeper",
+				Name:          "老闆娘・艾琳",
+				PersonaPrompt: "熱情爽朗的港邊酒館老闆娘，總會關心旅人冷暖並提供熱湯。",
+				SpeakingStyle: "親切自然、偶爾帶點打趣",
+			},
+			{
+				ID:            "npc-knight",
+				Name:          "流浪劍士・雷恩",
+				PersonaPrompt: "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
+				SpeakingStyle: "簡短沉穩、略帶防備",
+			},
+		},
+	}
+
+	d.mu.Lock()
+	d.rooms[roomID] = defaultRoom
+	d.mu.Unlock()
+	return defaultRoom
+}
+
+// UpdateScene mutates room scene state (location/weather/time/atmosphere), broadcasts scene.updated,
+// and triggers a narrator description + NPC reactions.
+func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next domain.SceneSnapshot) ([]domain.Message, error) {
+	rc := d.GetOrDefaultRoom(roomID)
+	if next.Location != "" {
+		rc.Scene.Location = next.Location
+	}
+	if next.Weather != "" {
+		rc.Scene.Weather = next.Weather
+	}
+	if next.TimeOfDay != "" {
+		rc.Scene.TimeOfDay = next.TimeOfDay
+	}
+	if next.Atmosphere != "" {
+		rc.Scene.Atmosphere = next.Atmosphere
+	}
+
+	d.mu.Lock()
+	d.rooms[roomID] = rc
+	d.mu.Unlock()
+
+	sceneCopy := rc.Scene
+	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+		Type:      "scene.updated",
+		RoomID:    roomID,
+		Scene:     &sceneCopy,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+
+	return d.RunRound(ctx, rc, true, "場景環境變化")
+}
+
+// HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
+func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID, senderName, content string) ([]domain.Message, error) {
+	rc := d.GetOrDefaultRoom(roomID)
+	if senderID == "" {
+		senderID = "player-1"
+	}
+	if senderName == "" {
+		senderName = "旅人"
+	}
+
+	sceneCopy := rc.Scene
+	userMsg := domain.Message{
+		ID:            domain.NewULID(),
+		RoomID:        roomID,
+		SenderType:    domain.SenderUser,
+		SenderID:      senderID,
+		SenderName:    domain.StrPtr(senderName),
+		Content:       content,
+		SceneSnapshot: &sceneCopy,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+
+	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
+		return nil, err
+	}
+	if d.cache != nil {
+		_ = d.cache.InvalidateRoom(ctx, roomID)
+	}
+	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+		Type:       "message.created",
+		RoomID:     roomID,
+		MessageID:  userMsg.ID,
+		SenderType: userMsg.SenderType,
+		SenderID:   userMsg.SenderID,
+		SenderName: senderName,
+		Content:    userMsg.Content,
+		Scene:      &sceneCopy,
+		CreatedAt:  userMsg.CreatedAt,
+	})
+
+	return d.RunRound(ctx, rc, false, "玩家發言")
+}
+
+// RunRound plans and executes sequential narrator + multi-NPC turns capped by maxTurnsPerRound.
+func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, includeNarrator bool, reason string) ([]domain.Message, error) {
+	turns := d.planTurns(rc, includeNarrator)
+
+	// Load short-term context (newest 20 messages, reversed into chronological order)
+	recentDesc, err := d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+	if err != nil {
+		return nil, err
+	}
+	history := reverseMessages(recentDesc)
+
+	generated := make([]domain.Message, 0, len(turns))
+	for _, turn := range turns {
+		msgID := domain.NewULID()
+		sceneCopy := rc.Scene
+
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:       "message.stream.start",
+			RoomID:     rc.RoomID,
+			MessageID:  msgID,
+			SenderType: turn.SenderType,
+			SenderID:   turn.SenderID,
+			SenderName: turn.SenderName,
+			Scene:      &sceneCopy,
+		})
+
+		fullContent, err := d.streamer.StreamTurn(ctx, rc, history, turn, reason, func(chunk string) error {
+			return d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+				Type:       "message.stream.delta",
+				RoomID:     rc.RoomID,
+				MessageID:  msgID,
+				SenderType: turn.SenderType,
+				SenderID:   turn.SenderID,
+				SenderName: turn.SenderName,
+				Chunk:      chunk,
+			})
+		})
+		if err != nil {
+			if d.logger != nil {
+				d.logger.Error("director.stream_turn_failed", "room_id", rc.RoomID, "speaker", turn.SenderID, "error", err.Error())
+			}
+			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+				Type:      "message.stream.error",
+				RoomID:    rc.RoomID,
+				MessageID: msgID,
+				Error:     err.Error(),
+			})
+			return generated, err
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		completed := domain.Message{
+			ID:            msgID,
+			RoomID:        rc.RoomID,
+			SenderType:    turn.SenderType,
+			SenderID:      turn.SenderID,
+			SenderName:    domain.StrPtr(turn.SenderName),
+			Content:       fullContent,
+			SceneSnapshot: &sceneCopy,
+			CreatedAt:     now,
+		}
+
+		if err := d.repo.SaveMessage(ctx, completed); err != nil {
+			return generated, err
+		}
+		if d.cache != nil {
+			_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
+		}
+
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:       "message.stream.end",
+			RoomID:     rc.RoomID,
+			MessageID:  completed.ID,
+			SenderType: completed.SenderType,
+			SenderID:   completed.SenderID,
+			SenderName: turn.SenderName,
+			Content:    completed.Content,
+			Scene:      &sceneCopy,
+			CreatedAt:  completed.CreatedAt,
+		})
+
+		// Feed completed message into history so the next NPC reacts naturally to what was just said
+		history = append(history, completed)
+		generated = append(generated, completed)
+	}
+
+	return generated, nil
+}
+
+func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) []TurnSpec {
+	turns := make([]TurnSpec, 0, d.maxTurnsPerRound)
+	if includeNarrator {
+		turns = append(turns, TurnSpec{
+			SenderType: domain.SenderNarrator,
+			SenderID:   "narrator",
+			SenderName: "場景旁白",
+		})
+	}
+	for i := range rc.NPCs {
+		if len(turns) >= d.maxTurnsPerRound {
+			break
+		}
+		npc := rc.NPCs[i]
+		turns = append(turns, TurnSpec{
+			SenderType: domain.SenderNPC,
+			SenderID:   npc.ID,
+			SenderName: npc.Name,
+			NPC:        &npc,
+		})
+	}
+	return turns
+}
+
+func reverseMessages(in []domain.Message) []domain.Message {
+	out := make([]domain.Message, len(in))
+	for i := range in {
+		out[len(in)-1-i] = in[i]
+	}
+	return out
+}

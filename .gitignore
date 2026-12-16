@@ -1,0 +1,14 @@
+# Secrets Guardrail (Public Repo)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Build & Local Dev Artifacts
+tmp/
+bin/
+coverage.out
+.DS_Store
+.idea/
+.vscode/

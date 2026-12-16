@@ -1,0 +1,205 @@
+package director
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+// TurnSpec describes a single planned speaker turn (either scene narrator or an NPC).
+type TurnSpec struct {
+	SenderType domain.SenderType
+	SenderID   string
+	SenderName string
+	NPC        *domain.NPC
+}
+
+// LLMStreamer isolates third-party LLM streaming providers behind an interface.
+type LLMStreamer interface {
+	StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error)
+}
+
+// GeminiStreamer calls the Gemini Streaming REST API (SSE) with context cancellation.
+type GeminiStreamer struct {
+	apiKey     string
+	model      string
+	httpClient *http.Client
+}
+
+func NewGeminiStreamer(apiKey, model string) *GeminiStreamer {
+	return &GeminiStreamer{
+		apiKey: apiKey,
+		model:  model,
+		httpClient: &http.Client{
+			Timeout: 60 * time.Second,
+		},
+	}
+}
+
+func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
+	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
+	userPrompt := buildHistoryPrompt(history)
+
+	payload := map[string]any{
+		"system_instruction": map[string]any{
+			"parts": []map[string]string{{"text": systemPrompt}},
+		},
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": []map[string]string{{"text": userPrompt}},
+			},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s", g.model, g.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("gemini stream request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("gemini returned status %d", resp.StatusCode)
+	}
+
+	var full strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		var chunkResp struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+					} `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunkResp); err != nil {
+			continue
+		}
+		for _, c := range chunkResp.Candidates {
+			for _, p := range c.Content.Parts {
+				if p.Text == "" {
+					continue
+				}
+				full.WriteString(p.Text)
+				if err := onChunk(p.Text); err != nil {
+					return full.String(), err
+				}
+			}
+		}
+	}
+	return full.String(), scanner.Err()
+}
+
+func buildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
+	sceneDesc := fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
+		room.Scene.Location, room.Scene.Weather, room.Scene.TimeOfDay, room.Scene.Atmosphere)
+
+	if turn.SenderType == domain.SenderNarrator {
+		return fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境與氛圍變化（%s 觸發事件：%s）。不要替任何角色說話。", sceneDesc, triggerReason)
+	}
+
+	return fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s。請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。",
+		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc)
+}
+
+func buildHistoryPrompt(history []domain.Message) string {
+	var sb strings.Builder
+	sb.WriteString("最近對話紀錄：\n")
+	for _, m := range history {
+		name := m.SenderID
+		if m.SenderName != nil && *m.SenderName != "" {
+			name = *m.SenderName
+		}
+		sb.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, name, m.Content))
+	}
+	return sb.String()
+}
+
+// StubStreamer provides deterministic multi-NPC + narrator streaming when GEMINI_API_KEY is unset.
+type StubStreamer struct {
+	ChunkDelay time.Duration
+}
+
+func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
+	var text string
+	switch turn.SenderType {
+	case domain.SenderNarrator:
+		text = fmt.Sprintf("一陣微風拂過%s，%s的空氣讓周圍更顯得%s。",
+			fallbackStr(room.Scene.Location, "港邊酒館"),
+			fallbackStr(room.Scene.Weather, "微涼"),
+			fallbackStr(room.Scene.Atmosphere, "靜謐"))
+	default:
+		lastLine := ""
+		if len(history) > 0 {
+			lastLine = history[len(history)-1].Content
+		}
+		text = fmt.Sprintf("（%s看了看%s的天色）%s——剛才提到「%s」，看來今晚不會太無聊呢。",
+			turn.SenderName,
+			fallbackStr(room.Scene.Weather, "轉涼"),
+			fallbackStr(turn.NPC.SpeakingStyle, "語氣從容"),
+			truncateRunes(lastLine, 24))
+	}
+
+	runes := []rune(text)
+	step := 6
+	for i := 0; i < len(runes); i += step {
+		select {
+		case <-ctx.Done():
+			return string(runes[:i]), ctx.Err()
+		default:
+		}
+		end := i + step
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if err := onChunk(string(runes[i:end])); err != nil {
+			return string(runes[:i]), err
+		}
+		if s.ChunkDelay > 0 {
+			time.Sleep(s.ChunkDelay)
+		}
+	}
+	return text, nil
+}
+
+func fallbackStr(v, fb string) string {
+	if strings.TrimSpace(v) == "" {
+		return fb
+	}
+	return v
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
