@@ -3,7 +3,9 @@ package repository
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
@@ -57,7 +59,7 @@ func (r *MemoryMessageRepository) SaveCharacterVisibility(_ context.Context, cha
 		char.BirthStarYear = char.StartingStarTime.Year - char.Age
 		char.BirthStarTimestamp = char.StartingStarTime.ToTimestamp() - int64(char.Age)*domain.MinutesPerYear
 	}
-	r.characters[char.ID] = char
+	r.characters[char.ID] = *char.Clone()
 	return nil
 }
 
@@ -71,8 +73,24 @@ func (r *MemoryMessageRepository) GetCharacterVisibility(_ context.Context, char
 	if !ok {
 		return nil, nil
 	}
-	copyChar := c
-	return &copyChar, nil
+	return c.Clone(), nil
+}
+
+func (r *MemoryMessageRepository) UpdateCharacterCard(_ context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error {
+	if characterID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	existing := r.characters[characterID]
+	existing.ID = characterID
+	if name != "" {
+		existing.Name = name
+	}
+	existing.VisibilityProfile = vis.Clone()
+	existing.IdentityCard = card.Clone()
+	r.characters[characterID] = existing
+	return nil
 }
 
 func (r *MemoryMessageRepository) AdvanceCharacterStarTime(_ context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error) {
@@ -103,23 +121,53 @@ func (r *MemoryMessageRepository) AppendCharacterStoryFact(_ context.Context, ch
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	norm := starTime.Normalize()
+	nowIso := time.Now().UTC().Format(time.RFC3339)
+
 	c, ok := r.characters[characterID]
 	isConflict := false
 	if ok && field == "name" {
 		if c.Name != "" && c.Name != "無名旅人" && c.Name != value {
 			isConflict = true
-		} else {
+			for i := range c.IdentityCard.Names {
+				if c.IdentityCard.Names[i].Status == domain.CardStatusConfirmed {
+					c.IdentityCard.Names[i].Status = domain.CardStatusSuspected
+				}
+			}
+		} else if c.Name == "" || c.Name == "無名旅人" {
 			c.Name = value
-			r.characters[characterID] = c
 		}
+		status := domain.CardStatusConfirmed
+		if suspected || isConflict {
+			status = domain.CardStatusSuspected
+		}
+		if !hasMemEntry(c.IdentityCard.Names, value) {
+			c.IdentityCard.Names = append(c.IdentityCard.Names, domain.CardEntry{
+				Value:            value,
+				Status:           status,
+				RecordedAt:       nowIso,
+				RecordedStarTime: &norm,
+				Note:             "故事中自報姓名",
+			})
+		}
+		r.characters[characterID] = c
 	}
 	r.storyFacts[characterID] = append(r.storyFacts[characterID], memoryStoryFact{
 		Field:     field,
 		Value:     value,
-		StarTime:  starTime.Normalize(),
+		StarTime:  norm,
 		Suspected: suspected || isConflict,
 	})
 	return nil
+}
+
+func hasMemEntry(list domain.CardEntryList, val string) bool {
+	for _, e := range list {
+		if strings.EqualFold(e.Value, val) && e.Status != domain.CardStatusHistorical {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *MemoryMessageRepository) SaveNPCKnowledge(_ context.Context, fact domain.NPCKnowledgeFact) error {

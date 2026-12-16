@@ -13,10 +13,11 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
-// CharacterKnowledgeRepository retrieves a character's public appearance, timeline state,
-// per-NPC isolated knowledge, and causality-filtered room traces.
+// CharacterKnowledgeRepository retrieves and persists a character's public appearance, identity card,
+// timeline state, per-NPC isolated knowledge, and causality-filtered room traces.
 type CharacterKnowledgeRepository interface {
 	GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error)
+	UpdateCharacterCard(ctx context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error
 	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error)
 	SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error
 	AdvanceCharacterStarTime(ctx context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error)

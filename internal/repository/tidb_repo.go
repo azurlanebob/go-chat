@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
@@ -203,6 +204,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		name               string
 		appearanceTemplate string
 		visJSON            []byte
+		cardJSON           []byte
 		startJSON          []byte
 		currJSON           []byte
 		currTs             int64
@@ -211,13 +213,13 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		age                int
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, name, COALESCE(appearance_template, 'ordinary'), visibility_profile,
+		SELECT id, name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
 		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &name, &appearanceTemplate, &visJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	`, characterID).Scan(&id, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -228,6 +230,10 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	var vis domain.VisibilityProfile
 	if len(visJSON) > 0 {
 		_ = json.Unmarshal(visJSON, &vis)
+	}
+	var card domain.IdentityCard
+	if len(cardJSON) > 0 {
+		_ = json.Unmarshal(cardJSON, &card)
 	}
 	startTime := domain.DefaultStarTime()
 	if len(startJSON) > 0 {
@@ -254,7 +260,29 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		CurrentStarTime:      &currTime,
 		CurrentStarTimestamp: currTs,
 		VisibilityProfile:    vis,
+		IdentityCard:         card,
 	}, nil
+}
+
+func (r *TiDBMessageRepository) UpdateCharacterCard(ctx context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error {
+	if characterID == "" {
+		return nil
+	}
+	visBytes, err := json.Marshal(vis)
+	if err != nil {
+		return fmt.Errorf("marshal visibility_profile: %w", err)
+	}
+	cardBytes, err := json.Marshal(card)
+	if err != nil {
+		return fmt.Errorf("marshal identity_card: %w", err)
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE player_characters
+		SET name = ?, visibility_profile = ?, identity_card = ?, updated_at = ?
+		WHERE id = ?
+	`, name, visBytes, cardBytes, time.Now().UTC(), characterID)
+	return err
 }
 
 func (r *TiDBMessageRepository) AdvanceCharacterStarTime(ctx context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error) {
@@ -296,10 +324,10 @@ func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, ch
 		return nil
 	}
 	var (
-		name      string
-		cardJSON  []byte
-		suspJSON  []byte
-		histJSON  []byte
+		name     string
+		cardJSON []byte
+		suspJSON []byte
+		histJSON []byte
 	)
 	err := r.db.QueryRowContext(ctx, `
 		SELECT name, identity_card, suspected_fields, card_history
@@ -309,7 +337,7 @@ func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, ch
 		return err
 	}
 
-	card := map[string]any{}
+	var card domain.IdentityCard
 	if len(cardJSON) > 0 {
 		_ = json.Unmarshal(cardJSON, &card)
 	}
@@ -322,24 +350,77 @@ func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, ch
 		_ = json.Unmarshal(histJSON, &history)
 	}
 
+	norm := starTime.Normalize()
+	nowIso := time.Now().UTC().Format(time.RFC3339)
+
 	isConflict := false
 	if field == "name" {
 		if name != "" && name != "無名旅人" && name != value {
 			isConflict = true
-		} else {
+			for i := range card.Names {
+				if card.Names[i].Status == domain.CardStatusConfirmed {
+					card.Names[i].Status = domain.CardStatusSuspected
+				}
+			}
+		} else if name == "" || name == "無名旅人" {
 			name = value
 		}
-		titles := toStringSlice(card["titles"])
-		if !containsStr(titles, value) {
-			titles = append(titles, value)
+		status := domain.CardStatusConfirmed
+		if suspected || isConflict {
+			status = domain.CardStatusSuspected
 		}
-		card["titles"] = titles
+		if !hasEntryVal(card.Names, value) {
+			card.Names = append(card.Names, domain.CardEntry{
+				Value:            value,
+				Status:           status,
+				RecordedAt:       nowIso,
+				RecordedStarTime: &norm,
+				Note:             "故事中自報姓名",
+			})
+		}
+		if !hasEntryVal(card.Titles, value) {
+			card.Titles = append(card.Titles, domain.CardEntry{
+				Value:            value,
+				Status:           status,
+				RecordedAt:       nowIso,
+				RecordedStarTime: &norm,
+				Note:             "自報稱呼",
+			})
+		}
 	} else {
-		list := toStringSlice(card[field])
-		if !containsStr(list, value) {
-			list = append(list, value)
+		status := domain.CardStatusConfirmed
+		if suspected {
+			status = domain.CardStatusSuspected
 		}
-		card[field] = list
+		entry := domain.CardEntry{
+			Value:            value,
+			Status:           status,
+			RecordedAt:       nowIso,
+			RecordedStarTime: &norm,
+			Note:             "故事對話紀錄",
+		}
+		switch field {
+		case "origins":
+			if !hasEntryVal(card.Origins, value) {
+				card.Origins = append(card.Origins, entry)
+			}
+		case "titles":
+			if !hasEntryVal(card.Titles, value) {
+				card.Titles = append(card.Titles, entry)
+			}
+		case "skills":
+			if !hasEntryVal(card.Skills, value) {
+				card.Skills = append(card.Skills, entry)
+			}
+		case "passives":
+			if !hasEntryVal(card.Passives, value) {
+				card.Passives = append(card.Passives, entry)
+			}
+		case "items":
+			if !hasEntryVal(card.Items, value) {
+				card.Items = append(card.Items, entry)
+			}
+		}
 	}
 
 	finalSuspected := suspected || isConflict
@@ -349,7 +430,6 @@ func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, ch
 		}
 	}
 
-	norm := starTime.Normalize()
 	history = append(history, map[string]any{
 		"id":             domain.NewULID(),
 		"field":          field,
@@ -376,6 +456,10 @@ func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domai
 	if fact.ID == "" {
 		fact.ID = domain.NewULID()
 	}
+	learnedAt, err := time.Parse(time.RFC3339Nano, fact.LearnedAt)
+	if err != nil {
+		learnedAt = time.Now().UTC()
+	}
 	var starJSON []byte
 	starTs := fact.LearnedStarTimestamp
 	if fact.LearnedStarTime != nil {
@@ -386,19 +470,23 @@ func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domai
 		}
 	}
 	now := time.Now().UTC()
+	var actorID any
+	if fact.SourceActorID != "" {
+		actorID = fact.SourceActorID
+	}
 	var roomID any
 	if fact.RoomID != "" {
 		roomID = fact.RoomID
 	}
 
-	_, err := r.db.ExecContext(ctx, `
+	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO npc_character_knowledge (
 			id, npc_id, target_character_id, fact_category, fact_content,
-			source_type, source_actor_name, room_id, learned_at,
+			source_type, source_actor_id, source_actor_name, room_id, learned_at,
 			learned_star_time, learned_star_timestamp, is_suspected, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, fact.ID, fact.NPCID, fact.TargetCharID, fact.FactCategory, fact.FactContent,
-		fact.SourceType, fact.SourceActorName, roomID, now,
+		fact.SourceType, actorID, fact.SourceActorName, roomID, learnedAt,
 		nullableBytes(starJSON), starTs, fact.IsSuspected, now, now)
 	return err
 }
@@ -414,7 +502,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 	)
 	if asOfStarTimestamp > 0 {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
 			FROM npc_character_knowledge
 			WHERE npc_id = ? AND target_character_id = ? AND (learned_star_timestamp = 0 OR learned_star_timestamp <= ?)
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
@@ -422,7 +510,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 		`, npcID, targetCharacterID, asOfStarTimestamp)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
 			FROM npc_character_knowledge
 			WHERE npc_id = ? AND target_character_id = ?
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
@@ -448,6 +536,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 			&f.FactCategory,
 			&f.FactContent,
 			&f.SourceType,
+			&f.SourceActorID,
 			&f.SourceActorName,
 			&f.RoomID,
 			&learnedAt,
@@ -569,21 +658,13 @@ func nullableBytes(b []byte) any {
 	return b
 }
 
-func toStringSlice(raw any) []string {
-	arr, ok := raw.([]any)
-	if !ok {
-		if strArr, ok2 := raw.([]string); ok2 {
-			return strArr
-		}
-		return nil
-	}
-	out := make([]string, 0, len(arr))
-	for _, item := range arr {
-		if s, ok := item.(string); ok && s != "" {
-			out = append(out, s)
+func hasEntryVal(list domain.CardEntryList, val string) bool {
+	for _, e := range list {
+		if strings.EqualFold(e.Value, val) && e.Status != domain.CardStatusHistorical {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
 func containsStr(slice []string, target string) bool {

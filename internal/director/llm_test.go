@@ -141,7 +141,7 @@ func TestBuildSystemPromptIsolatesNameAgeAndUsesStarCalendar(t *testing.T) {
 			Race:             "人類",
 			BodyType:         "高大結實",
 			AppearanceNotes:  "斗篷邊緣有些微焦痕",
-			VisibleEquipment: []string{"略微生鏽的鐵錘"},
+			VisibleEquipment: domain.CardEntryList{{Value: "略微生鏽的鐵錘", Status: domain.CardStatusConfirmed}},
 		},
 	}
 
@@ -155,6 +155,14 @@ func TestBuildSystemPromptIsolatesNameAgeAndUsesStarCalendar(t *testing.T) {
 			Name:          "老闆娘・艾琳",
 			PersonaPrompt: "熱情爽朗的老闆娘",
 			SpeakingStyle: "親切自然",
+			LifeGoal:      "把酒館經營成港邊最溫暖的避風港",
+			PersonalityProfile: &domain.NPCPersonalityProfile{
+				SuspicionLevel: 40,
+				Directness:     65,
+				Warmth:         90,
+				Curiosity:      75,
+				Traits:         []string{"世故圓融"},
+			},
 		},
 		Speaker: speaker,
 		KnownFacts: []domain.NPCKnowledgeFact{
@@ -171,7 +179,8 @@ func TestBuildSystemPromptIsolatesNameAgeAndUsesStarCalendar(t *testing.T) {
 	for _, want := range []string{
 		"星歷 1100 年 3 月 15 日 18:30（春） · 奧瑞恩曆 100 年",
 		"人類", "高大結實", "略微生鏽的鐵錘", "會用微弱聖光與打鐵",
-		"星歷 1100 年 2 月 10 日 14:00", "認知與時間隔離鐵則",
+		"玩家轉述", "吟遊詩人・洛克", "星歷 1100 年 2 月 10 日 14:00",
+		"認知與時間隔離鐵則", "人生目標", "世故圓融",
 	} {
 		if !strings.Contains(innkeeperPrompt, want) {
 			t.Fatalf("expected innkeeper prompt to contain %q, got:\n%s", want, innkeeperPrompt)
@@ -202,8 +211,14 @@ func TestBuildSystemPromptIsolatesNameAgeAndUsesStarCalendar(t *testing.T) {
 	if !strings.Contains(knightPrompt, "略微生鏽的鐵錘") {
 		t.Fatalf("expected knight prompt to contain public visible equipment, got:\n%s", knightPrompt)
 	}
-	if strings.Contains(knightPrompt, "會用微弱聖光與打鐵") || strings.Contains(knightPrompt, "secret-name-卡爾") {
-		t.Fatalf("knight prompt leaked private knowledge or name:\n%s", knightPrompt)
+	if strings.Contains(knightPrompt, "secret-name-卡爾") || strings.Contains(knightPrompt, "卡爾") {
+		t.Fatalf("knight prompt leaked unrevealed character name:\n%s", knightPrompt)
+	}
+	if strings.Contains(knightPrompt, "會用微弱聖光與打鐵") {
+		t.Fatalf("knight prompt leaked innkeeper-only knowledge:\n%s", knightPrompt)
+	}
+	if !strings.Contains(knightPrompt, "尚未得知該角色任何姓名") {
+		t.Fatalf("expected knight prompt to state zero private knowledge, got:\n%s", knightPrompt)
 	}
 }
 

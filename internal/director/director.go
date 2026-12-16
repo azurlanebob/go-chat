@@ -22,24 +22,27 @@ type pendingTimeTurn struct {
 	SenderID     string
 	SenderName   string
 	Speaker      *domain.PlayerCharacterContext
+	UserMsg      domain.Message
 	OriginalText string
 	Confirmation domain.TimeAdvanceConfirmation
 }
 
 // SceneDirector orchestrates narrator scene descriptions, Star Calendar timeline progression,
-// causality isolation, and sequential multi-NPC replies.
+// causality isolation, sequential multi-NPC replies, and async story-driven character extraction.
 type SceneDirector struct {
 	repo             repository.MessageRepository
 	knowledgeRepo    repository.CharacterKnowledgeRepository
 	cache            repository.HotCache
 	broker           repository.PubSubBroker
 	streamer         LLMStreamer
+	completer        LLMCompleter
 	maxTurnsPerRound int
 	logger           *slog.Logger
 
 	mu      sync.RWMutex
 	rooms   map[string]domain.RoomContext
 	pending map[string]pendingTimeTurn
+	bgWg    sync.WaitGroup
 }
 
 func NewSceneDirector(
@@ -57,17 +60,32 @@ func NewSceneDirector(
 	if kr, ok := repo.(repository.CharacterKnowledgeRepository); ok {
 		knowledgeRepo = kr
 	}
+	var completer LLMCompleter
+	if c, ok := streamer.(LLMCompleter); ok {
+		completer = c
+	}
 	return &SceneDirector{
 		repo:             repo,
 		knowledgeRepo:    knowledgeRepo,
 		cache:            cache,
 		broker:           broker,
 		streamer:         streamer,
+		completer:        completer,
 		maxTurnsPerRound: maxTurns,
 		logger:           logger,
 		rooms:            make(map[string]domain.RoomContext),
 		pending:          make(map[string]pendingTimeTurn),
 	}
+}
+
+// SetCompleter overrides the non-streaming LLM completer used for background character extraction.
+func (d *SceneDirector) SetCompleter(c LLMCompleter) {
+	d.completer = c
+}
+
+// WaitBackgroundTasks blocks until all asynchronous extraction goroutines finish (primarily for tests).
+func (d *SceneDirector) WaitBackgroundTasks() {
+	d.bgWg.Wait()
 }
 
 // LLMStatus returns the active LLM provider and fallback chain health snapshot, if supported.
@@ -117,12 +135,28 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 				Name:          "老闆娘・艾琳",
 				PersonaPrompt: "熱情爽朗的港邊酒館老闆娘，總會關心旅人冷暖並提供熱湯。",
 				SpeakingStyle: "親切自然、偶爾帶點打趣",
+				LifeGoal:      "把星錨酒館經營成港邊最溫暖的旅人避風港，收集各地冒險故事與食譜",
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 40,
+					Directness:     65,
+					Warmth:         90,
+					Curiosity:      75,
+					Traits:         []string{"世故圓融", "熱情好客", "愛聽故事"},
+				},
 			},
 			{
 				ID:            "npc-knight",
 				Name:          "流浪劍士・雷恩",
 				PersonaPrompt: "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
 				SpeakingStyle: "簡短沉穩、略帶防備",
+				LifeGoal:      "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 85,
+					Directness:     75,
+					Warmth:         35,
+					Curiosity:      55,
+					Traits:         []string{"高度戒備", "觀察入微", "重諾守信"},
+				},
 			},
 		},
 	}
@@ -131,6 +165,13 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	d.rooms[roomID] = defaultRoom
 	d.mu.Unlock()
 	return defaultRoom
+}
+
+// SetRoomContext updates a room's NPCs and scene (useful for rooms with custom NPC personalities).
+func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
+	d.mu.Lock()
+	d.rooms[rc.RoomID] = rc
+	d.mu.Unlock()
 }
 
 // SyncCharacterTimeline binds the room's displayed Star Calendar clock to the active character's timeline
@@ -232,7 +273,7 @@ func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID,
 }
 
 // HandleUserMessageWithCharacter handles Star Calendar time intent, cognitive isolation,
-// self-disclosure extraction, causality filtering, and multi-NPC responses.
+// async background semantic extraction, causality filtering, and multi-NPC responses.
 func (d *SceneDirector) HandleUserMessageWithCharacter(
 	ctx context.Context,
 	roomID, senderID, senderName, characterID string,
@@ -252,7 +293,7 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		senderID = "player-1"
 	}
 	if senderName == "" {
-		senderName = "無名旅人"
+		senderName = defaultNamelessActor
 	}
 
 	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
@@ -311,6 +352,7 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 			SenderID:     senderID,
 			SenderName:   senderName,
 			Speaker:      speaker,
+			UserMsg:      userMsg,
 			OriginalText: content,
 			Confirmation: confirm,
 		}
@@ -359,8 +401,10 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		})
 	}
 
-	// Extract explicit self-disclosures (e.g. name or age) and persist with Star Calendar timestamp
-	d.recordSelfDisclosures(ctx, rc, speaker, senderName, content, activeStarTime)
+	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
+	if d.completer == nil {
+		d.recordSelfDisclosures(ctx, rc, speaker, senderName, content, activeStarTime)
+	}
 
 	sceneCopy := rc.Scene
 	userMsg := domain.Message{
@@ -395,7 +439,29 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		CreatedAt:   userMsg.CreatedAt,
 	})
 
+	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
+
 	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, triggerReason, speaker)
+}
+
+func (d *SceneDirector) scheduleBackgroundExtraction(
+	ctx context.Context,
+	rc domain.RoomContext,
+	userMsg domain.Message,
+	speaker *domain.PlayerCharacterContext,
+) {
+	if d.completer == nil || d.knowledgeRepo == nil || speaker == nil || speaker.ID == "" || ShouldSkipExtraction(userMsg.Content) {
+		return
+	}
+	extractCtx := context.WithoutCancel(ctx)
+	speakerCopy := speaker.Clone()
+	d.bgWg.Add(1)
+	go func() {
+		defer d.bgWg.Done()
+		timeoutCtx, cancel := context.WithTimeout(extractCtx, 20*time.Second)
+		defer cancel()
+		d.runBackgroundExtraction(timeoutCtx, rc, userMsg, speakerCopy)
+	}()
 }
 
 // ConfirmTimeAdvance resolves a paused fuzzy-time confirmation, advances the Star Calendar,
@@ -449,7 +515,11 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		_ = d.knowledgeRepo.SaveRoomScene(ctx, roomID, rc.Scene)
 	}
 
-	d.recordSelfDisclosures(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen)
+	if d.completer == nil {
+		d.recordSelfDisclosures(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen)
+	} else {
+		d.scheduleBackgroundExtraction(ctx, rc, pending.UserMsg, speaker)
+	}
 
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
@@ -526,7 +596,7 @@ func (d *SceneDirector) recordSelfDisclosures(
 
 	for _, disc := range disclosures {
 		suspected := false
-		if disc.Field == "name" && speaker.Name != "" && speaker.Name != "無名旅人" && speaker.Name != disc.CardValue {
+		if disc.Field == "name" && speaker.Name != "" && speaker.Name != defaultNamelessActor && speaker.Name != disc.CardValue {
 			suspected = true
 		}
 		_ = d.knowledgeRepo.AppendCharacterStoryFact(ctx, speaker.ID, disc.Field, disc.CardValue, norm, suspected)
@@ -538,7 +608,7 @@ func (d *SceneDirector) recordSelfDisclosures(
 				FactCategory:         disc.FactCategory,
 				FactContent:          disc.FactContent,
 				SourceType:           "self_disclosed",
-				SourceActorName:      fallbackStr(senderName, "無名旅人"),
+				SourceActorName:      fallbackStr(senderName, defaultNamelessActor),
 				RoomID:               rc.RoomID,
 				LearnedAt:            time.Now().UTC().Format(time.RFC3339),
 				LearnedStarTime:      &norm,
@@ -559,6 +629,114 @@ func calendarForScene(sc domain.SceneSnapshot) domain.CalendarConfig {
 	return cals["orion"]
 }
 
+func (d *SceneDirector) runBackgroundExtraction(
+	ctx context.Context,
+	rc domain.RoomContext,
+	userMsg domain.Message,
+	speaker *domain.PlayerCharacterContext,
+) {
+	ctx, span := directorTracer.Start(ctx, "director.extract_character_state", trace.WithSpanKind(trace.SpanKindInternal))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("chat.room_id", rc.RoomID),
+		attribute.String("chat.character_id", speaker.ID),
+	)
+
+	// Reload freshest character state so concurrent messages don't clobber card entries
+	if loaded, err := d.knowledgeRepo.GetCharacterVisibility(ctx, speaker.ID); err == nil && loaded != nil {
+		speaker = loaded
+	}
+
+	var asOfStarTs int64
+	if rc.Scene.StarTimestamp > 0 {
+		asOfStarTs = rc.Scene.StarTimestamp
+	} else if speaker.CurrentStarTimestamp > 0 {
+		asOfStarTs = speaker.CurrentStarTimestamp
+	}
+
+	inRoomKnowledge := make(map[string][]domain.NPCKnowledgeFact, len(rc.NPCs))
+	for _, npc := range rc.NPCs {
+		facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, npc.ID, speaker.ID, asOfStarTs)
+		if err == nil {
+			inRoomKnowledge[npc.ID] = facts
+		}
+	}
+
+	var recentDesc []domain.Message
+	var err error
+	if asOfStarTs > 0 {
+		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 8)
+	} else {
+		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 8)
+	}
+	if err != nil {
+		span.RecordError(err)
+		return
+	}
+	history := reverseMessages(recentDesc)
+
+	sysPrompt, userPrompt := BuildExtractionPrompts(speaker, rc, history, userMsg.Content, inRoomKnowledge)
+	rawJSON, err := d.completer.Complete(ctx, sysPrompt, userPrompt)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		if d.logger != nil {
+			d.logger.Warn("director.extraction_llm_failed", "character_id", speaker.ID, "error", err.Error())
+		}
+		return
+	}
+
+	delta, err := ParseExtractionDelta(rawJSON)
+	if err != nil {
+		span.RecordError(err)
+		if d.logger != nil {
+			d.logger.Warn("director.extraction_parse_failed", "character_id", speaker.ID, "error", err.Error())
+		}
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	updated, changes, addedFacts, hasChanges := ApplyExtractionDelta(speaker, delta, rc, userMsg.SenderID, now)
+	if !hasChanges {
+		return
+	}
+
+	if len(changes) > 0 {
+		if err := d.knowledgeRepo.UpdateCharacterCard(ctx, updated.ID, updated.Name, updated.VisibilityProfile, updated.IdentityCard); err != nil {
+			span.RecordError(err)
+			if d.logger != nil {
+				d.logger.Error("director.update_character_card_failed", "character_id", updated.ID, "error", err.Error())
+			}
+			return
+		}
+	}
+
+	persistedFacts := make([]domain.NPCKnowledgeFact, 0, len(addedFacts))
+	for _, fact := range addedFacts {
+		if err := d.knowledgeRepo.SaveNPCKnowledge(ctx, fact); err != nil {
+			if d.logger != nil {
+				d.logger.Warn("director.save_npc_knowledge_failed", "npc_id", fact.NPCID, "character_id", fact.TargetCharID, "error", err.Error())
+			}
+			continue
+		}
+		persistedFacts = append(persistedFacts, fact)
+	}
+
+	visCopy := updated.VisibilityProfile.Clone()
+	cardCopy := updated.IdentityCard.Clone()
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:              "character.card.updated",
+		RoomID:            rc.RoomID,
+		CharacterID:       updated.ID,
+		CharacterName:     updated.Name,
+		VisibilityProfile: &visCopy,
+		IdentityCard:      &cardCopy,
+		Changes:           changes,
+		NPCKnowledgeAdded: persistedFacts,
+		CreatedAt:         now,
+	})
+}
+
 func (d *SceneDirector) resolveSpeakerContext(
 	ctx context.Context,
 	characterID, senderName string,
@@ -574,6 +752,7 @@ func (d *SceneDirector) resolveSpeakerContext(
 			if loaded.Name == "" {
 				loaded.Name = senderName
 			}
+			// Prefer latest client visibility snapshot if provided
 			if clientVisibility != nil {
 				loaded.VisibilityProfile = *clientVisibility
 			}
