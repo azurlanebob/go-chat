@@ -153,16 +153,17 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	}
 
 	var (
-		id      string
-		name    string
-		visJSON []byte
+		id       string
+		name     string
+		visJSON  []byte
+		cardJSON []byte
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, name, visibility_profile
+		SELECT id, name, visibility_profile, identity_card
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &name, &visJSON)
+	`, characterID).Scan(&id, &name, &visJSON, &cardJSON)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -174,12 +175,38 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	if len(visJSON) > 0 {
 		_ = json.Unmarshal(visJSON, &vis)
 	}
+	var card domain.IdentityCard
+	if len(cardJSON) > 0 {
+		_ = json.Unmarshal(cardJSON, &card)
+	}
 
 	return &domain.PlayerCharacterContext{
 		ID:                id,
 		Name:              name,
 		VisibilityProfile: vis,
+		IdentityCard:      card,
 	}, nil
+}
+
+func (r *TiDBMessageRepository) UpdateCharacterCard(ctx context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error {
+	if characterID == "" {
+		return nil
+	}
+	visBytes, err := json.Marshal(vis)
+	if err != nil {
+		return fmt.Errorf("marshal visibility_profile: %w", err)
+	}
+	cardBytes, err := json.Marshal(card)
+	if err != nil {
+		return fmt.Errorf("marshal identity_card: %w", err)
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE player_characters
+		SET name = ?, visibility_profile = ?, identity_card = ?, updated_at = ?
+		WHERE id = ?
+	`, name, visBytes, cardBytes, time.Now().UTC(), characterID)
+	return err
 }
 
 func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error) {
@@ -188,7 +215,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 	}
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, source_actor_name, COALESCE(room_id, ''), learned_at
+		SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name, COALESCE(room_id, ''), learned_at
 		FROM npc_character_knowledge
 		WHERE npc_id = ? AND target_character_id = ?
 		ORDER BY learned_at DESC, id DESC
@@ -212,6 +239,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 			&f.FactCategory,
 			&f.FactContent,
 			&f.SourceType,
+			&f.SourceActorID,
 			&f.SourceActorName,
 			&f.RoomID,
 			&learnedAt,
@@ -222,6 +250,44 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 		facts = append(facts, f)
 	}
 	return facts, rows.Err()
+}
+
+func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error {
+	learnedAt, err := time.Parse(time.RFC3339Nano, fact.LearnedAt)
+	if err != nil {
+		learnedAt = time.Now().UTC()
+	}
+	now := time.Now().UTC()
+
+	var actorID any
+	if fact.SourceActorID != "" {
+		actorID = fact.SourceActorID
+	}
+	var roomID any
+	if fact.RoomID != "" {
+		roomID = fact.RoomID
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO npc_character_knowledge (
+			id, npc_id, target_character_id, fact_category, fact_content,
+			source_type, source_actor_id, source_actor_name, room_id, learned_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		fact.ID,
+		fact.NPCID,
+		fact.TargetCharID,
+		fact.FactCategory,
+		fact.FactContent,
+		fact.SourceType,
+		actorID,
+		fact.SourceActorName,
+		roomID,
+		learnedAt,
+		now,
+		now,
+	)
+	return err
 }
 
 func nullableBytes(b []byte) any {

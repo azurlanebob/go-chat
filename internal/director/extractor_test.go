@@ -1,0 +1,167 @@
+package director_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/azurlanebob/go-chat/internal/director"
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+func TestShouldSkipExtraction(t *testing.T) {
+	skipCases := []string{
+		"",
+		"   ",
+		"早安！",
+		"你好",
+		"嗯嗯",
+		"走吧",
+		"一群人出發了！",
+		"大家一起走吧",
+	}
+	for _, msg := range skipCases {
+		if !director.ShouldSkipExtraction(msg) {
+			t.Errorf("expected ShouldSkipExtraction(%q) = true", msg)
+		}
+	}
+
+	keepCases := []string{
+		"我是聖騎士",
+		"我叫亞瑟",
+		"我有一把符文劍",
+		"對，以前在修道院學過聖光",
+		"我把符文劍送給雷恩了",
+	}
+	for _, msg := range keepCases {
+		if director.ShouldSkipExtraction(msg) {
+			t.Errorf("expected ShouldSkipExtraction(%q) = false", msg)
+		}
+	}
+}
+
+func TestCardEntryUnmarshalBackwardCompatibility(t *testing.T) {
+	raw := `{"race":"人類","visible_equipment":["舊鐵劍",{"value":"符文劍","status":"suspected","recorded_at":"2026-12-16T12:00:00Z","note":"來歷不明"}]}`
+	var vis domain.VisibilityProfile
+	if err := json.Unmarshal([]byte(raw), &vis); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(vis.VisibleEquipment) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(vis.VisibleEquipment))
+	}
+	if vis.VisibleEquipment[0].Value != "舊鐵劍" || vis.VisibleEquipment[0].Status != domain.CardStatusConfirmed {
+		t.Fatalf("unexpected legacy entry: %+v", vis.VisibleEquipment[0])
+	}
+	if vis.VisibleEquipment[1].Value != "符文劍" || vis.VisibleEquipment[1].Status != domain.CardStatusSuspected {
+		t.Fatalf("unexpected structured entry: %+v", vis.VisibleEquipment[1])
+	}
+}
+
+func TestApplyExtractionDeltaAppendOnlyTimestampsSuspectedAndPersonality(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館"},
+		NPCs: []domain.NPC{
+			{
+				ID:   "npc-knight",
+				Name: "流浪劍士・雷恩",
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 85,
+					Directness:     75,
+				},
+			},
+			{
+				ID:   "npc-child",
+				Name: "酒館小女孩・莉莉",
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 10,
+					Directness:     95,
+				},
+			},
+		},
+	}
+
+	char := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000001",
+		Name: "無名旅人",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			AppearanceNotes: "一般長相",
+		},
+		IdentityCard: domain.IdentityCard{
+			Origins: domain.CardEntryList{{Value: "旅人", Status: domain.CardStatusConfirmed, RecordedAt: "2026-12-16T10:00:00Z"}},
+			Titles:  domain.CardEntryList{{Value: "劍士", Status: domain.CardStatusConfirmed, RecordedAt: "2026-12-16T10:05:00Z"}},
+		},
+	}
+
+	// Step 1: Claim first name, gain Rune Sword, and advance from 劍士 to 聖騎士
+	delta1 := &director.ExtractionDelta{
+		ClaimedName: "亞瑟",
+		Additions: []director.ExtractedAddition{
+			{Target: "visible_equipment", Value: "符文劍", Status: "confirmed", Note: "拔出符文劍", FactCategory: "equipment"},
+		},
+		Transitions: []director.ExtractedTransition{
+			{Section: "titles", OldValue: "劍士", NewValue: "聖騎士", Action: "replace", Note: "接受聖殿授勳"},
+		},
+	}
+
+	updated1, changes1, facts1, ok1 := director.ApplyExtractionDelta(char, delta1, room, "user-1", "2026-12-16T12:00:00Z")
+	if !ok1 || len(changes1) == 0 {
+		t.Fatalf("expected changes in step 1")
+	}
+	if updated1.Name != "亞瑟" {
+		t.Fatalf("expected name snapshot to update to 亞瑟, got %q", updated1.Name)
+	}
+	if len(updated1.IdentityCard.Names) != 1 || updated1.IdentityCard.Names[0].Status != domain.CardStatusConfirmed {
+		t.Fatalf("unexpected names: %+v", updated1.IdentityCard.Names)
+	}
+	// Old title 劍士 must NOT be deleted — must remain as historical alongside new 聖騎士
+	if len(updated1.IdentityCard.Titles) != 2 ||
+		updated1.IdentityCard.Titles[0].Value != "劍士" || updated1.IdentityCard.Titles[0].Status != domain.CardStatusHistorical ||
+		updated1.IdentityCard.Titles[1].Value != "聖騎士" || updated1.IdentityCard.Titles[1].Status != domain.CardStatusConfirmed {
+		t.Fatalf("expected append-only title transition, got %+v", updated1.IdentityCard.Titles)
+	}
+	if len(facts1) == 0 {
+		t.Fatalf("expected NPC facts in step 1")
+	}
+
+	// Step 2: Claim conflicting second name "雷歐" + dark suspicion
+	delta2 := &director.ExtractionDelta{
+		ClaimedName: "雷歐",
+		Suspicions: []director.ExtractedSuspicion{
+			{FactContent: "外觀陰暗卻自稱聖騎士", CardTarget: "titles", CardValue: "聖騎士", Note: "外觀反差"},
+		},
+	}
+
+	updated2, _, facts2, ok2 := director.ApplyExtractionDelta(updated1, delta2, room, "user-1", "2026-12-16T12:10:00Z")
+	if !ok2 {
+		t.Fatalf("expected changes in step 2")
+	}
+	// Both names kept and marked suspected
+	if len(updated2.IdentityCard.Names) != 2 ||
+		updated2.IdentityCard.Names[0].Status != domain.CardStatusSuspected ||
+		updated2.IdentityCard.Names[1].Status != domain.CardStatusSuspected {
+		t.Fatalf("expected both conflicting names preserved as suspected, got %+v", updated2.IdentityCard.Names)
+	}
+	// Title 聖騎士 marked suspected
+	if updated2.IdentityCard.Titles[1].Status != domain.CardStatusSuspected {
+		t.Fatalf("expected 聖騎士 marked suspected, got %+v", updated2.IdentityCard.Titles[1])
+	}
+
+	// Verify high-suspicion knight got suspicion records, while low-suspicion child (10) did NOT
+	var knightSuspicions, childSuspicions int
+	for _, f := range facts2 {
+		if f.FactCategory == "suspicion" {
+			if f.NPCID == "npc-knight" {
+				knightSuspicions++
+			}
+			if f.NPCID == "npc-child" {
+				childSuspicions++
+			}
+		}
+	}
+	if knightSuspicions == 0 || childSuspicions != 0 {
+		t.Fatalf("expected knight suspicions > 0 and child suspicions == 0, got knight=%d child=%d", knightSuspicions, childSuspicions)
+	}
+	_ = context.Background()
+}

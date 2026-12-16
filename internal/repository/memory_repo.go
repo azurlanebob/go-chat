@@ -28,7 +28,7 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 func (r *MemoryMessageRepository) SaveCharacterVisibility(_ context.Context, char domain.PlayerCharacterContext) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.characters[char.ID] = char
+	r.characters[char.ID] = *char.Clone()
 	return nil
 }
 
@@ -42,8 +42,24 @@ func (r *MemoryMessageRepository) GetCharacterVisibility(_ context.Context, char
 	if !ok {
 		return nil, nil
 	}
-	copyChar := c
-	return &copyChar, nil
+	return c.Clone(), nil
+}
+
+func (r *MemoryMessageRepository) UpdateCharacterCard(_ context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error {
+	if characterID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	existing := r.characters[characterID]
+	existing.ID = characterID
+	if name != "" {
+		existing.Name = name
+	}
+	existing.VisibilityProfile = vis.Clone()
+	existing.IdentityCard = card.Clone()
+	r.characters[characterID] = existing
+	return nil
 }
 
 func (r *MemoryMessageRepository) SaveNPCKnowledge(_ context.Context, fact domain.NPCKnowledgeFact) error {

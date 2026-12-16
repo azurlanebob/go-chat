@@ -28,7 +28,12 @@ type LLMStreamer interface {
 	StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error)
 }
 
-// GeminiStreamer calls the Gemini Streaming REST API (SSE) with context cancellation.
+// LLMCompleter isolates non-streaming structured completion calls (used for background extraction).
+type LLMCompleter interface {
+	Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error)
+}
+
+// GeminiStreamer calls the Gemini Streaming REST API (SSE) and GenerateContent API with context cancellation.
 type GeminiStreamer struct {
 	apiKey     string
 	model      string
@@ -51,6 +56,69 @@ func (g *GeminiStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 		ActiveModel:    g.model,
 		Chain:          []domain.LLMProviderHealth{{Name: "gemini", Model: g.model, Healthy: true}},
 	}
+}
+
+func (g *GeminiStreamer) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	payload := map[string]any{
+		"system_instruction": map[string]any{
+			"parts": []map[string]string{{"text": systemPrompt}},
+		},
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": []map[string]string{{"text": userPrompt}},
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.1,
+			"responseMimeType": "application/json",
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", g.model, g.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("gemini complete request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", &ProviderHTTPError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header),
+			Message:    "gemini returned error",
+		}
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", fmt.Errorf("gemini decode response: %w", err)
+	}
+	var out strings.Builder
+	for _, c := range parsed.Candidates {
+		for _, p := range c.Content.Parts {
+			out.WriteString(p.Text)
+		}
+	}
+	return out.String(), nil
 }
 
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
@@ -132,7 +200,7 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 }
 
 // BuildSystemPrompt constructs the prompt for narrator or NPC turns,
-// injecting only the player's public visibility profile and per-NPC isolated knowledge.
+// injecting only the player's public visibility profile, NPC personality/life goal, and per-NPC isolated knowledge.
 func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
 	sceneDesc := fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
 		room.Scene.Location, room.Scene.Weather, room.Scene.TimeOfDay, room.Scene.Atmosphere)
@@ -145,35 +213,73 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
 		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
 
+	if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
+		sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
+	}
+	if turn.NPC.PersonalityProfile != nil {
+		sb.WriteString("\n" + formatNPCPersonality(turn.NPC.PersonalityProfile))
+	}
+
 	if turn.Speaker != nil {
-		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（肉眼可見）】\n")
+		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（肉眼可見，不含未知姓名與真實年齡）】\n")
 		sb.WriteString(formatVisibilityProfile(turn.Speaker))
 
 		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述）】\n", turn.SenderName))
 		if len(turn.KnownFacts) == 0 {
-			sb.WriteString("你目前尚未得知該角色任何額外秘密、出身或隱藏能力，僅能從上述肉眼可見外觀與現場對話判斷。")
+			sb.WriteString("你目前尚未得知該角色任何姓名、秘密、出身或隱藏能力，僅能從上述肉眼可見外觀與現場對話判斷。")
 		} else {
 			for _, f := range turn.KnownFacts {
-				sb.WriteString(fmt.Sprintf("- [%s · %s（%s）] %s\n",
+				prefix := ""
+				if f.FactCategory == "suspicion" {
+					prefix = "【懷疑／矛盾】"
+				}
+				sb.WriteString(fmt.Sprintf("- [%s · %s（%s）] %s%s\n",
 					formatLearnedDate(f.LearnedAt),
 					translateSourceType(f.SourceType),
 					fallbackStr(f.SourceActorName, "未知來源"),
+					prefix,
 					f.FactContent,
 				))
 			}
 		}
-		sb.WriteString("\n【認知隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的隱藏技能、出身、被動特質或秘密。")
+		sb.WriteString("\n【認知隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、隱藏技能、出身、被動特質或秘密。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
 	}
 
 	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。")
 	return sb.String()
 }
 
+func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
+	var parts []string
+	if len(p.Traits) > 0 {
+		parts = append(parts, "性格特質："+strings.Join(p.Traits, "、"))
+	}
+	switch {
+	case p.SuspicionLevel >= 70:
+		parts = append(parts, fmt.Sprintf("懷疑戒備度高（%d/100），對前後矛盾或可疑說詞會直接起疑並追問", p.SuspicionLevel))
+	case p.SuspicionLevel <= 30:
+		parts = append(parts, fmt.Sprintf("懷疑戒備度低（%d/100），較容易相信眼前旅人說法", p.SuspicionLevel))
+	default:
+		parts = append(parts, fmt.Sprintf("懷疑戒備度中等（%d/100），會暗中留意言行是否一致", p.SuspicionLevel))
+	}
+	if p.Directness >= 70 {
+		parts = append(parts, "說話直白坦率")
+	} else if p.Directness <= 35 {
+		parts = append(parts, "說話委婉保留、善於試探")
+	}
+	if p.Warmth >= 70 {
+		parts = append(parts, "待人親切熱絡")
+	}
+	if p.Curiosity >= 70 {
+		parts = append(parts, "對異鄉見聞充滿好奇")
+	}
+	return "你的個性設定：" + strings.Join(parts, "；") + "。"
+}
+
+// formatVisibilityProfile exposes ONLY physical appearance visible at first glance.
+// Character name and hidden attributes are intentionally excluded to enforce information asymmetry.
 func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
 	var parts []string
-	if strings.TrimSpace(speaker.Name) != "" {
-		parts = append(parts, "稱呼："+speaker.Name)
-	}
 	v := speaker.VisibilityProfile
 	if strings.TrimSpace(v.Race) != "" {
 		parts = append(parts, "種族："+v.Race)
@@ -181,14 +287,13 @@ func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
 	if strings.TrimSpace(v.BodyType) != "" {
 		parts = append(parts, "體形："+v.BodyType)
 	}
-	if strings.TrimSpace(v.AppearanceNotes) != "" {
-		parts = append(parts, "外觀特徵："+v.AppearanceNotes)
+	appearance := strings.TrimSpace(v.AppearanceNotes)
+	if appearance == "" {
+		appearance = "一般長相"
 	}
-	if len(v.VisibleEquipment) > 0 {
-		parts = append(parts, "外顯裝備／持物："+strings.Join(v.VisibleEquipment, "、"))
-	}
-	if len(parts) == 0 {
-		return "一位樣貌低調、尚無明顯外顯裝備的旅人。"
+	parts = append(parts, "外觀特徵："+appearance)
+	if equip := v.VisibleEquipment.ActiveValues(); len(equip) > 0 {
+		parts = append(parts, "外顯裝備／持物："+strings.Join(equip, "、"))
 	}
 	return strings.Join(parts, "；")
 }
@@ -223,7 +328,10 @@ func buildHistoryPrompt(history []domain.Message) string {
 	sb.WriteString("最近對話紀錄：\n")
 	for _, m := range history {
 		name := m.SenderID
-		if m.SenderName != nil && *m.SenderName != "" {
+		if m.SenderType == domain.SenderUser {
+			// Avoid leaking unrevealed character names/titles via sender_name metadata
+			name = "旅人"
+		} else if m.SenderName != nil && *m.SenderName != "" {
 			name = *m.SenderName
 		}
 		sb.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, name, m.Content))
@@ -231,7 +339,7 @@ func buildHistoryPrompt(history []domain.Message) string {
 	return sb.String()
 }
 
-// OpenAICompatibleStreamer supports any OpenAI Chat Completions streaming API:
+// OpenAICompatibleStreamer supports any OpenAI Chat Completions streaming and non-streaming API:
 // Ollama (http://host.docker.internal:11434/v1), LM Studio, Groq, OpenRouter, vLLM, or Gemini OpenAI endpoint.
 type OpenAICompatibleStreamer struct {
 	baseURL    string
@@ -257,6 +365,61 @@ func (o *OpenAICompatibleStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 		ActiveModel:    o.model,
 		Chain:          []domain.LLMProviderHealth{{Name: "openai-compatible", Model: o.model, Healthy: true}},
 	}
+}
+
+func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	payload := map[string]any{
+		"model":       o.model,
+		"stream":      false,
+		"temperature": 0.1,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := o.baseURL + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if o.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.apiKey)
+	}
+
+	resp, err := o.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("openai-compatible complete request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", &ProviderHTTPError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header),
+			Message:    "openai-compatible provider returned error",
+		}
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", fmt.Errorf("openai-compatible decode response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return "", nil
+	}
+	return parsed.Choices[0].Message.Content, nil
 }
 
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {

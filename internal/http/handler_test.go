@@ -214,7 +214,7 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 		VisibilityProfile: domain.VisibilityProfile{
 			Race:             "矮人",
 			BodyType:         "壯碩",
-			VisibleEquipment: []string{"符文戰錘"},
+			VisibleEquipment: domain.CardEntryList{{Value: "符文戰錘", Status: domain.CardStatusConfirmed}},
 		},
 	})
 	// Only innkeeper knows about卡爾's secret healing ability; knight does not.
@@ -254,7 +254,7 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 		VisibilityProfile: &domain.VisibilityProfile{
 			Race:             "矮人",
 			BodyType:         "壯碩",
-			VisibleEquipment: []string{"符文戰錘"},
+			VisibleEquipment: domain.CardEntryList{{Value: "符文戰錘", Status: domain.CardStatusConfirmed}},
 		},
 		Content: "老闆娘，來杯麥酒！",
 	}); err != nil {
@@ -281,7 +281,7 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 	innkeeperTurn := streamer.turns[0]
 	knightTurn := streamer.turns[1]
 
-	if innkeeperTurn.Speaker == nil || len(innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment) != 1 || innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment[0] != "符文戰錘" {
+	if innkeeperTurn.Speaker == nil || len(innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment) != 1 || innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment[0].Value != "符文戰錘" {
 		t.Fatalf("expected innkeeper turn to include public visibility profile, got %+v", innkeeperTurn.Speaker)
 	}
 	if len(innkeeperTurn.KnownFacts) != 1 || innkeeperTurn.KnownFacts[0].FactContent != "暗中精通聖光治癒" {
@@ -292,5 +292,115 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 	}
 	if len(knightTurn.KnownFacts) != 0 {
 		t.Fatalf("expected knight to have 0 isolated facts (no leak), got %+v", knightTurn.KnownFacts)
+	}
+}
+
+type stubCompleter struct {
+	response string
+}
+
+func (s *stubCompleter) Complete(_ context.Context, _, _ string) (string, error) {
+	return s.response, nil
+}
+
+func TestWebSocketAsyncExtractionBroadcastsCardUpdateAndWritesNPCKnowledge(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	hotPath := service.NewHotPathService(repo, mem, nil)
+	streamer := &director.StubStreamer{ChunkDelay: 0}
+	sceneDir := director.NewSceneDirector(repo, mem, mem, streamer, 3, nil)
+	sceneDir.SetCompleter(&stubCompleter{
+		response: `{
+			"skip": false,
+			"claimed_name": "亞瑟",
+			"additions": [
+				{"target": "titles", "value": "聖騎士", "status": "confirmed", "note": "在酒館自述為聖騎士", "fact_category": "identity"},
+				{"target": "visible_equipment", "value": "符文劍", "status": "confirmed", "note": "展示腰間符文劍", "fact_category": "equipment"}
+			]
+		}`,
+	})
+	h := httpapi.NewHandler(hotPath, sceneDir, mem, nil)
+
+	ctx := context.Background()
+	charID := "01JCHAR0000000000000000101"
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:   charID,
+		Name: "無名旅人",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			AppearanceNotes: "一般長相",
+		},
+		IdentityCard: domain.IdentityCard{
+			Origins: domain.CardEntryList{{Value: "旅人", Status: domain.CardStatusConfirmed}},
+		},
+	})
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	// Drain initial snapshot
+	var initial domain.WSEvent
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.ReadJSON(&initial); err != nil {
+		t.Fatalf("read initial snapshot: %v", err)
+	}
+
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		SenderID:    "google-sub-101",
+		SenderName:  "無名旅人",
+		CharacterID: charID,
+		Content:     "各位好，我叫亞瑟，我是聖騎士，我有一把符文劍。",
+	}); err != nil {
+		t.Fatalf("write user.message: %v", err)
+	}
+
+	var cardUpdated *domain.WSEvent
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && cardUpdated == nil {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read ws event: %v", err)
+		}
+		if evt.Type == "character.card.updated" {
+			copyEvt := evt
+			cardUpdated = &copyEvt
+		}
+	}
+
+	sceneDir.WaitBackgroundTasks()
+
+	if cardUpdated == nil {
+		t.Fatalf("expected character.card.updated event to be broadcast")
+	}
+	if cardUpdated.CharacterID != charID || cardUpdated.CharacterName != "亞瑟" {
+		t.Fatalf("unexpected character update metadata: %+v", cardUpdated)
+	}
+	if cardUpdated.IdentityCard == nil || len(cardUpdated.IdentityCard.Titles) != 1 || cardUpdated.IdentityCard.Titles[0].Value != "聖騎士" {
+		t.Fatalf("expected 聖騎士 in identity_card.titles, got %+v", cardUpdated.IdentityCard)
+	}
+	if cardUpdated.VisibilityProfile == nil || len(cardUpdated.VisibilityProfile.VisibleEquipment) != 1 || cardUpdated.VisibilityProfile.VisibleEquipment[0].Value != "符文劍" {
+		t.Fatalf("expected 符文劍 in visible_equipment, got %+v", cardUpdated.VisibilityProfile)
+	}
+	if len(cardUpdated.NPCKnowledgeAdded) == 0 {
+		t.Fatalf("expected NPCKnowledgeAdded in character.card.updated event")
+	}
+
+	// Verify persisted character & NPC knowledge in repository
+	persistedChar, err := repo.GetCharacterVisibility(ctx, charID)
+	if err != nil || persistedChar == nil || persistedChar.Name != "亞瑟" {
+		t.Fatalf("expected persisted character name 亞瑟, got %+v err=%v", persistedChar, err)
+	}
+	facts, err := repo.ListNPCKnowledge(ctx, "npc-innkeeper", charID)
+	if err != nil || len(facts) < 2 {
+		t.Fatalf("expected innkeeper knowledge persisted, got len=%d err=%v", len(facts), err)
 	}
 }
