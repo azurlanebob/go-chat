@@ -19,6 +19,7 @@ var directorTracer = otel.Tracer("azurlanebob/go-chat/director")
 // SceneDirector orchestrates narrator scene descriptions and sequential multi-NPC replies.
 type SceneDirector struct {
 	repo             repository.MessageRepository
+	knowledgeRepo    repository.CharacterKnowledgeRepository
 	cache            repository.HotCache
 	broker           repository.PubSubBroker
 	streamer         LLMStreamer
@@ -40,8 +41,13 @@ func NewSceneDirector(
 	if maxTurns <= 0 {
 		maxTurns = 3
 	}
+	var knowledgeRepo repository.CharacterKnowledgeRepository
+	if kr, ok := repo.(repository.CharacterKnowledgeRepository); ok {
+		knowledgeRepo = kr
+	}
 	return &SceneDirector{
 		repo:             repo,
+		knowledgeRepo:    knowledgeRepo,
 		cache:            cache,
 		broker:           broker,
 		streamer:         streamer,
@@ -141,11 +147,23 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 
 // HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
 func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID, senderName, content string) ([]domain.Message, error) {
+	return d.HandleUserMessageWithCharacter(ctx, roomID, senderID, senderName, "", nil, content)
+}
+
+// HandleUserMessageWithCharacter persists the player's message and runs a multi-NPC round
+// injecting only the character's public visibility profile and per-NPC isolated knowledge.
+func (d *SceneDirector) HandleUserMessageWithCharacter(
+	ctx context.Context,
+	roomID, senderID, senderName, characterID string,
+	visibility *domain.VisibilityProfile,
+	content string,
+) ([]domain.Message, error) {
 	ctx, span := directorTracer.Start(ctx, "ws.user_message", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("chat.room_id", roomID),
 		attribute.String("chat.sender_name", senderName),
+		attribute.String("chat.character_id", characterID),
 		attribute.Int("chat.content_chars", len([]rune(content))),
 	)
 
@@ -156,6 +174,8 @@ func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID,
 	if senderName == "" {
 		senderName = "旅人"
 	}
+
+	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
 
 	sceneCopy := rc.Scene
 	userMsg := domain.Message{
@@ -187,12 +207,75 @@ func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID,
 		CreatedAt:  userMsg.CreatedAt,
 	})
 
-	return d.RunRound(ctx, rc, false, "玩家發言")
+	return d.runRoundWithSpeaker(ctx, rc, false, "玩家發言", speaker)
+}
+
+func (d *SceneDirector) resolveSpeakerContext(
+	ctx context.Context,
+	characterID, senderName string,
+	clientVisibility *domain.VisibilityProfile,
+) *domain.PlayerCharacterContext {
+	if characterID != "" && d.knowledgeRepo != nil {
+		loaded, err := d.knowledgeRepo.GetCharacterVisibility(ctx, characterID)
+		if err != nil {
+			if d.logger != nil {
+				d.logger.Warn("director.load_character_visibility_failed", "character_id", characterID, "error", err.Error())
+			}
+		} else if loaded != nil {
+			if loaded.Name == "" {
+				loaded.Name = senderName
+			}
+			// Prefer latest client visibility snapshot if provided for immediate unsynced edits
+			if clientVisibility != nil {
+				loaded.VisibilityProfile = *clientVisibility
+			}
+			return loaded
+		}
+	}
+
+	if characterID == "" && clientVisibility == nil {
+		return nil
+	}
+
+	vis := domain.VisibilityProfile{}
+	if clientVisibility != nil {
+		vis = *clientVisibility
+	}
+	return &domain.PlayerCharacterContext{
+		ID:                characterID,
+		Name:              senderName,
+		VisibilityProfile: vis,
+	}
 }
 
 // RunRound plans and executes sequential narrator + multi-NPC turns capped by maxTurnsPerRound.
 func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, includeNarrator bool, reason string) ([]domain.Message, error) {
+	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, reason, nil)
+}
+
+func (d *SceneDirector) runRoundWithSpeaker(
+	ctx context.Context,
+	rc domain.RoomContext,
+	includeNarrator bool,
+	reason string,
+	speaker *domain.PlayerCharacterContext,
+) ([]domain.Message, error) {
 	turns := d.planTurns(rc, includeNarrator)
+	for i := range turns {
+		if turns[i].SenderType == domain.SenderNPC && speaker != nil {
+			turns[i].Speaker = speaker
+			if speaker.ID != "" && d.knowledgeRepo != nil {
+				facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, turns[i].SenderID, speaker.ID)
+				if err != nil {
+					if d.logger != nil {
+						d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", turns[i].SenderID, "character_id", speaker.ID, "error", err.Error())
+					}
+				} else {
+					turns[i].KnownFacts = facts
+				}
+			}
+		}
+	}
 
 	// Load short-term context (newest 20 messages, reversed into chronological order)
 	recentDesc, err := d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)

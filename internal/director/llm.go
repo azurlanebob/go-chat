@@ -19,6 +19,8 @@ type TurnSpec struct {
 	SenderID   string
 	SenderName string
 	NPC        *domain.NPC
+	Speaker    *domain.PlayerCharacterContext
+	KnownFacts []domain.NPCKnowledgeFact
 }
 
 // LLMStreamer isolates third-party LLM streaming providers behind an interface.
@@ -52,7 +54,7 @@ func (g *GeminiStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 }
 
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
-	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
+	systemPrompt := BuildSystemPrompt(room, turn, triggerReason)
 	userPrompt := buildHistoryPrompt(history)
 
 	payload := map[string]any{
@@ -129,7 +131,9 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 	return full.String(), scanner.Err()
 }
 
-func buildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
+// BuildSystemPrompt constructs the prompt for narrator or NPC turns,
+// injecting only the player's public visibility profile and per-NPC isolated knowledge.
+func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
 	sceneDesc := fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
 		room.Scene.Location, room.Scene.Weather, room.Scene.TimeOfDay, room.Scene.Atmosphere)
 
@@ -137,8 +141,81 @@ func buildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 		return fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境與氛圍變化（%s 觸發事件：%s）。不要替任何角色說話。", sceneDesc, triggerReason)
 	}
 
-	return fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s。請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。",
-		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc)
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
+		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
+
+	if turn.Speaker != nil {
+		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（肉眼可見）】\n")
+		sb.WriteString(formatVisibilityProfile(turn.Speaker))
+
+		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述）】\n", turn.SenderName))
+		if len(turn.KnownFacts) == 0 {
+			sb.WriteString("你目前尚未得知該角色任何額外秘密、出身或隱藏能力，僅能從上述肉眼可見外觀與現場對話判斷。")
+		} else {
+			for _, f := range turn.KnownFacts {
+				sb.WriteString(fmt.Sprintf("- [%s · %s（%s）] %s\n",
+					formatLearnedDate(f.LearnedAt),
+					translateSourceType(f.SourceType),
+					fallbackStr(f.SourceActorName, "未知來源"),
+					f.FactContent,
+				))
+			}
+		}
+		sb.WriteString("\n【認知隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的隱藏技能、出身、被動特質或秘密。")
+	}
+
+	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。")
+	return sb.String()
+}
+
+func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
+	var parts []string
+	if strings.TrimSpace(speaker.Name) != "" {
+		parts = append(parts, "稱呼："+speaker.Name)
+	}
+	v := speaker.VisibilityProfile
+	if strings.TrimSpace(v.Race) != "" {
+		parts = append(parts, "種族："+v.Race)
+	}
+	if strings.TrimSpace(v.BodyType) != "" {
+		parts = append(parts, "體形："+v.BodyType)
+	}
+	if strings.TrimSpace(v.AppearanceNotes) != "" {
+		parts = append(parts, "外觀特徵："+v.AppearanceNotes)
+	}
+	if len(v.VisibleEquipment) > 0 {
+		parts = append(parts, "外顯裝備／持物："+strings.Join(v.VisibleEquipment, "、"))
+	}
+	if len(parts) == 0 {
+		return "一位樣貌低調、尚無明顯外顯裝備的旅人。"
+	}
+	return strings.Join(parts, "；")
+}
+
+func translateSourceType(src string) string {
+	switch src {
+	case "self_disclosed":
+		return "本人親口告知"
+	case "heard_from_player":
+		return "玩家轉述"
+	case "heard_from_npc":
+		return "NPC 轉述"
+	case "observed":
+		return "現場目擊"
+	default:
+		return fallbackStr(src, "聽聞")
+	}
+}
+
+func formatLearnedDate(raw string) string {
+	if raw == "" {
+		return "日期不詳"
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Format("2006-01-02 15:04")
+	}
+	return raw
 }
 
 func buildHistoryPrompt(history []domain.Message) string {
@@ -183,7 +260,7 @@ func (o *OpenAICompatibleStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 }
 
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
-	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
+	systemPrompt := BuildSystemPrompt(room, turn, triggerReason)
 	userPrompt := buildHistoryPrompt(history)
 
 	payload := map[string]any{

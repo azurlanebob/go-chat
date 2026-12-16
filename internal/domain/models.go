@@ -77,6 +77,31 @@ type NPC struct {
 	SpeakingStyle string `json:"speaking_style"`
 }
 
+type VisibilityProfile struct {
+	Race             string   `json:"race,omitempty"`
+	BodyType         string   `json:"body_type,omitempty"`
+	AppearanceNotes  string   `json:"appearance_notes,omitempty"`
+	VisibleEquipment []string `json:"visible_equipment,omitempty"`
+}
+
+type PlayerCharacterContext struct {
+	ID                string            `json:"id,omitempty"`
+	Name              string            `json:"name,omitempty"`
+	VisibilityProfile VisibilityProfile `json:"visibility_profile,omitempty"`
+}
+
+type NPCKnowledgeFact struct {
+	ID              string `json:"id"`
+	NPCID           string `json:"npc_id"`
+	TargetCharID    string `json:"target_character_id"`
+	FactCategory    string `json:"fact_category"`
+	FactContent     string `json:"fact_content"`
+	SourceType      string `json:"source_type"`
+	SourceActorName string `json:"source_actor_name"`
+	RoomID          string `json:"room_id,omitempty"`
+	LearnedAt       string `json:"learned_at"`
+}
+
 type RoomContext struct {
 	RoomID string
 	Scene  SceneSnapshot
@@ -84,21 +109,23 @@ type RoomContext struct {
 }
 
 type WSEvent struct {
-	Type        string             `json:"type"`
-	RoomID      string             `json:"room_id,omitempty"`
-	MessageID   string             `json:"message_id,omitempty"`
-	SenderType  SenderType         `json:"sender_type,omitempty"`
-	SenderID    string             `json:"sender_id,omitempty"`
-	SenderName  string             `json:"sender_name,omitempty"`
-	Content     string             `json:"content,omitempty"`
-	Chunk       string             `json:"chunk,omitempty"`
-	Scene       *SceneSnapshot     `json:"scene,omitempty"`
-	LLM         *LLMStatusSnapshot `json:"llm,omitempty"`
-	LLMProvider string             `json:"llm_provider,omitempty"`
-	LLMModel    string             `json:"llm_model,omitempty"`
-	LLMFallback bool               `json:"llm_fallback,omitempty"`
-	CreatedAt   string             `json:"created_at,omitempty"`
-	Error       string             `json:"error,omitempty"`
+	Type              string             `json:"type"`
+	RoomID            string             `json:"room_id,omitempty"`
+	MessageID         string             `json:"message_id,omitempty"`
+	SenderType        SenderType         `json:"sender_type,omitempty"`
+	SenderID          string             `json:"sender_id,omitempty"`
+	SenderName        string             `json:"sender_name,omitempty"`
+	CharacterID       string             `json:"character_id,omitempty"`
+	VisibilityProfile *VisibilityProfile `json:"visibility_profile,omitempty"`
+	Content           string             `json:"content,omitempty"`
+	Chunk             string             `json:"chunk,omitempty"`
+	Scene             *SceneSnapshot     `json:"scene,omitempty"`
+	LLM               *LLMStatusSnapshot `json:"llm,omitempty"`
+	LLMProvider       string             `json:"llm_provider,omitempty"`
+	LLMModel          string             `json:"llm_model,omitempty"`
+	LLMFallback       bool               `json:"llm_fallback,omitempty"`
+	CreatedAt         string             `json:"created_at,omitempty"`
+	Error             string             `json:"error,omitempty"`
 }
 
 func NewULID() string {

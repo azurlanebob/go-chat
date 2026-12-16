@@ -13,6 +13,12 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
+// CharacterKnowledgeRepository retrieves a character's public appearance and per-NPC isolated knowledge.
+type CharacterKnowledgeRepository interface {
+	GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error)
+	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error)
+}
+
 // HotCache caches the newest messages per room to absorb frequent room-open reads.
 type HotCache interface {
 	GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error)

@@ -184,3 +184,113 @@ func TestWebSocketMultiNPCAndSceneNarrationStreaming(t *testing.T) {
 		t.Fatalf("expected [narrator, npc, npc], got %+v", endedSpeakers)
 	}
 }
+
+type recordingStreamer struct {
+	turns []director.TurnSpec
+}
+
+func (r *recordingStreamer) StreamTurn(_ context.Context, _ domain.RoomContext, _ []domain.Message, turn director.TurnSpec, _ string, onChunk func(string) error) (string, error) {
+	r.turns = append(r.turns, turn)
+	reply := turn.SenderName + "回應完畢。"
+	if err := onChunk(reply); err != nil {
+		return "", err
+	}
+	return reply, nil
+}
+
+func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	hotPath := service.NewHotPathService(repo, mem, nil)
+	streamer := &recordingStreamer{}
+	sceneDir := director.NewSceneDirector(repo, mem, mem, streamer, 3, nil)
+	h := httpapi.NewHandler(hotPath, sceneDir, mem, nil)
+
+	ctx := context.Background()
+	charID := "01JCHAR0000000000000000099"
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:   charID,
+		Name: "卡爾",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:             "矮人",
+			BodyType:         "壯碩",
+			VisibleEquipment: []string{"符文戰錘"},
+		},
+	})
+	// Only innkeeper knows about卡爾's secret healing ability; knight does not.
+	_ = repo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
+		ID:              "01JKNOW0000000000000000001",
+		NPCID:           "npc-innkeeper",
+		TargetCharID:    charID,
+		FactCategory:    "skill",
+		FactContent:     "暗中精通聖光治癒",
+		SourceType:      "self_disclosed",
+		SourceActorName: "卡爾",
+		LearnedAt:       "2026-12-16T11:30:00Z",
+	})
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	// Drain initial snapshot
+	var initial domain.WSEvent
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.ReadJSON(&initial); err != nil {
+		t.Fatalf("read initial snapshot: %v", err)
+	}
+
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		SenderID:    "google-sub-99",
+		SenderName:  "卡爾",
+		CharacterID: charID,
+		VisibilityProfile: &domain.VisibilityProfile{
+			Race:             "矮人",
+			BodyType:         "壯碩",
+			VisibleEquipment: []string{"符文戰錘"},
+		},
+		Content: "老闆娘，來杯麥酒！",
+	}); err != nil {
+		t.Fatalf("write user.message: %v", err)
+	}
+
+	var npcEnds int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && npcEnds < 2 {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read ws event: %v", err)
+		}
+		if evt.Type == "message.stream.end" && evt.SenderType == domain.SenderNPC {
+			npcEnds++
+		}
+	}
+
+	if len(streamer.turns) != 2 {
+		t.Fatalf("expected 2 NPC turns, got %d", len(streamer.turns))
+	}
+
+	innkeeperTurn := streamer.turns[0]
+	knightTurn := streamer.turns[1]
+
+	if innkeeperTurn.Speaker == nil || len(innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment) != 1 || innkeeperTurn.Speaker.VisibilityProfile.VisibleEquipment[0] != "符文戰錘" {
+		t.Fatalf("expected innkeeper turn to include public visibility profile, got %+v", innkeeperTurn.Speaker)
+	}
+	if len(innkeeperTurn.KnownFacts) != 1 || innkeeperTurn.KnownFacts[0].FactContent != "暗中精通聖光治癒" {
+		t.Fatalf("expected innkeeper to know 1 isolated fact, got %+v", innkeeperTurn.KnownFacts)
+	}
+	if knightTurn.Speaker == nil || knightTurn.Speaker.VisibilityProfile.Race != "矮人" {
+		t.Fatalf("expected knight turn to include public visibility profile, got %+v", knightTurn.Speaker)
+	}
+	if len(knightTurn.KnownFacts) != 0 {
+		t.Fatalf("expected knight to have 0 isolated facts (no leak), got %+v", knightTurn.KnownFacts)
+	}
+}

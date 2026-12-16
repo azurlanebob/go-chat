@@ -147,6 +147,83 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 	return result, rows.Err()
 }
 
+func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error) {
+	if characterID == "" {
+		return nil, nil
+	}
+
+	var (
+		id      string
+		name    string
+		visJSON []byte
+	)
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, name, visibility_profile
+		FROM player_characters
+		WHERE id = ?
+		LIMIT 1
+	`, characterID).Scan(&id, &name, &visJSON)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var vis domain.VisibilityProfile
+	if len(visJSON) > 0 {
+		_ = json.Unmarshal(visJSON, &vis)
+	}
+
+	return &domain.PlayerCharacterContext{
+		ID:                id,
+		Name:              name,
+		VisibilityProfile: vis,
+	}, nil
+}
+
+func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, source_actor_name, COALESCE(room_id, ''), learned_at
+		FROM npc_character_knowledge
+		WHERE npc_id = ? AND target_character_id = ?
+		ORDER BY learned_at DESC, id DESC
+		LIMIT 40
+	`, npcID, targetCharacterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var facts []domain.NPCKnowledgeFact
+	for rows.Next() {
+		var (
+			f         domain.NPCKnowledgeFact
+			learnedAt time.Time
+		)
+		if err := rows.Scan(
+			&f.ID,
+			&f.NPCID,
+			&f.TargetCharID,
+			&f.FactCategory,
+			&f.FactContent,
+			&f.SourceType,
+			&f.SourceActorName,
+			&f.RoomID,
+			&learnedAt,
+		); err != nil {
+			return nil, err
+		}
+		f.LearnedAt = learnedAt.UTC().Format(time.RFC3339)
+		facts = append(facts, f)
+	}
+	return facts, rows.Err()
+}
+
 func nullableBytes(b []byte) any {
 	if len(b) == 0 {
 		return nil

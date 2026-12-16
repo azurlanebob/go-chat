@@ -123,3 +123,73 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 		t.Fatalf("expected primary skipped during cooldown (primary=1 secondary=2), got primary=%d secondary=%d", primaryHits, secondaryHits)
 	}
 }
+
+func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", TimeOfDay: "黃昏", Atmosphere: "溫暖熱鬧"},
+	}
+
+	speaker := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000001",
+		Name: "卡爾",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:             "人類",
+			BodyType:         "高大結實",
+			AppearanceNotes:  "斗篷邊緣有些微焦痕",
+			VisibleEquipment: []string{"略微生鏽的鐵錘"},
+		},
+	}
+
+	innkeeperPrompt := director.BuildSystemPrompt(room, director.TurnSpec{
+		SenderType: domain.SenderNPC,
+		SenderID:   "npc-innkeeper",
+		SenderName: "老闆娘・艾琳",
+		NPC: &domain.NPC{
+			ID:            "npc-innkeeper",
+			Name:          "老闆娘・艾琳",
+			PersonaPrompt: "熱情爽朗的老闆娘",
+			SpeakingStyle: "親切自然",
+		},
+		Speaker: speaker,
+		KnownFacts: []domain.NPCKnowledgeFact{
+			{
+				FactCategory:    "skill",
+				FactContent:     "會用微弱聖光與打鐵",
+				SourceType:      "heard_from_player",
+				SourceActorName: "吟遊詩人・洛克",
+				LearnedAt:       "2026-12-16T10:30:00Z",
+			},
+		},
+	}, "玩家發言")
+
+	for _, want := range []string{"人類", "高大結實", "略微生鏽的鐵錘", "會用微弱聖光與打鐵", "玩家轉述", "吟遊詩人・洛克", "2026-12-16 10:30", "認知隔離鐵則"} {
+		if !strings.Contains(innkeeperPrompt, want) {
+			t.Fatalf("expected innkeeper prompt to contain %q, got:\n%s", want, innkeeperPrompt)
+		}
+	}
+
+	knightPrompt := director.BuildSystemPrompt(room, director.TurnSpec{
+		SenderType: domain.SenderNPC,
+		SenderID:   "npc-knight",
+		SenderName: "流浪劍士・雷恩",
+		NPC: &domain.NPC{
+			ID:            "npc-knight",
+			Name:          "流浪劍士・雷恩",
+			PersonaPrompt: "冷靜敏銳的劍士",
+			SpeakingStyle: "簡短沉穩",
+		},
+		Speaker:    speaker,
+		KnownFacts: nil,
+	}, "玩家發言")
+
+	if !strings.Contains(knightPrompt, "略微生鏽的鐵錘") {
+		t.Fatalf("expected knight prompt to contain public visible equipment, got:\n%s", knightPrompt)
+	}
+	if strings.Contains(knightPrompt, "會用微弱聖光與打鐵") {
+		t.Fatalf("knight prompt leaked innkeeper-only knowledge:\n%s", knightPrompt)
+	}
+	if !strings.Contains(knightPrompt, "尚未得知該角色任何額外秘密") {
+		t.Fatalf("expected knight prompt to state zero private knowledge, got:\n%s", knightPrompt)
+	}
+}
