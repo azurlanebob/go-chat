@@ -11,14 +11,60 @@ import (
 // MemoryMessageRepository is a thread-safe in-memory repository used for unit tests
 // and local bootstrap before TiDB credentials are attached.
 type MemoryMessageRepository struct {
-	mu       sync.RWMutex
-	messages map[string][]domain.Message
+	mu         sync.RWMutex
+	messages   map[string][]domain.Message
+	characters map[string]domain.PlayerCharacterContext
+	knowledge  map[string][]domain.NPCKnowledgeFact
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
 	return &MemoryMessageRepository{
-		messages: make(map[string][]domain.Message),
+		messages:   make(map[string][]domain.Message),
+		characters: make(map[string]domain.PlayerCharacterContext),
+		knowledge:  make(map[string][]domain.NPCKnowledgeFact),
 	}
+}
+
+func (r *MemoryMessageRepository) SaveCharacterVisibility(_ context.Context, char domain.PlayerCharacterContext) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.characters[char.ID] = char
+	return nil
+}
+
+func (r *MemoryMessageRepository) GetCharacterVisibility(_ context.Context, characterID string) (*domain.PlayerCharacterContext, error) {
+	if characterID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c, ok := r.characters[characterID]
+	if !ok {
+		return nil, nil
+	}
+	copyChar := c
+	return &copyChar, nil
+}
+
+func (r *MemoryMessageRepository) SaveNPCKnowledge(_ context.Context, fact domain.NPCKnowledgeFact) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := fact.NPCID + "|" + fact.TargetCharID
+	r.knowledge[key] = append(r.knowledge[key], fact)
+	return nil
+}
+
+func (r *MemoryMessageRepository) ListNPCKnowledge(_ context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	key := npcID + "|" + targetCharacterID
+	list := r.knowledge[key]
+	out := make([]domain.NPCKnowledgeFact, len(list))
+	copy(out, list)
+	return out, nil
 }
 
 func (r *MemoryMessageRepository) SaveMessage(_ context.Context, msg domain.Message) error {

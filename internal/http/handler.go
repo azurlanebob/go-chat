@@ -224,7 +224,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if evt.Content == "" {
 					return
 				}
-				if _, err := h.director.HandleUserMessage(ctx, roomID, evt.SenderID, evt.SenderName, evt.Content); err != nil && h.logger != nil {
+				if _, err := h.director.HandleUserMessageWithCharacter(ctx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content); err != nil && h.logger != nil {
 					h.logger.Error("ws.handle_user_message_failed", "room_id", roomID, "error", err.Error())
 				}
 			case "scene.update":
