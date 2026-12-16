@@ -13,10 +13,12 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
-// CharacterKnowledgeRepository retrieves a character's public appearance and per-NPC isolated knowledge.
+// CharacterKnowledgeRepository retrieves and persists a character's identity card and per-NPC isolated knowledge.
 type CharacterKnowledgeRepository interface {
 	GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error)
+	UpdateCharacterCard(ctx context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error
 	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error)
+	SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error
 }
 
 // HotCache caches the newest messages per room to absorb frequent room-open reads.

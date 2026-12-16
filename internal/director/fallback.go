@@ -54,7 +54,7 @@ type LLMStatusReporter interface {
 	StatusSnapshot() domain.LLMStatusSnapshot
 }
 
-// LLMCallMeta carries the resolved provider/model for a single StreamTurn call via context.
+// LLMCallMeta carries the resolved provider/model for a single StreamTurn or Complete call via context.
 type LLMCallMeta struct {
 	Provider     string
 	Model        string
@@ -82,7 +82,7 @@ type NamedStreamer struct {
 	Streamer LLMStreamer
 }
 
-// FallbackStreamer routes LLM streaming turns across an ordered list of providers.
+// FallbackStreamer routes LLM streaming and completion turns across an ordered list of providers.
 // When a provider fails (e.g. HTTP 429 quota exhausted, 402 credits depleted, 5xx, timeout),
 // it marks that provider in cooldown and seamlessly fails over to the next healthy provider.
 type FallbackStreamer struct {
@@ -153,20 +153,8 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 			return full, err
 		}
 
-		cooldown := f.computeCooldown(err)
-		f.markCooldown(p.Name, cooldown)
-
-		if f.logger != nil {
-			f.logger.Warn("llm.provider_fallback",
-				"failed_provider", p.Name,
-				"model", p.Model,
-				"cooldown_sec", int(cooldown.Seconds()),
-				"error", err.Error(),
-			)
-		}
-		span.AddEvent("llm.provider_failed",
-			// attach concise failure metadata for New Relic trace inspection
-		)
+		f.handleProviderFailure(p, err)
+		span.AddEvent("llm.provider_failed")
 	}
 
 	if lastErr != nil {
@@ -174,6 +162,66 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 		span.SetStatus(codes.Error, lastErr.Error())
 	}
 	return "", fmt.Errorf("all %d llm providers failed (last error: %w)", len(candidates), lastErr)
+}
+
+func (f *FallbackStreamer) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	if len(f.providers) == 0 {
+		return "", fmt.Errorf("no llm providers configured")
+	}
+
+	ctx, span := llmRouterTracer.Start(ctx, "LLM.FallbackComplete")
+	defer span.End()
+
+	candidates := f.orderedCandidates()
+	var lastErr error
+
+	for idx, p := range candidates {
+		completer, ok := p.Streamer.(LLMCompleter)
+		if !ok {
+			continue
+		}
+		isFallback := idx > 0 || p.Name != f.providers[0].Name
+		out, err := completer.Complete(ctx, systemPrompt, userPrompt)
+		if err == nil && strings.TrimSpace(out) != "" {
+			recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
+			span.SetAttributes(
+				attribute.String("llm.provider", p.Name),
+				attribute.String("llm.model", p.Model),
+				attribute.Bool("llm.fallback_used", isFallback),
+			)
+			return out, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("provider %s returned empty completion", p.Name)
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return "", err
+		}
+		f.handleProviderFailure(p, err)
+	}
+
+	if lastErr == nil {
+		return "", fmt.Errorf("no llm completer providers available")
+	}
+	span.RecordError(lastErr)
+	span.SetStatus(codes.Error, lastErr.Error())
+	return "", fmt.Errorf("all %d llm completers failed (last error: %w)", len(candidates), lastErr)
+}
+
+func (f *FallbackStreamer) handleProviderFailure(p NamedStreamer, err error) {
+	cooldown := f.computeCooldown(err)
+	f.markCooldown(p.Name, cooldown)
+	if f.logger != nil {
+		f.logger.Warn("llm.provider_fallback",
+			"failed_provider", p.Name,
+			"model", p.Model,
+			"cooldown_sec", int(cooldown.Seconds()),
+			"error", err.Error(),
+		)
+	}
 }
 
 func (f *FallbackStreamer) orderedCandidates() []NamedStreamer {
