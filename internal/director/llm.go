@@ -142,7 +142,100 @@ func buildHistoryPrompt(history []domain.Message) string {
 	return sb.String()
 }
 
-// StubStreamer provides deterministic multi-NPC + narrator streaming when GEMINI_API_KEY is unset.
+// OpenAICompatibleStreamer supports any OpenAI Chat Completions streaming API:
+// Ollama (http://host.docker.internal:11434/v1), LM Studio, Groq, OpenRouter, vLLM, or Gemini OpenAI endpoint.
+type OpenAICompatibleStreamer struct {
+	baseURL    string
+	apiKey     string
+	model      string
+	httpClient *http.Client
+}
+
+func NewOpenAICompatibleStreamer(baseURL, apiKey, model string) *OpenAICompatibleStreamer {
+	return &OpenAICompatibleStreamer{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:  apiKey,
+		model:   model,
+		httpClient: &http.Client{
+			Timeout: 90 * time.Second,
+		},
+	}
+}
+
+func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
+	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
+	userPrompt := buildHistoryPrompt(history)
+
+	payload := map[string]any{
+		"model":  o.model,
+		"stream": true,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := o.baseURL + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if o.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.apiKey)
+	}
+
+	resp, err := o.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("openai-compatible stream request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("openai-compatible provider returned status %d", resp.StatusCode)
+	}
+
+	var full strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunkResp struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunkResp); err != nil {
+			continue
+		}
+		for _, c := range chunkResp.Choices {
+			if c.Delta.Content == "" {
+				continue
+			}
+			full.WriteString(c.Delta.Content)
+			if err := onChunk(c.Delta.Content); err != nil {
+				return full.String(), err
+			}
+		}
+	}
+	return full.String(), scanner.Err()
+}
+
+// StubStreamer provides deterministic multi-NPC + narrator streaming when no LLM provider is configured.
 type StubStreamer struct {
 	ChunkDelay time.Duration
 }

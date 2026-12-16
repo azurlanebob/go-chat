@@ -72,14 +72,30 @@ func main() {
 		logger.Info("tidb.not_configured_using_memory")
 	}
 
-	// 3. LLM Streamer (Gemini API when key is injected via Infisical, deterministic stub otherwise)
+	// 3. Multi-Provider LLM Streamer (OpenAI-compatible Ollama/Groq/OpenRouter, Gemini, or Stub)
 	var streamer director.LLMStreamer
-	if cfg.GeminiAPIKey != "" {
+	switch cfg.LLMProvider {
+	case "openai_compatible":
+		streamer = director.NewOpenAICompatibleStreamer(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
+		logger.Info("llm.openai_compatible_enabled", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
+	case "gemini":
 		streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
 		logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
-	} else {
+	case "stub":
 		streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
 		logger.Info("llm.stub_streamer_enabled")
+	default:
+		// auto selection priority: OpenAI-compatible (LLM_BASE_URL) -> Gemini (GEMINI_API_KEY) -> Stub
+		if cfg.LLMBaseURL != "" {
+			streamer = director.NewOpenAICompatibleStreamer(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
+			logger.Info("llm.openai_compatible_enabled", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
+		} else if cfg.GeminiAPIKey != "" {
+			streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
+			logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
+		} else {
+			streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
+			logger.Info("llm.stub_streamer_enabled")
+		}
 	}
 
 	// 4. Dependency Injection & HTTP/WS Server

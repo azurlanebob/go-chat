@@ -19,6 +19,10 @@ type Config struct {
 	TiDBPassword       string
 	TiDBDatabase       string
 	TiDBTLS            bool
+	LLMProvider        string
+	LLMBaseURL         string
+	LLMAPIKey          string
+	LLMModel           string
 	GeminiAPIKey       string
 	GeminiModel        string
 	MaxTurnsPerRound   int
@@ -54,7 +58,11 @@ func Load() Config {
 		TiDBPassword:       os.Getenv("TIDB_PASSWORD"),
 		TiDBDatabase:       getEnv("TIDB_DATABASE", "azurlane"),
 		TiDBTLS:            getEnv("TIDB_TLS", "true") == "true",
-		GeminiAPIKey:       os.Getenv("GEMINI_API_KEY"),
+		LLMProvider:        getEnv("LLM_PROVIDER", "auto"),
+		LLMBaseURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/"),
+		LLMAPIKey:          strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		LLMModel:           getEnv("LLM_MODEL", "qwen2.5:7b"),
+		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		MaxTurnsPerRound:   maxTurns,
 	}
