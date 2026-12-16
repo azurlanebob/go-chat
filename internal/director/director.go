@@ -8,7 +8,13 @@ import (
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 	"github.com/azurlanebob/go-chat/internal/repository"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var directorTracer = otel.Tracer("azurlanebob/go-chat/director")
 
 // SceneDirector orchestrates narrator scene descriptions and sequential multi-NPC replies.
 type SceneDirector struct {
@@ -87,6 +93,14 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 // UpdateScene mutates room scene state (location/weather/time/atmosphere), broadcasts scene.updated,
 // and triggers a narrator description + NPC reactions.
 func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next domain.SceneSnapshot) ([]domain.Message, error) {
+	ctx, span := directorTracer.Start(ctx, "ws.scene_update", trace.WithSpanKind(trace.SpanKindServer))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("chat.room_id", roomID),
+		attribute.String("scene.weather", next.Weather),
+		attribute.String("scene.location", next.Location),
+	)
+
 	rc := d.GetOrDefaultRoom(roomID)
 	if next.Location != "" {
 		rc.Scene.Location = next.Location
@@ -118,6 +132,14 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 
 // HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
 func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID, senderName, content string) ([]domain.Message, error) {
+	ctx, span := directorTracer.Start(ctx, "ws.user_message", trace.WithSpanKind(trace.SpanKindServer))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("chat.room_id", roomID),
+		attribute.String("chat.sender_name", senderName),
+		attribute.Int("chat.content_chars", len([]rune(content))),
+	)
+
 	rc := d.GetOrDefaultRoom(roomID)
 	if senderID == "" {
 		senderID = "player-1"
@@ -185,8 +207,18 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			Scene:      &sceneCopy,
 		})
 
-		fullContent, err := d.streamer.StreamTurn(ctx, rc, history, turn, reason, func(chunk string) error {
-			return d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		turnCtx, turnSpan := directorTracer.Start(ctx, "llm.stream_turn", trace.WithSpanKind(trace.SpanKindClient))
+		turnSpan.SetAttributes(
+			attribute.String("chat.room_id", rc.RoomID),
+			attribute.String("speaker.type", string(turn.SenderType)),
+			attribute.String("speaker.id", turn.SenderID),
+			attribute.String("speaker.name", turn.SenderName),
+			attribute.String("scene.weather", rc.Scene.Weather),
+			attribute.String("scene.location", rc.Scene.Location),
+		)
+
+		fullContent, err := d.streamer.StreamTurn(turnCtx, rc, history, turn, reason, func(chunk string) error {
+			return d.broker.Publish(turnCtx, rc.RoomID, domain.WSEvent{
 				Type:       "message.stream.delta",
 				RoomID:     rc.RoomID,
 				MessageID:  msgID,
@@ -197,6 +229,9 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			})
 		})
 		if err != nil {
+			turnSpan.RecordError(err)
+			turnSpan.SetStatus(codes.Error, err.Error())
+			turnSpan.End()
 			if d.logger != nil {
 				d.logger.Error("director.stream_turn_failed", "room_id", rc.RoomID, "speaker", turn.SenderID, "error", err.Error())
 			}
@@ -208,6 +243,8 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			})
 			return generated, err
 		}
+		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
+		turnSpan.End()
 
 		now := time.Now().UTC().Format(time.RFC3339)
 		completed := domain.Message{
@@ -221,9 +258,15 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			CreatedAt:     now,
 		}
 
-		if err := d.repo.SaveMessage(ctx, completed); err != nil {
+		saveCtx, saveSpan := directorTracer.Start(ctx, "tidb.save_message")
+		saveSpan.SetAttributes(attribute.String("db.system", "mysql"), attribute.String("db.operation", "INSERT"), attribute.String("db.sql.table", "chat_messages"))
+		if err := d.repo.SaveMessage(saveCtx, completed); err != nil {
+			saveSpan.RecordError(err)
+			saveSpan.SetStatus(codes.Error, err.Error())
+			saveSpan.End()
 			return generated, err
 		}
+		saveSpan.End()
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
 		}

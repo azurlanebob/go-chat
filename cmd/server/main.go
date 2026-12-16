@@ -16,6 +16,7 @@ import (
 	httpapi "github.com/azurlanebob/go-chat/internal/http"
 	"github.com/azurlanebob/go-chat/internal/repository"
 	"github.com/azurlanebob/go-chat/internal/service"
+	"github.com/azurlanebob/go-chat/internal/telemetry"
 )
 
 func main() {
@@ -26,6 +27,18 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
+
+	// 0. OpenTelemetry Distributed Tracing (OTLP -> New Relic / Grafana Tempo)
+	shutdownTracer, err := telemetry.InitTracer(context.Background(), cfg.ServiceName, cfg.AppEnv, cfg.OtelEndpoint, cfg.NewRelicLicenseKey, logger)
+	if err != nil {
+		logger.Warn("otel.init_failed", "error", err.Error())
+	} else {
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = shutdownTracer(shutCtx)
+		}()
+	}
 
 	// 1. Redis Sentinel (Hot Cache + Cross-Pod Pub/Sub) with graceful in-memory fallback
 	var (

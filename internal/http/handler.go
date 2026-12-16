@@ -13,7 +13,13 @@ import (
 	"github.com/azurlanebob/go-chat/internal/repository"
 	"github.com/azurlanebob/go-chat/internal/service"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var httpTracer = otel.Tracer("azurlanebob/go-chat/http")
 
 type Handler struct {
 	hotPath  *service.HotPathService
@@ -49,7 +55,44 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /v1/rooms/{roomId}/messages", h.handleListMessages)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
-	return corsMiddleware(mux)
+	return corsMiddleware(otelHTTPMiddleware(mux))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func otelHTTPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Skip hijacked WebSocket upgrade so ResponseWriter keeps http.Hijacker intact
+		if r.Header.Get("Upgrade") == "websocket" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := httpTracer.Start(ctx, r.Method+" "+r.URL.Path, trace.WithSpanKind(trace.SpanKindServer))
+		defer span.End()
+
+		if sc := span.SpanContext(); sc.HasTraceID() {
+			w.Header().Set("X-Trace-Id", sc.TraceID().String())
+		}
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		span.SetAttributes(
+			attribute.String("http.method", r.Method),
+			attribute.String("http.target", r.URL.Path),
+			attribute.Int("http.status_code", rec.status),
+			attribute.String("engine", domain.EngineName),
+		)
+	})
 }
 
 func corsMiddleware(next http.Handler) http.Handler {

@@ -26,6 +26,9 @@ type Config struct {
 	GeminiAPIKey       string
 	GeminiModel        string
 	MaxTurnsPerRound   int
+	NewRelicLicenseKey string
+	OtelEndpoint       string
+	ServiceName        string
 }
 
 func Load() Config {
@@ -65,6 +68,9 @@ func Load() Config {
 		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		MaxTurnsPerRound:   maxTurns,
+		NewRelicLicenseKey: strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
+		OtelEndpoint:       strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
+		ServiceName:        getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),
 	}
 }
 
