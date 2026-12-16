@@ -1,34 +1,46 @@
 package config
 
 import (
+	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
+type LLMProviderEndpoint struct {
+	Name    string
+	BaseURL string
+	APIKey  string
+	Model   string
+}
+
 type Config struct {
-	Port               string
-	LogLevel           string
-	AppEnv             string
-	RedisSentinelHosts []string
-	RedisMasterName    string
-	RedisPassword      string
-	TiDBHost           string
-	TiDBPort           string
-	TiDBUser           string
-	TiDBPassword       string
-	TiDBDatabase       string
-	TiDBTLS            bool
-	LLMProvider        string
-	LLMBaseURL         string
-	LLMAPIKey          string
-	LLMModel           string
-	GeminiAPIKey       string
-	GeminiModel        string
-	MaxTurnsPerRound   int
-	NewRelicLicenseKey string
-	OtelEndpoint       string
-	ServiceName        string
+	Port                string
+	LogLevel            string
+	AppEnv              string
+	RedisSentinelHosts  []string
+	RedisMasterName     string
+	RedisPassword       string
+	TiDBHost            string
+	TiDBPort            string
+	TiDBUser            string
+	TiDBPassword        string
+	TiDBDatabase        string
+	TiDBTLS             bool
+	LLMProvider         string
+	LLMBaseURL          string
+	LLMAPIKey           string
+	LLMModel            string
+	LLMEndpoints        []LLMProviderEndpoint
+	LLMFallbackCooldown time.Duration
+	GeminiAPIKey        string
+	GeminiModel         string
+	MaxTurnsPerRound    int
+	NewRelicLicenseKey  string
+	OtelEndpoint        string
+	ServiceName         string
 }
 
 func Load() Config {
@@ -48,29 +60,93 @@ func Load() Config {
 		}
 	}
 
+	cooldownSec := 300
+	if v := strings.TrimSpace(os.Getenv("LLM_FALLBACK_COOLDOWN_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 10 && parsed <= 3600 {
+			cooldownSec = parsed
+		}
+	}
+
+	primaryBase := strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/")
+	primaryKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+	primaryModel := getEnv("LLM_MODEL", "qwen2.5:7b")
+
+	var endpoints []LLMProviderEndpoint
+	if primaryBase != "" {
+		endpoints = append(endpoints, LLMProviderEndpoint{
+			Name:    getEnv("LLM_PROVIDER_NAME", inferProviderName(primaryBase, "primary")),
+			BaseURL: primaryBase,
+			APIKey:  primaryKey,
+			Model:   primaryModel,
+		})
+	}
+	for i := 1; i <= 5; i++ {
+		prefix := fmt.Sprintf("LLM_FALLBACK_%d_", i)
+		fbBase := strings.TrimRight(strings.TrimSpace(os.Getenv(prefix+"BASE_URL")), "/")
+		if fbBase == "" {
+			continue
+		}
+		fbModel := strings.TrimSpace(os.Getenv(prefix + "MODEL"))
+		if fbModel == "" {
+			fbModel = primaryModel
+		}
+		endpoints = append(endpoints, LLMProviderEndpoint{
+			Name:    getEnv(prefix+"NAME", inferProviderName(fbBase, fmt.Sprintf("fallback-%d", i))),
+			BaseURL: fbBase,
+			APIKey:  strings.TrimSpace(os.Getenv(prefix + "API_KEY")),
+			Model:   fbModel,
+		})
+	}
+
 	return Config{
-		Port:               getEnv("PORT", "8083"),
-		LogLevel:           getEnv("LOG_LEVEL", "info"),
-		AppEnv:             getEnv("APP_ENV", "production"),
-		RedisSentinelHosts: sentinels,
-		RedisMasterName:    getEnv("REDIS_MASTER_NAME", "mymaster"),
-		RedisPassword:      os.Getenv("REDIS_PASSWORD"),
-		TiDBHost:           os.Getenv("TIDB_HOST"),
-		TiDBPort:           getEnv("TIDB_PORT", "4000"),
-		TiDBUser:           os.Getenv("TIDB_USER"),
-		TiDBPassword:       os.Getenv("TIDB_PASSWORD"),
-		TiDBDatabase:       getEnv("TIDB_DATABASE", "azurlane"),
-		TiDBTLS:            getEnv("TIDB_TLS", "true") == "true",
-		LLMProvider:        getEnv("LLM_PROVIDER", "auto"),
-		LLMBaseURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/"),
-		LLMAPIKey:          strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		LLMModel:           getEnv("LLM_MODEL", "qwen2.5:7b"),
-		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
-		MaxTurnsPerRound:   maxTurns,
-		NewRelicLicenseKey: strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
-		OtelEndpoint:       strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
-		ServiceName:        getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),
+		Port:                getEnv("PORT", "8083"),
+		LogLevel:            getEnv("LOG_LEVEL", "info"),
+		AppEnv:              getEnv("APP_ENV", "production"),
+		RedisSentinelHosts:  sentinels,
+		RedisMasterName:     getEnv("REDIS_MASTER_NAME", "mymaster"),
+		RedisPassword:       os.Getenv("REDIS_PASSWORD"),
+		TiDBHost:            os.Getenv("TIDB_HOST"),
+		TiDBPort:            getEnv("TIDB_PORT", "4000"),
+		TiDBUser:            os.Getenv("TIDB_USER"),
+		TiDBPassword:        os.Getenv("TIDB_PASSWORD"),
+		TiDBDatabase:        getEnv("TIDB_DATABASE", "azurlane"),
+		TiDBTLS:             getEnv("TIDB_TLS", "true") == "true",
+		LLMProvider:         getEnv("LLM_PROVIDER", "auto"),
+		LLMBaseURL:          primaryBase,
+		LLMAPIKey:           primaryKey,
+		LLMModel:            primaryModel,
+		LLMEndpoints:        endpoints,
+		LLMFallbackCooldown: time.Duration(cooldownSec) * time.Second,
+		GeminiAPIKey:        strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:         getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
+		MaxTurnsPerRound:    maxTurns,
+		NewRelicLicenseKey:  strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
+		OtelEndpoint:        strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
+		ServiceName:         getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),
+	}
+}
+
+func inferProviderName(rawURL, fallback string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fallback
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case strings.Contains(host, "groq"):
+		return "groq"
+	case strings.Contains(host, "gptproto"):
+		return "gptproto"
+	case strings.Contains(host, "openrouter"):
+		return "openrouter"
+	case strings.Contains(host, "cerebras"):
+		return "cerebras"
+	case strings.Contains(host, "github"):
+		return "github-models"
+	case strings.Contains(host, "googleapis"):
+		return "gemini"
+	default:
+		return host
 	}
 }
 

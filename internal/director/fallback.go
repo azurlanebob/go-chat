@@ -1,0 +1,198 @@
+package director
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+var llmRouterTracer = otel.Tracer("azurlanebob/go-chat/llm-router")
+
+// ProviderHTTPError preserves HTTP status and Retry-After hints so the fallback router
+// can distinguish quota/rate-limit (429/402) from transient server errors (5xx).
+type ProviderHTTPError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *ProviderHTTPError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("llm provider status %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("llm provider returned status %d", e.StatusCode)
+}
+
+func parseRetryAfterHeader(h http.Header) time.Duration {
+	if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	if raw := strings.TrimSpace(h.Get("x-ratelimit-reset-requests")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// NamedStreamer binds a human-readable provider name & model to an LLMStreamer implementation.
+type NamedStreamer struct {
+	Name     string
+	Model    string
+	Streamer LLMStreamer
+}
+
+// FallbackStreamer routes LLM streaming turns across an ordered list of providers.
+// When a provider fails (e.g. HTTP 429 quota exhausted, 402 credits depleted, 5xx, timeout),
+// it marks that provider in cooldown and seamlessly fails over to the next healthy provider.
+type FallbackStreamer struct {
+	providers       []NamedStreamer
+	defaultCooldown time.Duration
+	logger          *slog.Logger
+
+	mu            sync.Mutex
+	cooldownUntil map[string]time.Time
+	nowFunc       func() time.Time
+}
+
+func NewFallbackStreamer(providers []NamedStreamer, defaultCooldown time.Duration, logger *slog.Logger) *FallbackStreamer {
+	if defaultCooldown <= 0 {
+		defaultCooldown = 5 * time.Minute
+	}
+	return &FallbackStreamer{
+		providers:       providers,
+		defaultCooldown: defaultCooldown,
+		logger:          logger,
+		cooldownUntil:   make(map[string]time.Time, len(providers)),
+		nowFunc:         time.Now,
+	}
+}
+
+func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error) {
+	if len(f.providers) == 0 {
+		return "", fmt.Errorf("no llm providers configured")
+	}
+
+	ctx, span := llmRouterTracer.Start(ctx, "LLM.FallbackStreamTurn")
+	defer span.End()
+
+	candidates := f.orderedCandidates()
+	var lastErr error
+
+	for idx, p := range candidates {
+		emittedAny := false
+		wrappedOnChunk := func(chunk string) error {
+			emittedAny = true
+			return onChunk(chunk)
+		}
+
+		full, err := p.Streamer.StreamTurn(ctx, room, history, turn, triggerReason, wrappedOnChunk)
+		if err == nil && strings.TrimSpace(full) != "" {
+			span.SetAttributes(
+				attribute.String("llm.provider", p.Name),
+				attribute.String("llm.model", p.Model),
+				attribute.Bool("llm.fallback_used", idx > 0 || p.Name != f.providers[0].Name),
+			)
+			return full, nil
+		}
+
+		if err == nil {
+			err = fmt.Errorf("provider %s returned empty content", p.Name)
+		}
+		lastErr = err
+
+		// Do not stitch partial output from two different providers if chunks already streamed to client.
+		if emittedAny || ctx.Err() != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return full, err
+		}
+
+		cooldown := f.computeCooldown(err)
+		f.markCooldown(p.Name, cooldown)
+
+		if f.logger != nil {
+			f.logger.Warn("llm.provider_fallback",
+				"failed_provider", p.Name,
+				"model", p.Model,
+				"cooldown_sec", int(cooldown.Seconds()),
+				"error", err.Error(),
+			)
+		}
+		span.AddEvent("llm.provider_failed",
+			// attach concise failure metadata for New Relic trace inspection
+		)
+	}
+
+	if lastErr != nil {
+		span.RecordError(lastErr)
+		span.SetStatus(codes.Error, lastErr.Error())
+	}
+	return "", fmt.Errorf("all %d llm providers failed (last error: %w)", len(candidates), lastErr)
+}
+
+func (f *FallbackStreamer) orderedCandidates() []NamedStreamer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	now := f.nowFunc()
+	healthy := make([]NamedStreamer, 0, len(f.providers))
+	cooling := make([]NamedStreamer, 0, len(f.providers))
+
+	for _, p := range f.providers {
+		until, ok := f.cooldownUntil[p.Name]
+		if !ok || !now.Before(until) {
+			delete(f.cooldownUntil, p.Name)
+			healthy = append(healthy, p)
+		} else {
+			cooling = append(cooling, p)
+		}
+	}
+
+	// Always try healthy providers first; if all fail, still attempt cooling providers as a last resort.
+	return append(healthy, cooling...)
+}
+
+func (f *FallbackStreamer) markCooldown(name string, d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cooldownUntil[name] = f.nowFunc().Add(d)
+}
+
+func (f *FallbackStreamer) computeCooldown(err error) time.Duration {
+	var httpErr *ProviderHTTPError
+	if errors.As(err, &httpErr) {
+		switch {
+		case httpErr.StatusCode == http.StatusTooManyRequests:
+			if httpErr.RetryAfter > 0 {
+				if httpErr.RetryAfter < 30*time.Second {
+					return 30 * time.Second
+				}
+				if httpErr.RetryAfter > 30*time.Minute {
+					return 30 * time.Minute
+				}
+				return httpErr.RetryAfter
+			}
+			return f.defaultCooldown
+		case httpErr.StatusCode == http.StatusPaymentRequired:
+			return 15 * time.Minute
+		case httpErr.StatusCode >= 500:
+			return 2 * time.Minute
+		}
+	}
+	return 2 * time.Minute
+}

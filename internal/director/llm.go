@@ -77,7 +77,11 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("gemini returned status %d", resp.StatusCode)
+		return "", &ProviderHTTPError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header),
+			Message:    "gemini returned error",
+		}
 	}
 
 	var full strings.Builder
@@ -196,7 +200,11 @@ func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.R
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("openai-compatible provider returned status %d", resp.StatusCode)
+		return "", &ProviderHTTPError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header),
+			Message:    "openai-compatible provider returned error",
+		}
 	}
 
 	var full strings.Builder

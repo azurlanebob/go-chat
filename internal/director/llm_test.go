@@ -63,3 +63,55 @@ func TestOpenAICompatibleStreamerParsesSSE(t *testing.T) {
 		t.Fatalf("unexpected chunks: %+v", received)
 	}
 }
+
+func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
+	primaryHits := 0
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits++
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limit exceeded"}`))
+	}))
+	defer primarySrv.Close()
+
+	secondaryHits := 0
+	secondarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondaryHits++
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"備援酒館已就緒\"}}]}\n\n")
+		fmt.Fprintf(w, "data: [DONE]\n\n")
+	}))
+	defer secondarySrv.Close()
+
+	router := director.NewFallbackStreamer([]director.NamedStreamer{
+		{Name: "groq", Model: "qwen/qwen3.8-27b", Streamer: director.NewOpenAICompatibleStreamer(primarySrv.URL, "k1", "qwen/qwen3.8-27b")},
+		{Name: "gptproto", Model: "gpt-4o-mini", Streamer: director.NewOpenAICompatibleStreamer(secondarySrv.URL, "k2", "gpt-4o-mini")},
+	}, 0, nil)
+
+	room := domain.RoomContext{RoomID: "tavern-1", Scene: domain.SceneSnapshot{Location: "港邊酒館"}}
+	turn := director.TurnSpec{SenderType: domain.SenderNarrator, SenderID: "narrator", SenderName: "場景旁白"}
+
+	// First call: primary returns 429 -> seamlessly fails over to secondary
+	got1, err := router.StreamTurn(context.Background(), room, nil, turn, "測試", func(string) error { return nil })
+	if err != nil {
+		t.Fatalf("first StreamTurn failed: %v", err)
+	}
+	if got1 != "備援酒館已就緒" {
+		t.Fatalf("unexpected first output: %q", got1)
+	}
+	if primaryHits != 1 || secondaryHits != 1 {
+		t.Fatalf("expected primary=1 secondary=1, got primary=%d secondary=%d", primaryHits, secondaryHits)
+	}
+
+	// Second call within cooldown: skips primary completely and hits secondary directly
+	got2, err := router.StreamTurn(context.Background(), room, nil, turn, "測試2", func(string) error { return nil })
+	if err != nil {
+		t.Fatalf("second StreamTurn failed: %v", err)
+	}
+	if got2 != "備援酒館已就緒" {
+		t.Fatalf("unexpected second output: %q", got2)
+	}
+	if primaryHits != 1 || secondaryHits != 2 {
+		t.Fatalf("expected primary skipped during cooldown (primary=1 secondary=2), got primary=%d secondary=%d", primaryHits, secondaryHits)
+	}
+}

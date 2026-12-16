@@ -85,12 +85,9 @@ func main() {
 		logger.Info("tidb.not_configured_using_memory")
 	}
 
-	// 3. Multi-Provider LLM Streamer (OpenAI-compatible Ollama/Groq/OpenRouter, Gemini, or Stub)
+	// 3. Multi-Provider LLM Streamer with automatic fallback & cooldown (e.g. Groq -> GPTProto -> OpenRouter)
 	var streamer director.LLMStreamer
 	switch cfg.LLMProvider {
-	case "openai_compatible":
-		streamer = director.NewOpenAICompatibleStreamer(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
-		logger.Info("llm.openai_compatible_enabled", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
 	case "gemini":
 		streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
 		logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
@@ -98,10 +95,24 @@ func main() {
 		streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
 		logger.Info("llm.stub_streamer_enabled")
 	default:
-		// auto selection priority: OpenAI-compatible (LLM_BASE_URL) -> Gemini (GEMINI_API_KEY) -> Stub
-		if cfg.LLMBaseURL != "" {
-			streamer = director.NewOpenAICompatibleStreamer(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
-			logger.Info("llm.openai_compatible_enabled", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
+		if len(cfg.LLMEndpoints) > 0 {
+			chain := make([]director.NamedStreamer, 0, len(cfg.LLMEndpoints))
+			names := make([]string, 0, len(cfg.LLMEndpoints))
+			for _, ep := range cfg.LLMEndpoints {
+				chain = append(chain, director.NamedStreamer{
+					Name:     ep.Name,
+					Model:    ep.Model,
+					Streamer: director.NewOpenAICompatibleStreamer(ep.BaseURL, ep.APIKey, ep.Model),
+				})
+				names = append(names, fmt.Sprintf("%s(%s)", ep.Name, ep.Model))
+			}
+			if len(chain) == 1 {
+				streamer = chain[0].Streamer
+				logger.Info("llm.openai_compatible_enabled", "provider", chain[0].Name, "model", chain[0].Model)
+			} else {
+				streamer = director.NewFallbackStreamer(chain, cfg.LLMFallbackCooldown, logger)
+				logger.Info("llm.fallback_router_enabled", "chain", names, "cooldown_sec", int(cfg.LLMFallbackCooldown.Seconds()))
+			}
 		} else if cfg.GeminiAPIKey != "" {
 			streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
 			logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
