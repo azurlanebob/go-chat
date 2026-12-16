@@ -43,6 +43,14 @@ func NewGeminiStreamer(apiKey, model string) *GeminiStreamer {
 	}
 }
 
+func (g *GeminiStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
+	return domain.LLMStatusSnapshot{
+		ActiveProvider: "gemini",
+		ActiveModel:    g.model,
+		Chain:          []domain.LLMProviderHealth{{Name: "gemini", Model: g.model, Healthy: true}},
+	}
+}
+
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
 	userPrompt := buildHistoryPrompt(history)
@@ -166,6 +174,14 @@ func NewOpenAICompatibleStreamer(baseURL, apiKey, model string) *OpenAICompatibl
 	}
 }
 
+func (o *OpenAICompatibleStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
+	return domain.LLMStatusSnapshot{
+		ActiveProvider: "openai-compatible",
+		ActiveModel:    o.model,
+		Chain:          []domain.LLMProviderHealth{{Name: "openai-compatible", Model: o.model, Healthy: true}},
+	}
+}
+
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	systemPrompt := buildSystemPrompt(room, turn, triggerReason)
 	userPrompt := buildHistoryPrompt(history)
@@ -246,6 +262,14 @@ func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.R
 // StubStreamer provides deterministic multi-NPC + narrator streaming when no LLM provider is configured.
 type StubStreamer struct {
 	ChunkDelay time.Duration
+}
+
+func (s *StubStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
+	return domain.LLMStatusSnapshot{
+		ActiveProvider: "stub",
+		ActiveModel:    "deterministic-stub",
+		Chain:          []domain.LLMProviderHealth{{Name: "stub", Model: "deterministic-stub", Healthy: true}},
+	}
 }
 
 func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {

@@ -119,11 +119,16 @@ func corsMiddleware(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	var llmStatus *domain.LLMStatusSnapshot
+	if h.director != nil {
+		llmStatus = h.director.LLMStatus()
+	}
 	writeJSON(w, http.StatusOK, domain.HealthResponse{
 		Status:    "ok",
 		Service:   "chat-hotpath",
 		Engine:    domain.EngineName,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		LLM:       llmStatus,
 	})
 }
 
@@ -181,13 +186,14 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cleanup()
 
-	// Send initial room scene snapshot on connect
+	// Send initial room scene & live LLM status snapshot on connect
 	rc := h.director.GetOrDefaultRoom(roomID)
 	sceneCopy := rc.Scene
 	_ = conn.WriteJSON(domain.WSEvent{
 		Type:      "scene.snapshot",
 		RoomID:    roomID,
 		Scene:     &sceneCopy,
+		LLM:       h.director.LLMStatus(),
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	})
 

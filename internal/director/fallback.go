@@ -49,6 +49,32 @@ func parseRetryAfterHeader(h http.Header) time.Duration {
 	return 0
 }
 
+// LLMStatusReporter exposes the current active LLM provider and fallback chain health.
+type LLMStatusReporter interface {
+	StatusSnapshot() domain.LLMStatusSnapshot
+}
+
+// LLMCallMeta carries the resolved provider/model for a single StreamTurn call via context.
+type LLMCallMeta struct {
+	Provider     string
+	Model        string
+	FallbackUsed bool
+}
+
+type llmCallMetaKey struct{}
+
+func WithLLMCallMeta(ctx context.Context, meta *LLMCallMeta) context.Context {
+	return context.WithValue(ctx, llmCallMetaKey{}, meta)
+}
+
+func recordLLMCallMeta(ctx context.Context, provider, model string, fallbackUsed bool) {
+	if meta, ok := ctx.Value(llmCallMetaKey{}).(*LLMCallMeta); ok && meta != nil {
+		meta.Provider = provider
+		meta.Model = model
+		meta.FallbackUsed = fallbackUsed
+	}
+}
+
 // NamedStreamer binds a human-readable provider name & model to an LLMStreamer implementation.
 type NamedStreamer struct {
 	Name     string
@@ -95,17 +121,22 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 
 	for idx, p := range candidates {
 		emittedAny := false
+		isFallback := idx > 0 || p.Name != f.providers[0].Name
 		wrappedOnChunk := func(chunk string) error {
+			if !emittedAny {
+				recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
+			}
 			emittedAny = true
 			return onChunk(chunk)
 		}
 
 		full, err := p.Streamer.StreamTurn(ctx, room, history, turn, triggerReason, wrappedOnChunk)
 		if err == nil && strings.TrimSpace(full) != "" {
+			recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
 			span.SetAttributes(
 				attribute.String("llm.provider", p.Name),
 				attribute.String("llm.model", p.Model),
-				attribute.Bool("llm.fallback_used", idx > 0 || p.Name != f.providers[0].Name),
+				attribute.Bool("llm.fallback_used", isFallback),
 			)
 			return full, nil
 		}
@@ -165,6 +196,53 @@ func (f *FallbackStreamer) orderedCandidates() []NamedStreamer {
 
 	// Always try healthy providers first; if all fail, still attempt cooling providers as a last resort.
 	return append(healthy, cooling...)
+}
+
+func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	now := f.nowFunc()
+	chain := make([]domain.LLMProviderHealth, 0, len(f.providers))
+	activeProvider := ""
+	activeModel := ""
+
+	for _, p := range f.providers {
+		until, ok := f.cooldownUntil[p.Name]
+		healthy := !ok || !now.Before(until)
+		rem := 0
+		if !healthy {
+			rem = int(time.Until(until).Seconds())
+			if rem < 1 {
+				rem = 1
+			}
+		} else {
+			delete(f.cooldownUntil, p.Name)
+			if activeProvider == "" {
+				activeProvider = p.Name
+				activeModel = p.Model
+			}
+		}
+		chain = append(chain, domain.LLMProviderHealth{
+			Name:               p.Name,
+			Model:              p.Model,
+			Healthy:            healthy,
+			CooldownRemainingS: rem,
+		})
+	}
+
+	if activeProvider == "" && len(f.providers) > 0 {
+		activeProvider = f.providers[0].Name
+		activeModel = f.providers[0].Model
+	}
+
+	fallbackActive := len(f.providers) > 0 && activeProvider != f.providers[0].Name
+	return domain.LLMStatusSnapshot{
+		ActiveProvider: activeProvider,
+		ActiveModel:    activeModel,
+		FallbackActive: fallbackActive,
+		Chain:          chain,
+	}
 }
 
 func (f *FallbackStreamer) markCooldown(name string, d time.Duration) {

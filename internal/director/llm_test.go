@@ -92,12 +92,20 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 	turn := director.TurnSpec{SenderType: domain.SenderNarrator, SenderID: "narrator", SenderName: "場景旁白"}
 
 	// First call: primary returns 429 -> seamlessly fails over to secondary
-	got1, err := router.StreamTurn(context.Background(), room, nil, turn, "測試", func(string) error { return nil })
+	meta := &director.LLMCallMeta{}
+	got1, err := router.StreamTurn(director.WithLLMCallMeta(context.Background(), meta), room, nil, turn, "測試", func(string) error { return nil })
 	if err != nil {
 		t.Fatalf("first StreamTurn failed: %v", err)
 	}
 	if got1 != "備援酒館已就緒" {
 		t.Fatalf("unexpected first output: %q", got1)
+	}
+	if meta.Provider != "gptproto" || meta.Model != "gpt-4o-mini" || !meta.FallbackUsed {
+		t.Fatalf("unexpected call meta: %+v", meta)
+	}
+	snap := router.StatusSnapshot()
+	if snap.ActiveProvider != "gptproto" || !snap.FallbackActive || len(snap.Chain) != 2 || snap.Chain[0].Healthy || !snap.Chain[1].Healthy {
+		t.Fatalf("unexpected status snapshot after 429: %+v", snap)
 	}
 	if primaryHits != 1 || secondaryHits != 1 {
 		t.Fatalf("expected primary=1 secondary=1, got primary=%d secondary=%d", primaryHits, secondaryHits)

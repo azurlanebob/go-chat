@@ -51,6 +51,15 @@ func NewSceneDirector(
 	}
 }
 
+// LLMStatus returns the active LLM provider and fallback chain health snapshot, if supported.
+func (d *SceneDirector) LLMStatus() *domain.LLMStatusSnapshot {
+	if reporter, ok := d.streamer.(LLMStatusReporter); ok {
+		snap := reporter.StatusSnapshot()
+		return &snap
+	}
+	return nil
+}
+
 // GetOrDefaultRoom returns the active scene and NPC roster for a room.
 func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	d.mu.RLock()
@@ -207,7 +216,8 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			Scene:      &sceneCopy,
 		})
 
-		turnCtx, turnSpan := directorTracer.Start(ctx, "llm.stream_turn", trace.WithSpanKind(trace.SpanKindClient))
+		turnMeta := &LLMCallMeta{}
+		turnCtx, turnSpan := directorTracer.Start(WithLLMCallMeta(ctx, turnMeta), "llm.stream_turn", trace.WithSpanKind(trace.SpanKindClient))
 		turnSpan.SetAttributes(
 			attribute.String("chat.room_id", rc.RoomID),
 			attribute.String("speaker.type", string(turn.SenderType)),
@@ -217,16 +227,25 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			attribute.String("scene.location", rc.Scene.Location),
 		)
 
+		firstChunk := true
 		fullContent, err := d.streamer.StreamTurn(turnCtx, rc, history, turn, reason, func(chunk string) error {
-			return d.broker.Publish(turnCtx, rc.RoomID, domain.WSEvent{
-				Type:       "message.stream.delta",
-				RoomID:     rc.RoomID,
-				MessageID:  msgID,
-				SenderType: turn.SenderType,
-				SenderID:   turn.SenderID,
-				SenderName: turn.SenderName,
-				Chunk:      chunk,
-			})
+			evt := domain.WSEvent{
+				Type:        "message.stream.delta",
+				RoomID:      rc.RoomID,
+				MessageID:   msgID,
+				SenderType:  turn.SenderType,
+				SenderID:    turn.SenderID,
+				SenderName:  turn.SenderName,
+				Chunk:       chunk,
+				LLMProvider: turnMeta.Provider,
+				LLMModel:    turnMeta.Model,
+				LLMFallback: turnMeta.FallbackUsed,
+			}
+			if firstChunk {
+				firstChunk = false
+				evt.LLM = d.LLMStatus()
+			}
+			return d.broker.Publish(turnCtx, rc.RoomID, evt)
 		})
 		if err != nil {
 			turnSpan.RecordError(err)
@@ -271,16 +290,28 @@ func (d *SceneDirector) RunRound(ctx context.Context, rc domain.RoomContext, inc
 			_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
 		}
 
+		if turnMeta.Provider == "" {
+			if st := d.LLMStatus(); st != nil {
+				turnMeta.Provider = st.ActiveProvider
+				turnMeta.Model = st.ActiveModel
+				turnMeta.FallbackUsed = st.FallbackActive
+			}
+		}
+
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-			Type:       "message.stream.end",
-			RoomID:     rc.RoomID,
-			MessageID:  completed.ID,
-			SenderType: completed.SenderType,
-			SenderID:   completed.SenderID,
-			SenderName: turn.SenderName,
-			Content:    completed.Content,
-			Scene:      &sceneCopy,
-			CreatedAt:  completed.CreatedAt,
+			Type:        "message.stream.end",
+			RoomID:      rc.RoomID,
+			MessageID:   completed.ID,
+			SenderType:  completed.SenderType,
+			SenderID:    completed.SenderID,
+			SenderName:  turn.SenderName,
+			Content:     completed.Content,
+			Scene:       &sceneCopy,
+			LLM:         d.LLMStatus(),
+			LLMProvider: turnMeta.Provider,
+			LLMModel:    turnMeta.Model,
+			LLMFallback: turnMeta.FallbackUsed,
+			CreatedAt:   completed.CreatedAt,
 		})
 
 		// Feed completed message into history so the next NPC reacts naturally to what was just said

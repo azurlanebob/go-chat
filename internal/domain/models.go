@@ -48,11 +48,26 @@ type MessagesResponse struct {
 	Meta MessagesMeta `json:"meta"`
 }
 
+type LLMProviderHealth struct {
+	Name               string `json:"name"`
+	Model              string `json:"model"`
+	Healthy            bool   `json:"healthy"`
+	CooldownRemainingS int    `json:"cooldown_remaining_sec,omitempty"`
+}
+
+type LLMStatusSnapshot struct {
+	ActiveProvider string              `json:"active_provider"`
+	ActiveModel    string              `json:"active_model"`
+	FallbackActive bool                `json:"fallback_active"`
+	Chain          []LLMProviderHealth `json:"chain"`
+}
+
 type HealthResponse struct {
-	Status    string `json:"status"`
-	Service   string `json:"service"`
-	Engine    string `json:"engine"`
-	Timestamp string `json:"timestamp"`
+	Status    string             `json:"status"`
+	Service   string             `json:"service"`
+	Engine    string             `json:"engine"`
+	Timestamp string             `json:"timestamp"`
+	LLM       *LLMStatusSnapshot `json:"llm,omitempty"`
 }
 
 type NPC struct {
@@ -69,17 +84,21 @@ type RoomContext struct {
 }
 
 type WSEvent struct {
-	Type          string         `json:"type"`
-	RoomID        string         `json:"room_id,omitempty"`
-	MessageID     string         `json:"message_id,omitempty"`
-	SenderType    SenderType     `json:"sender_type,omitempty"`
-	SenderID      string         `json:"sender_id,omitempty"`
-	SenderName    string         `json:"sender_name,omitempty"`
-	Content       string         `json:"content,omitempty"`
-	Chunk         string         `json:"chunk,omitempty"`
-	Scene         *SceneSnapshot `json:"scene,omitempty"`
-	CreatedAt     string         `json:"created_at,omitempty"`
-	Error         string         `json:"error,omitempty"`
+	Type        string             `json:"type"`
+	RoomID      string             `json:"room_id,omitempty"`
+	MessageID   string             `json:"message_id,omitempty"`
+	SenderType  SenderType         `json:"sender_type,omitempty"`
+	SenderID    string             `json:"sender_id,omitempty"`
+	SenderName  string             `json:"sender_name,omitempty"`
+	Content     string             `json:"content,omitempty"`
+	Chunk       string             `json:"chunk,omitempty"`
+	Scene       *SceneSnapshot     `json:"scene,omitempty"`
+	LLM         *LLMStatusSnapshot `json:"llm,omitempty"`
+	LLMProvider string             `json:"llm_provider,omitempty"`
+	LLMModel    string             `json:"llm_model,omitempty"`
+	LLMFallback bool               `json:"llm_fallback,omitempty"`
+	CreatedAt   string             `json:"created_at,omitempty"`
+	Error       string             `json:"error,omitempty"`
 }
 
 func NewULID() string {
