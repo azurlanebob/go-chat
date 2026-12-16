@@ -217,16 +217,33 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 			VisibleEquipment: []string{"符文戰錘"},
 		},
 	})
-	// Only innkeeper knows about卡爾's secret healing ability; knight does not.
+	// Only innkeeper knows about卡爾's secret healing ability at Star Year 1100; knight does not.
+	// Also add a future 1105 fact for innkeeper that MUST NOT leak while character is at 1100!
+	t1100 := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 18, Minute: 0}
+	t1105 := domain.StarTime{Year: 1105, Month: 1, Day: 1, Hour: 18, Minute: 0}
 	_ = repo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
-		ID:              "01JKNOW0000000000000000001",
-		NPCID:           "npc-innkeeper",
-		TargetCharID:    charID,
-		FactCategory:    "skill",
-		FactContent:     "暗中精通聖光治癒",
-		SourceType:      "self_disclosed",
-		SourceActorName: "卡爾",
-		LearnedAt:       "2026-12-16T11:30:00Z",
+		ID:                   "01JKNOW0000000000000000001",
+		NPCID:                "npc-innkeeper",
+		TargetCharID:         charID,
+		FactCategory:         "skill",
+		FactContent:          "暗中精通聖光治癒",
+		SourceType:           "self_disclosed",
+		SourceActorName:      "無名旅人",
+		LearnedAt:            "2026-12-16T11:30:00Z",
+		LearnedStarTime:      &t1100,
+		LearnedStarTimestamp: t1100.ToTimestamp(),
+	})
+	_ = repo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
+		ID:                   "01JKNOW0000000000000000002",
+		NPCID:                "npc-innkeeper",
+		TargetCharID:         charID,
+		FactCategory:         "story",
+		FactContent:          "五年後成為王都大賢者",
+		SourceType:           "heard_from_npc",
+		SourceActorName:      "未來旅人",
+		LearnedAt:            "2026-12-16T11:35:00Z",
+		LearnedStarTime:      &t1105,
+		LearnedStarTimestamp: t1105.ToTimestamp(),
 	})
 
 	srv := httptest.NewServer(h.Routes())
@@ -292,5 +309,137 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 	}
 	if len(knightTurn.KnownFacts) != 0 {
 		t.Fatalf("expected knight to have 0 isolated facts (no leak), got %+v", knightTurn.KnownFacts)
+	}
+}
+
+func TestWebSocketStarCalendarProgressionAndFuzzyConfirmation(t *testing.T) {
+	h, repo := newTestHandler(3)
+	ctx := context.Background()
+	charID := "01JCHAR0000000000000000888"
+	startST := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 18, Minute: 30}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charID,
+		Name:                 "無名旅人",
+		Age:                  20,
+		StartingStarTime:     &startST,
+		CurrentStarTime:      &startST,
+		CurrentStarTimestamp: startST.ToTimestamp(),
+		VisibilityProfile: domain.VisibilityProfile{
+			Race: "人類",
+		},
+	})
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	// Drain initial snapshot
+	var initial domain.WSEvent
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.ReadJSON(&initial); err != nil {
+		t.Fatalf("read initial snapshot: %v", err)
+	}
+
+	// 1. Explicit time advance ("過了三個月") -> advances to 1100-04-01 (春)
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		SenderID:    "user-time-1",
+		SenderName:  "無名旅人",
+		CharacterID: charID,
+		Content:     "過了三個月，我再次踏進這間酒館。",
+	}); err != nil {
+		t.Fatalf("write explicit time message: %v", err)
+	}
+
+	var sawMonth4Scene bool
+	var round1Ends int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && round1Ends < 3 {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read round1 event: %v", err)
+		}
+		if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTime != nil {
+			if evt.Scene.StarTime.Month == 4 && evt.Scene.Season == "春" {
+				sawMonth4Scene = true
+			}
+		}
+		if evt.Type == "message.stream.end" {
+			round1Ends++
+		}
+	}
+	if !sawMonth4Scene {
+		t.Fatalf("expected scene.updated to advance to month 4 (春)")
+	}
+
+	// 2. Fuzzy time ("過了一段時間") -> pauses NPCs & emits time.advance.confirm_required
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		SenderID:    "user-time-1",
+		SenderName:  "無名旅人",
+		CharacterID: charID,
+		Content:     "過了一段時間後，我走到櫃台前。",
+	}); err != nil {
+		t.Fatalf("write fuzzy time message: %v", err)
+	}
+
+	var confirmEvt *domain.WSEvent
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read fuzzy event: %v", err)
+		}
+		if evt.Type == "message.stream.start" {
+			t.Fatalf("NPC/narrator should pause before fuzzy time confirmation")
+		}
+		if evt.Type == "time.advance.confirm_required" {
+			confirmEvt = &evt
+			break
+		}
+	}
+	if confirmEvt == nil || confirmEvt.TimeConfirmation == nil {
+		t.Fatalf("expected time.advance.confirm_required event")
+	}
+
+	// 3. Confirm next_morning -> advances to 1100-04-02 06:00 and resumes narrator + NPCs
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type: "time.advance.confirm",
+		TimeConfirmation: &domain.TimeAdvanceConfirmation{
+			PendingID:      confirmEvt.TimeConfirmation.PendingID,
+			ChosenOptionID: "next_morning",
+		},
+	}); err != nil {
+		t.Fatalf("write confirm event: %v", err)
+	}
+
+	var sawNextMorning bool
+	var resumedEnds int
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && resumedEnds < 3 {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read resumed event: %v", err)
+		}
+		if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTime != nil {
+			if evt.Scene.StarTime.Day == 2 && evt.Scene.StarTime.Hour == 6 {
+				sawNextMorning = true
+			}
+		}
+		if evt.Type == "message.stream.end" {
+			resumedEnds++
+		}
+	}
+	if !sawNextMorning || resumedEnds != 3 {
+		t.Fatalf("expected next morning scene update and 3 resumed turns, got morning=%v ends=%d", sawNextMorning, resumedEnds)
 	}
 }

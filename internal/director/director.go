@@ -2,6 +2,7 @@ package director
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -16,7 +17,17 @@ import (
 
 var directorTracer = otel.Tracer("azurlanebob/go-chat/director")
 
-// SceneDirector orchestrates narrator scene descriptions and sequential multi-NPC replies.
+type pendingTimeTurn struct {
+	RoomID       string
+	SenderID     string
+	SenderName   string
+	Speaker      *domain.PlayerCharacterContext
+	OriginalText string
+	Confirmation domain.TimeAdvanceConfirmation
+}
+
+// SceneDirector orchestrates narrator scene descriptions, Star Calendar timeline progression,
+// causality isolation, and sequential multi-NPC replies.
 type SceneDirector struct {
 	repo             repository.MessageRepository
 	knowledgeRepo    repository.CharacterKnowledgeRepository
@@ -26,8 +37,9 @@ type SceneDirector struct {
 	maxTurnsPerRound int
 	logger           *slog.Logger
 
-	mu    sync.RWMutex
-	rooms map[string]domain.RoomContext
+	mu      sync.RWMutex
+	rooms   map[string]domain.RoomContext
+	pending map[string]pendingTimeTurn
 }
 
 func NewSceneDirector(
@@ -54,6 +66,7 @@ func NewSceneDirector(
 		maxTurnsPerRound: maxTurns,
 		logger:           logger,
 		rooms:            make(map[string]domain.RoomContext),
+		pending:          make(map[string]pendingTimeTurn),
 	}
 }
 
@@ -66,7 +79,7 @@ func (d *SceneDirector) LLMStatus() *domain.LLMStatusSnapshot {
 	return nil
 }
 
-// GetOrDefaultRoom returns the active scene and NPC roster for a room.
+// GetOrDefaultRoom returns the active scene (loading persisted TiDB state if available) and NPC roster for a room.
 func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	d.mu.RLock()
 	rc, ok := d.rooms[roomID]
@@ -75,14 +88,29 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 		return rc
 	}
 
+	baseline := domain.DefaultRoomBaseline(roomID)
+	snap := domain.SceneSnapshot{
+		Location:   baseline.Location,
+		Weather:    baseline.Weather,
+		TimeOfDay:  "黃昏",
+		Atmosphere: baseline.Atmosphere,
+		RegionID:   baseline.RegionID,
+		RegionName: baseline.RegionName,
+	}
+	domain.SyncSceneCalendar(&snap, domain.DefaultStarTime(), baseline.Calendar)
+
+	if d.knowledgeRepo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		loaded, err := d.knowledgeRepo.GetRoomScene(ctx, roomID)
+		cancel()
+		if err == nil && loaded != nil {
+			snap = *loaded
+		}
+	}
+
 	defaultRoom := domain.RoomContext{
 		RoomID: roomID,
-		Scene: domain.SceneSnapshot{
-			Location:   "港邊酒館",
-			Weather:    "晴朗微風",
-			TimeOfDay:  "黃昏",
-			Atmosphere: "溫暖熱鬧",
-		},
+		Scene:  snap,
 		NPCs: []domain.NPC{
 			{
 				ID:            "npc-innkeeper",
@@ -105,9 +133,33 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	return defaultRoom
 }
 
-// UpdateScene mutates room scene state (location/weather/time/atmosphere), broadcasts scene.updated,
-// and triggers a narrator description + NPC reactions.
-func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next domain.SceneSnapshot) ([]domain.Message, error) {
+// SyncCharacterTimeline binds the room's displayed Star Calendar clock to the active character's timeline
+// and publishes a scene.updated event without triggering NPC turns.
+func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, characterID string) domain.SceneSnapshot {
+	rc := d.GetOrDefaultRoom(roomID)
+	if characterID != "" && d.knowledgeRepo != nil {
+		if charCtx, err := d.knowledgeRepo.GetCharacterVisibility(ctx, characterID); err == nil && charCtx != nil && charCtx.CurrentStarTime != nil {
+			cal := calendarForScene(rc.Scene)
+			domain.SyncSceneCalendar(&rc.Scene, *charCtx.CurrentStarTime, cal)
+			d.mu.Lock()
+			d.rooms[roomID] = rc
+			d.mu.Unlock()
+		}
+	}
+	sceneCopy := rc.Scene
+	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+		Type:        "scene.updated",
+		RoomID:      roomID,
+		CharacterID: characterID,
+		Scene:       &sceneCopy,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+	return sceneCopy
+}
+
+// UpdateScene mutates room/character scene state (location/weather/star_time/calendar/atmosphere),
+// persists to TiDB, broadcasts scene.updated, and triggers narrator + NPC reactions.
+func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next domain.SceneSnapshot, characterID string) ([]domain.Message, error) {
 	ctx, span := directorTracer.Start(ctx, "ws.scene_update", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 	span.SetAttributes(
@@ -123,26 +175,55 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	if next.Weather != "" {
 		rc.Scene.Weather = next.Weather
 	}
-	if next.TimeOfDay != "" {
-		rc.Scene.TimeOfDay = next.TimeOfDay
-	}
 	if next.Atmosphere != "" {
 		rc.Scene.Atmosphere = next.Atmosphere
 	}
+
+	cal := calendarForScene(rc.Scene)
+	if next.CalendarID != "" {
+		if c, ok := domain.DefaultCalendars()[next.CalendarID]; ok {
+			cal = c
+		}
+	}
+
+	currentST := domain.DefaultStarTime()
+	if rc.Scene.StarTime != nil {
+		currentST = *rc.Scene.StarTime
+	}
+
+	if next.StarTime != nil {
+		currentST = next.StarTime.Normalize()
+	} else if next.TimeOfDay != "" && next.TimeOfDay != rc.Scene.TimeOfDay {
+		h, m := domain.TimeOfDayToHourMinute(next.TimeOfDay)
+		currentST = currentST.AdvanceToTimeOfDay(h, m, false)
+	}
+
+	domain.SyncSceneCalendar(&rc.Scene, currentST, cal)
 
 	d.mu.Lock()
 	d.rooms[roomID] = rc
 	d.mu.Unlock()
 
+	var speaker *domain.PlayerCharacterContext
+	if characterID != "" && d.knowledgeRepo != nil {
+		if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, currentST); err == nil && updated != nil {
+			speaker = updated
+		}
+	}
+	if d.knowledgeRepo != nil {
+		_ = d.knowledgeRepo.SaveRoomScene(ctx, roomID, rc.Scene)
+	}
+
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
-		Type:      "scene.updated",
-		RoomID:    roomID,
-		Scene:     &sceneCopy,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Type:        "scene.updated",
+		RoomID:      roomID,
+		CharacterID: characterID,
+		Scene:       &sceneCopy,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 	})
 
-	return d.RunRound(ctx, rc, true, "場景環境變化")
+	return d.runRoundWithSpeaker(ctx, rc, true, "場景環境變化", speaker)
 }
 
 // HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
@@ -150,8 +231,8 @@ func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID,
 	return d.HandleUserMessageWithCharacter(ctx, roomID, senderID, senderName, "", nil, content)
 }
 
-// HandleUserMessageWithCharacter persists the player's message and runs a multi-NPC round
-// injecting only the character's public visibility profile and per-NPC isolated knowledge.
+// HandleUserMessageWithCharacter handles Star Calendar time intent, cognitive isolation,
+// self-disclosure extraction, causality filtering, and multi-NPC responses.
 func (d *SceneDirector) HandleUserMessageWithCharacter(
 	ctx context.Context,
 	roomID, senderID, senderName, characterID string,
@@ -162,7 +243,6 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("chat.room_id", roomID),
-		attribute.String("chat.sender_name", senderName),
 		attribute.String("chat.character_id", characterID),
 		attribute.Int("chat.content_chars", len([]rune(content))),
 	)
@@ -172,10 +252,115 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		senderID = "player-1"
 	}
 	if senderName == "" {
-		senderName = "旅人"
+		senderName = "無名旅人"
 	}
 
 	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
+
+	// Bind scene StarTime to the active character's personal timeline if available
+	cal := calendarForScene(rc.Scene)
+	activeStarTime := domain.DefaultStarTime()
+	if rc.Scene.StarTime != nil {
+		activeStarTime = rc.Scene.StarTime.Normalize()
+	}
+	if speaker != nil && speaker.CurrentStarTime != nil {
+		activeStarTime = speaker.CurrentStarTime.Normalize()
+	}
+	domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+
+	intent := ParseTimeIntent(content)
+
+	// Fuzzy time description: save user message, emit confirmation card, and pause narrator/NPC responses!
+	if intent.Kind == TimeIntentFuzzy {
+		sceneCopy := rc.Scene
+		userMsg := domain.Message{
+			ID:            domain.NewULID(),
+			RoomID:        roomID,
+			SenderType:    domain.SenderUser,
+			SenderID:      senderID,
+			SenderName:    domain.StrPtr(senderName),
+			CharacterID:   characterID,
+			Content:       content,
+			SceneSnapshot: &sceneCopy,
+			StarTimestamp: sceneCopy.StarTimestamp,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		}
+		if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
+			return nil, err
+		}
+		if d.cache != nil {
+			_ = d.cache.InvalidateRoom(ctx, roomID)
+		}
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:        "message.created",
+			RoomID:      roomID,
+			MessageID:   userMsg.ID,
+			SenderType:  userMsg.SenderType,
+			SenderID:    userMsg.SenderID,
+			SenderName:  senderName,
+			CharacterID: characterID,
+			Content:     userMsg.Content,
+			Scene:       &sceneCopy,
+			CreatedAt:   userMsg.CreatedAt,
+		})
+
+		confirm := buildFuzzyTimeConfirmation(characterID, senderID, senderName, content, intent.Description, activeStarTime)
+		d.mu.Lock()
+		d.pending[confirm.PendingID] = pendingTimeTurn{
+			RoomID:       roomID,
+			SenderID:     senderID,
+			SenderName:   senderName,
+			Speaker:      speaker,
+			OriginalText: content,
+			Confirmation: confirm,
+		}
+		d.mu.Unlock()
+
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:             "time.advance.confirm_required",
+			RoomID:           roomID,
+			CharacterID:      characterID,
+			Scene:            &sceneCopy,
+			TimeConfirmation: &confirm,
+			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		})
+		return nil, nil
+	}
+
+	includeNarrator := false
+	triggerReason := "玩家發言"
+	if intent.Kind != TimeIntentNone {
+		nextStarTime, majorShift := ApplyTimeIntent(activeStarTime, intent)
+		activeStarTime = nextStarTime
+		domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+		includeNarrator = majorShift
+		triggerReason = intent.Description
+
+		d.mu.Lock()
+		d.rooms[roomID] = rc
+		d.mu.Unlock()
+
+		if characterID != "" && d.knowledgeRepo != nil {
+			if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, activeStarTime); err == nil && updated != nil {
+				speaker = updated
+			}
+		}
+		if d.knowledgeRepo != nil {
+			_ = d.knowledgeRepo.SaveRoomScene(ctx, roomID, rc.Scene)
+		}
+
+		updatedScene := rc.Scene
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:        "scene.updated",
+			RoomID:      roomID,
+			CharacterID: characterID,
+			Scene:       &updatedScene,
+			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
+	// Extract explicit self-disclosures (e.g. name or age) and persist with Star Calendar timestamp
+	d.recordSelfDisclosures(ctx, rc, speaker, senderName, content, activeStarTime)
 
 	sceneCopy := rc.Scene
 	userMsg := domain.Message{
@@ -184,8 +369,10 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		SenderType:    domain.SenderUser,
 		SenderID:      senderID,
 		SenderName:    domain.StrPtr(senderName),
+		CharacterID:   characterID,
 		Content:       content,
 		SceneSnapshot: &sceneCopy,
+		StarTimestamp: sceneCopy.StarTimestamp,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 
@@ -196,18 +383,180 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
-		Type:       "message.created",
-		RoomID:     roomID,
-		MessageID:  userMsg.ID,
-		SenderType: userMsg.SenderType,
-		SenderID:   userMsg.SenderID,
-		SenderName: senderName,
-		Content:    userMsg.Content,
-		Scene:      &sceneCopy,
-		CreatedAt:  userMsg.CreatedAt,
+		Type:        "message.created",
+		RoomID:      roomID,
+		MessageID:   userMsg.ID,
+		SenderType:  userMsg.SenderType,
+		SenderID:    userMsg.SenderID,
+		SenderName:  senderName,
+		CharacterID: characterID,
+		Content:     userMsg.Content,
+		Scene:       &sceneCopy,
+		CreatedAt:   userMsg.CreatedAt,
 	})
 
-	return d.runRoundWithSpeaker(ctx, rc, false, "玩家發言", speaker)
+	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, triggerReason, speaker)
+}
+
+// ConfirmTimeAdvance resolves a paused fuzzy-time confirmation, advances the Star Calendar,
+// broadcasts scene.updated, and resumes narrator + NPC responses at the confirmed Star Time.
+func (d *SceneDirector) ConfirmTimeAdvance(
+	ctx context.Context,
+	roomID string,
+	confirm domain.TimeAdvanceConfirmation,
+) ([]domain.Message, error) {
+	d.mu.Lock()
+	pending, ok := d.pending[confirm.PendingID]
+	if ok {
+		delete(d.pending, confirm.PendingID)
+	}
+	d.mu.Unlock()
+
+	if !ok {
+		return nil, fmt.Errorf("pending time confirmation %q not found", confirm.PendingID)
+	}
+
+	rc := d.GetOrDefaultRoom(roomID)
+	cal := calendarForScene(rc.Scene)
+
+	chosen := pending.Confirmation.SuggestedTime
+	chosenID := confirm.ChosenOptionID
+	if chosenID == "" {
+		chosenID = "next_morning"
+	}
+	includeNarrator := chosenID != "keep_current"
+	reason := "時間推進至隔天清晨"
+	for _, opt := range pending.Confirmation.Options {
+		if opt.ID == chosenID {
+			chosen = opt.StarTime.Normalize()
+			reason = opt.Label
+			break
+		}
+	}
+
+	domain.SyncSceneCalendar(&rc.Scene, chosen, cal)
+	d.mu.Lock()
+	d.rooms[roomID] = rc
+	d.mu.Unlock()
+
+	speaker := pending.Speaker
+	if speaker != nil && speaker.ID != "" && d.knowledgeRepo != nil {
+		if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, speaker.ID, chosen); err == nil && updated != nil {
+			speaker = updated
+		}
+	}
+	if d.knowledgeRepo != nil {
+		_ = d.knowledgeRepo.SaveRoomScene(ctx, roomID, rc.Scene)
+	}
+
+	d.recordSelfDisclosures(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen)
+
+	sceneCopy := rc.Scene
+	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+		Type:        "scene.updated",
+		RoomID:      roomID,
+		CharacterID: pending.Confirmation.CharacterID,
+		Scene:       &sceneCopy,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+
+	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, reason, speaker)
+}
+
+func buildFuzzyTimeConfirmation(characterID, senderID, senderName, originalText, reason string, current domain.StarTime) domain.TimeAdvanceConfirmation {
+	norm := current.Normalize()
+	nextMorning := norm.AdvanceToNextMorning()
+	plus3Days := norm.Advance(0, 3, 0, 0)
+	plus1Month := norm.Advance(1, 0, 0, 0)
+
+	return domain.TimeAdvanceConfirmation{
+		PendingID:     domain.NewULID(),
+		CharacterID:   characterID,
+		SenderID:      senderID,
+		SenderName:    senderName,
+		OriginalText:  originalText,
+		Reason:        reason,
+		CurrentTime:   norm,
+		SuggestedTime: nextMorning,
+		Options: []domain.TimeAdvanceOption{
+			{
+				ID:          "next_morning",
+				Label:       fmt.Sprintf("隔天清晨（%s）", domain.FormatStarTimeShort(nextMorning)),
+				StarTime:    nextMorning,
+				NextMorning: true,
+			},
+			{
+				ID:       "plus_3_days",
+				Label:    fmt.Sprintf("+3 天（%s）", domain.FormatStarTimeShort(plus3Days)),
+				StarTime: plus3Days,
+				Days:     3,
+			},
+			{
+				ID:       "plus_1_month",
+				Label:    fmt.Sprintf("+1 個月（%s）", domain.FormatStarTimeShort(plus1Month)),
+				StarTime: plus1Month,
+				Months:   1,
+			},
+			{
+				ID:          "keep_current",
+				Label:       "維持現在時間",
+				StarTime:    norm,
+				KeepCurrent: true,
+			},
+		},
+	}
+}
+
+func (d *SceneDirector) recordSelfDisclosures(
+	ctx context.Context,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	senderName, content string,
+	starTime domain.StarTime,
+) {
+	if speaker == nil || speaker.ID == "" || d.knowledgeRepo == nil {
+		return
+	}
+	disclosures := ExtractSelfDisclosures(content)
+	if len(disclosures) == 0 {
+		return
+	}
+	norm := starTime.Normalize()
+	ts := norm.ToTimestamp()
+
+	for _, disc := range disclosures {
+		suspected := false
+		if disc.Field == "name" && speaker.Name != "" && speaker.Name != "無名旅人" && speaker.Name != disc.CardValue {
+			suspected = true
+		}
+		_ = d.knowledgeRepo.AppendCharacterStoryFact(ctx, speaker.ID, disc.Field, disc.CardValue, norm, suspected)
+		for _, npc := range rc.NPCs {
+			_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
+				ID:                   domain.NewULID(),
+				NPCID:                npc.ID,
+				TargetCharID:         speaker.ID,
+				FactCategory:         disc.FactCategory,
+				FactContent:          disc.FactContent,
+				SourceType:           "self_disclosed",
+				SourceActorName:      fallbackStr(senderName, "無名旅人"),
+				RoomID:               rc.RoomID,
+				LearnedAt:            time.Now().UTC().Format(time.RFC3339),
+				LearnedStarTime:      &norm,
+				LearnedStarTimestamp: ts,
+				IsSuspected:          suspected,
+			})
+		}
+	}
+}
+
+func calendarForScene(sc domain.SceneSnapshot) domain.CalendarConfig {
+	cals := domain.DefaultCalendars()
+	if sc.CalendarID != "" {
+		if cal, ok := cals[sc.CalendarID]; ok {
+			return cal
+		}
+	}
+	return cals["orion"]
 }
 
 func (d *SceneDirector) resolveSpeakerContext(
@@ -225,7 +574,6 @@ func (d *SceneDirector) resolveSpeakerContext(
 			if loaded.Name == "" {
 				loaded.Name = senderName
 			}
-			// Prefer latest client visibility snapshot if provided for immediate unsynced edits
 			if clientVisibility != nil {
 				loaded.VisibilityProfile = *clientVisibility
 			}
@@ -241,10 +589,13 @@ func (d *SceneDirector) resolveSpeakerContext(
 	if clientVisibility != nil {
 		vis = *clientVisibility
 	}
+	defaultST := domain.DefaultStarTime()
 	return &domain.PlayerCharacterContext{
-		ID:                characterID,
-		Name:              senderName,
-		VisibilityProfile: vis,
+		ID:                   characterID,
+		Name:                 senderName,
+		CurrentStarTime:      &defaultST,
+		CurrentStarTimestamp: defaultST.ToTimestamp(),
+		VisibilityProfile:    vis,
 	}
 }
 
@@ -260,12 +611,19 @@ func (d *SceneDirector) runRoundWithSpeaker(
 	reason string,
 	speaker *domain.PlayerCharacterContext,
 ) ([]domain.Message, error) {
+	var asOfStarTs int64
+	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
+		asOfStarTs = speaker.CurrentStarTimestamp
+	} else if rc.Scene.StarTimestamp > 0 {
+		asOfStarTs = rc.Scene.StarTimestamp
+	}
+
 	turns := d.planTurns(rc, includeNarrator)
 	for i := range turns {
 		if turns[i].SenderType == domain.SenderNPC && speaker != nil {
 			turns[i].Speaker = speaker
 			if speaker.ID != "" && d.knowledgeRepo != nil {
-				facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, turns[i].SenderID, speaker.ID)
+				facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, turns[i].SenderID, speaker.ID, asOfStarTs)
 				if err != nil {
 					if d.logger != nil {
 						d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", turns[i].SenderID, "character_id", speaker.ID, "error", err.Error())
@@ -277,8 +635,16 @@ func (d *SceneDirector) runRoundWithSpeaker(
 		}
 	}
 
-	// Load short-term context (newest 20 messages, reversed into chronological order)
-	recentDesc, err := d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+	// Load short-term context filtered strictly by causality (star_timestamp <= character's current timeline)
+	var (
+		recentDesc []domain.Message
+		err        error
+	)
+	if d.knowledgeRepo != nil && asOfStarTs > 0 {
+		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 20)
+	} else {
+		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -349,14 +715,20 @@ func (d *SceneDirector) runRoundWithSpeaker(
 		turnSpan.End()
 
 		now := time.Now().UTC().Format(time.RFC3339)
+		charID := ""
+		if speaker != nil {
+			charID = speaker.ID
+		}
 		completed := domain.Message{
 			ID:            msgID,
 			RoomID:        rc.RoomID,
 			SenderType:    turn.SenderType,
 			SenderID:      turn.SenderID,
 			SenderName:    domain.StrPtr(turn.SenderName),
+			CharacterID:   charID,
 			Content:       fullContent,
 			SceneSnapshot: &sceneCopy,
+			StarTimestamp: sceneCopy.StarTimestamp,
 			CreatedAt:     now,
 		}
 
@@ -397,7 +769,6 @@ func (d *SceneDirector) runRoundWithSpeaker(
 			CreatedAt:   completed.CreatedAt,
 		})
 
-		// Feed completed message into history so the next NPC reacts naturally to what was just said
 		history = append(history, completed)
 		generated = append(generated, completed)
 	}

@@ -13,10 +13,17 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
-// CharacterKnowledgeRepository retrieves a character's public appearance and per-NPC isolated knowledge.
+// CharacterKnowledgeRepository retrieves a character's public appearance, timeline state,
+// per-NPC isolated knowledge, and causality-filtered room traces.
 type CharacterKnowledgeRepository interface {
 	GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error)
-	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string) ([]domain.NPCKnowledgeFact, error)
+	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error)
+	SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error
+	AdvanceCharacterStarTime(ctx context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error)
+	AppendCharacterStoryFact(ctx context.Context, characterID, field, value string, starTime domain.StarTime, suspected bool) error
+	GetRoomScene(ctx context.Context, roomID string) (*domain.SceneSnapshot, error)
+	SaveRoomScene(ctx context.Context, roomID string, scene domain.SceneSnapshot) error
+	FetchMessagesByCausality(ctx context.Context, roomID string, maxStarTimestamp int64, limit int) ([]domain.Message, error)
 }
 
 // HotCache caches the newest messages per room to absorb frequent room-open reads.
