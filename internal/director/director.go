@@ -109,7 +109,7 @@ func NewSceneDirector(
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
-		transitionTimeout:  2 * time.Second,
+		transitionTimeout:  5 * time.Second,
 		logger:             logger,
 		rooms:              make(map[string]domain.RoomContext),
 		roomLocales:        make(map[string]map[string]string),
@@ -610,22 +610,24 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	}
 
 	// Same-round pre-filtered narrative scene transition & dynamic NPC spawning
+	beforeEngaged := engagedNPCIDSet(rc)
 	transInput := content
 	if !ShouldEvaluateSceneTransition(transInput, false) && canonicalContent != content {
 		transInput = canonicalContent
 	}
 	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, cal, !timeUpdated)
-	if sceneChanged {
+	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
 		if transReason != "" {
 			triggerReason = transReason
 		}
-		if characterID != "" && d.knowledgeRepo != nil && rc.Scene.StarTime != nil && !timeUpdated {
+		if sceneChanged && characterID != "" && d.knowledgeRepo != nil && rc.Scene.StarTime != nil && !timeUpdated {
 			if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, *rc.Scene.StarTime); err == nil && updated != nil {
 				speaker = updated
 			}
 		}
 	}
+	newlyEngaged := newlyEngagedNPCIDs(rc, beforeEngaged)
 
 	if timeUpdated || sceneChanged || npcChanged {
 		d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
@@ -697,7 +699,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 
 	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
 
-	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, triggerReason, speaker)
+	return d.runRoundWithSpeakerPriority(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged)
 }
 
 func (d *SceneDirector) scheduleBackgroundExtraction(
@@ -1055,6 +1057,17 @@ func (d *SceneDirector) runRoundWithSpeaker(
 	reason string,
 	speaker *domain.PlayerCharacterContext,
 ) ([]domain.Message, error) {
+	return d.runRoundWithSpeakerPriority(ctx, rc, includeNarrator, reason, speaker, nil)
+}
+
+func (d *SceneDirector) runRoundWithSpeakerPriority(
+	ctx context.Context,
+	rc domain.RoomContext,
+	includeNarrator bool,
+	reason string,
+	speaker *domain.PlayerCharacterContext,
+	priorityNPCIDs map[string]bool,
+) ([]domain.Message, error) {
 	var asOfStarTs int64
 	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
 		asOfStarTs = speaker.CurrentStarTimestamp
@@ -1062,7 +1075,7 @@ func (d *SceneDirector) runRoundWithSpeaker(
 		asOfStarTs = rc.Scene.StarTimestamp
 	}
 
-	turns := d.planTurns(rc, includeNarrator)
+	turns := d.planTurnsWithPriority(rc, includeNarrator, priorityNPCIDs)
 	for i := range turns {
 		if turns[i].SenderType == domain.SenderNarrator && speaker != nil {
 			turns[i].Speaker = speaker
@@ -1331,6 +1344,11 @@ func (d *SceneDirector) runRoundWithSpeaker(
 }
 
 func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) []TurnSpec {
+	return d.planTurnsWithPriority(rc, includeNarrator, nil)
+}
+
+func (d *SceneDirector) planTurnsWithPriority(rc domain.RoomContext, includeNarrator bool, priorityNPCIDs map[string]bool) []TurnSpec {
+	prioritized := make([]domain.NPC, 0, len(rc.NPCs))
 	engaged := make([]domain.NPC, 0, len(rc.NPCs))
 	passive := make([]domain.NPC, 0, len(rc.NPCs))
 	for _, npc := range rc.NPCs {
@@ -1338,13 +1356,18 @@ func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) [
 			continue
 		}
 		if npc.CanRespondInRound() {
-			engaged = append(engaged, npc)
+			if priorityNPCIDs[npc.ID] {
+				prioritized = append(prioritized, npc)
+			} else {
+				engaged = append(engaged, npc)
+			}
 		} else {
 			passive = append(passive, npc)
 		}
 	}
+	orderedEngaged := append(prioritized, engaged...)
 
-	if !includeNarrator && len(engaged) == 0 {
+	if !includeNarrator && len(orderedEngaged) == 0 {
 		includeNarrator = true
 	}
 
@@ -1357,11 +1380,11 @@ func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) [
 			PassiveNPCs: passive,
 		})
 	}
-	for i := range engaged {
+	for i := range orderedEngaged {
 		if len(turns) >= d.maxTurnsPerRound {
 			break
 		}
-		npc := engaged[i]
+		npc := orderedEngaged[i]
 		turns = append(turns, TurnSpec{
 			SenderType: domain.SenderNPC,
 			SenderID:   npc.ID,
@@ -1370,6 +1393,26 @@ func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) [
 		})
 	}
 	return turns
+}
+
+func engagedNPCIDSet(rc domain.RoomContext) map[string]bool {
+	out := make(map[string]bool, len(rc.NPCs))
+	for _, npc := range rc.NPCs {
+		if npc.IsPresentInScene() && npc.CanRespondInRound() {
+			out[npc.ID] = true
+		}
+	}
+	return out
+}
+
+func newlyEngagedNPCIDs(rc domain.RoomContext, before map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	for _, npc := range rc.NPCs {
+		if npc.IsPresentInScene() && npc.CanRespondInRound() && !before[npc.ID] {
+			out[npc.ID] = true
+		}
+	}
+	return out
 }
 
 func (d *SceneDirector) evaluateNarrativeSceneTransition(
@@ -1649,7 +1692,7 @@ func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *d
 // and pushes message.translation.ready WebSocket events once ready.
 func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Message, targetLocale string) {
 	locale := domain.NormalizeLocale(targetLocale)
-	if locale == domain.DefaultLocale || d.getTranslator() == nil || len(msgs) == 0 {
+	if d.getTranslator() == nil || len(msgs) == 0 {
 		return
 	}
 	var pending []domain.Message
@@ -1678,7 +1721,7 @@ func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Mes
 // while viewing Laravel Swoole hot-path results) and translates missing entries asynchronously.
 func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []string, targetLocale string) {
 	locale := domain.NormalizeLocale(targetLocale)
-	if locale == domain.DefaultLocale || d.getTranslator() == nil || d.transRepo == nil || len(msgIDs) == 0 {
+	if d.getTranslator() == nil || d.transRepo == nil || len(msgIDs) == 0 {
 		return
 	}
 	if len(msgIDs) > 50 {
@@ -1721,8 +1764,13 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 		if strings.TrimSpace(canonical) == "" {
 			continue
 		}
+		srcForTrans := domain.DefaultLocale
+		if locale == domain.DefaultLocale {
+			// Legacy pre-i18n non-English message stored in content: auto-detect source language
+			srcForTrans = "auto"
+		}
 		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		tr, err := t.Translate(tCtx, canonical, domain.DefaultLocale, locale)
+		tr, err := t.Translate(tCtx, canonical, srcForTrans, locale)
 		cancel()
 		if err != nil || strings.TrimSpace(tr) == "" {
 			continue

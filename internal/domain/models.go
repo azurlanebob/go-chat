@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/oklog/ulid/v2"
 )
@@ -87,9 +89,22 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 		resolved.Content = *msg.OriginalContent
 		resolved.Locale = viewer
 	case viewer == DefaultLocale:
-		resolved.Content = canonical
-		resolved.Locale = DefaultLocale
-		resolved.IsTranslated = source != DefaultLocale
+		if source == DefaultLocale && (msg.OriginalContent == nil || *msg.OriginalContent == "") && ContainsNonEnglishScript(canonical) {
+			resolved.OriginalContent = StrPtr(canonical)
+			if translatedContent != "" {
+				resolved.Content = translatedContent
+				resolved.Locale = DefaultLocale
+				resolved.IsTranslated = true
+			} else {
+				resolved.Content = canonical
+				resolved.Locale = DefaultLocale
+				resolved.TranslationPending = true
+			}
+		} else {
+			resolved.Content = canonical
+			resolved.Locale = DefaultLocale
+			resolved.IsTranslated = source != DefaultLocale
+		}
 	case translatedContent != "":
 		resolved.Content = translatedContent
 		resolved.Locale = viewer
@@ -104,6 +119,17 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 	}
 
 	return resolved
+}
+
+// ContainsNonEnglishScript reports whether text contains CJK/Hangul/Cyrillic characters,
+// used to detect legacy pre-i18n non-English rows whose source_locale defaulted to "en".
+func ContainsNonEnglishScript(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Cyrillic) {
+			return true
+		}
+	}
+	return false
 }
 
 type MessagesMeta struct {
@@ -460,8 +486,15 @@ type WSEvent struct {
 	Error             string                   `json:"error,omitempty"`
 }
 
+var (
+	ulidMu      sync.Mutex
+	ulidEntropy = ulid.Monotonic(rand.Reader, 0)
+)
+
 func NewULID() string {
-	return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), rand.Reader).String()
+	ulidMu.Lock()
+	defer ulidMu.Unlock()
+	return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), ulidEntropy).String()
 }
 
 func StrPtr(s string) *string {

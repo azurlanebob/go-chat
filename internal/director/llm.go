@@ -265,7 +265,22 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 		sb.WriteString("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「星歷」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
 	}
 
-	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above.")
+	var otherNames []string
+	for _, other := range room.NPCs {
+		if other.ID != turn.SenderID && other.IsPresentInScene() {
+			otherNames = append(otherNames, other.Name)
+		}
+	}
+	if len(otherNames) > 0 {
+		otherList := strings.Join(otherNames, "、")
+		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！系統會另外安排在場其他角色（%s）以及場景旁白各自發言，因此你只能描寫「%s」自己的神情、動作與台詞。嚴禁替任何其他 NPC（如%s）、場景旁白或旅人描寫動作、心理活動或代為說台詞！",
+			turn.SenderName, otherList, turn.SenderName, otherList))
+	} else {
+		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！你只能描寫「%s」自己的神情、動作與台詞，嚴禁替其他 NPC、場景旁白或旅人描寫動作或代為說台詞！",
+			turn.SenderName, turn.SenderName))
+	}
+
+	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", turn.SenderName))
 	return sb.String()
 }
 

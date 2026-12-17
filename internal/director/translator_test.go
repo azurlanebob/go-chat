@@ -68,8 +68,15 @@ func TestLLMTranslatorParsesJSONAndSkipsIdenticalLocales(t *testing.T) {
 	if got != "歡迎來到星錨酒館。" {
 		t.Fatalf("unexpected translation: %q", got)
 	}
-	if !strings.Contains(comp.lastSys, "zh-TW") {
-		t.Fatalf("expected target locale zh-TW in prompt: %s", comp.lastSys)
+	if !strings.Contains(comp.lastSys, "zh-TW") || !strings.Contains(comp.lastSys, "NEVER output ANY Simplified Chinese") {
+		t.Fatalf("expected target locale zh-TW with strict Traditional Chinese rule in prompt: %s", comp.lastSys)
+	}
+
+	autoComp := &mockJSONCompleter{resp: `{"translated_text": "Welcome to the tavern."}`}
+	autoTr := director.NewLLMTranslator(autoComp, nil)
+	enOut, err := autoTr.Translate(context.Background(), "歡迎來到酒館。", "auto", "en")
+	if err != nil || enOut != "Welcome to the tavern." {
+		t.Fatalf("expected auto->en translation, got %q err=%v", enOut, err)
 	}
 }
 
@@ -119,5 +126,20 @@ func TestLocaleNormalizationAndMessageResolution(t *testing.T) {
 	frPending := domain.ResolveMessageForLocale(msg, "fr", "")
 	if frPending.Content != "Good evening" || !frPending.TranslationPending {
 		t.Fatalf("unexpected fr pending view: %+v", frPending)
+	}
+
+	// Legacy pre-BOB-7 non-English row with source_locale="en" and original_content=nil
+	legacy := domain.Message{
+		ID:           "msg-legacy-1",
+		SourceLocale: "en",
+		Content:      "歡迎來到港邊酒館。",
+	}
+	legacyPending := domain.ResolveMessageForLocale(legacy, "en", "")
+	if !legacyPending.TranslationPending || legacyPending.IsTranslated || legacyPending.OriginalContent == nil || *legacyPending.OriginalContent != "歡迎來到港邊酒館。" {
+		t.Fatalf("expected legacy non-English row viewed in en to be translation_pending, got %+v", legacyPending)
+	}
+	legacyReady := domain.ResolveMessageForLocale(legacy, "en", "Welcome to Harbor Tavern.")
+	if legacyReady.TranslationPending || !legacyReady.IsTranslated || legacyReady.Content != "Welcome to Harbor Tavern." {
+		t.Fatalf("expected legacy non-English row to resolve once en translation cached, got %+v", legacyReady)
 	}
 }
