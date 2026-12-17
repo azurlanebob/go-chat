@@ -266,7 +266,14 @@ func TestBuildSystemPromptIncludesRaceVisualTraits(t *testing.T) {
 	scene := domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", Atmosphere: "溫暖熱鬧"}
 	domain.SyncSceneCalendar(&scene, st, domain.DefaultCalendars()["orion"])
 
-	room := domain.RoomContext{RoomID: "tavern-1", Scene: scene}
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  scene,
+		NPCs: []domain.NPC{
+			{ID: "npc-innkeeper", Name: "老闆娘・艾琳", IsActive: true, IsEngaged: true},
+			{ID: "npc-knight", Name: "流浪劍士・雷恩", IsActive: true, IsEngaged: true},
+		},
+	}
 	speaker := &domain.PlayerCharacterContext{
 		ID:            "01JCHAR0000000000000000002",
 		Name:          "無名旅人",
@@ -292,9 +299,9 @@ func TestBuildSystemPromptIncludesRaceVisualTraits(t *testing.T) {
 		Speaker: speaker,
 	}, "玩家發言")
 
-	for _, want := range []string{"星詠混血", "星塵般的銀藍或紫金微光", "星紋印記"} {
+	for _, want := range []string{"星詠混血", "星塵般的銀藍或紫金微光", "星紋印記", "單一角色發言鐵則", "流浪劍士・雷恩", "NEVER narrate actions or write dialogue for any other character"} {
 		if !strings.Contains(prompt, want) {
-			t.Fatalf("expected prompt to include %q for 星詠混血, got:\n%s", want, prompt)
+			t.Fatalf("expected prompt to include %q, got:\n%s", want, prompt)
 		}
 	}
 }

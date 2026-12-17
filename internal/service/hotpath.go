@@ -109,7 +109,16 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 		dbSpan.End()
 
 		var transMap map[string]string
-		if locale != domain.DefaultLocale && s.transRepo != nil && len(rows) > 0 {
+		needTranslations := locale != domain.DefaultLocale
+		if !needTranslations {
+			for _, r := range rows {
+				if r.OriginalContent == nil && (r.SourceLocale == "" || r.SourceLocale == domain.DefaultLocale) && domain.ContainsNonEnglishScript(r.Content) {
+					needTranslations = true
+					break
+				}
+			}
+		}
+		if needTranslations && s.transRepo != nil && len(rows) > 0 {
 			ids := make([]string, 0, len(rows))
 			for _, r := range rows {
 				ids = append(ids, r.ID)
@@ -119,11 +128,15 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 			}
 		}
 
+		anyPending := false
 		for i := range rows {
 			rows[i] = domain.ResolveMessageForLocale(rows[i], locale, transMap[rows[i].ID])
+			if rows[i].TranslationPending {
+				anyPending = true
+			}
 		}
 
-		if isHotLatest && s.cache != nil {
+		if isHotLatest && s.cache != nil && !anyPending {
 			pCtx, pSpan := tracer.Start(ctx, "redis.hot_cache.put")
 			pSpan.SetAttributes(attribute.String("db.system", "redis"))
 			var putErr error

@@ -262,3 +262,64 @@ func TestSceneDirectorCooldownTimeoutAndPassiveNPCNarration(t *testing.T) {
 		t.Fatalf("expected 年輕的農夫 to reply once player addressed them, got %+v", msgs2)
 	}
 }
+
+func TestSameLocationDynamicNPCSpawningAndPriorityEngagement(t *testing.T) {
+	obs := "我看了看周圍，有一桌有一群矮人在喝酒，角落有一個看似女精靈在用餐。我點了一杯麥酒問道：老闆娘，角落的是精靈吧，有他的資訊嗎？"
+	if !director.ShouldEvaluateSceneTransition(obs, false) {
+		t.Fatalf("expected ShouldEvaluateSceneTransition(%q) = true", obs)
+	}
+	approach := "我跟女老闆要一杯熱紅茶去了女精靈。小姐一個人嗎？這杯熱紅茶請你喝"
+	if !director.ShouldEvaluateSceneTransition(approach, false) {
+		t.Fatalf("expected ShouldEvaluateSceneTransition(%q) = true", approach)
+	}
+
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	streamer := &spyNarratorStreamer{}
+	d := director.NewSceneDirector(repo, mem, mem, streamer, 3, nil)
+	d.SetTransitionCooldown(1 * time.Minute)
+	d.SetCompleter(&scriptCompleter{
+		resp: `{
+			"is_transition": false,
+			"reason": "旅人留意到角落的精靈與酒桌旁的矮人",
+			"location": "",
+			"weather": "",
+			"time_of_day": "",
+			"atmosphere": "",
+			"engaged_npc_names": [],
+			"spawned_npcs": [
+				{
+					"name": "角落的女精靈",
+					"race": "精靈",
+					"rpg_class": "旅人",
+					"appearance_summary": "獨自坐在角落用餐的清冷女精靈",
+					"persona_prompt": "在酒館角落安靜用餐的女精靈劍士，戒備心較強。",
+					"speaking_style": "冷淡簡潔",
+					"life_goal": "尋找失落的古代遺跡線索",
+					"suspicion_level": 70
+				}
+			]
+		}`,
+	})
+
+	msgs1, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", obs)
+	if err != nil {
+		t.Fatalf("first message failed: %v", err)
+	}
+	if len(msgs1) == 0 || msgs1[0].SenderType != domain.SenderNarrator {
+		t.Fatalf("expected narrator to mention newly spawned passive NPC, got %+v", msgs1)
+	}
+	rc := d.GetOrDefaultRoom("tavern-1")
+	if len(rc.NPCs) != 3 || rc.NPCs[2].Name != "角落的女精靈" || rc.NPCs[2].IsEngaged {
+		t.Fatalf("expected passive 角落的女精靈 spawned in room, got %+v", rc.NPCs)
+	}
+
+	// Next turn: player walks up to the female elf and offers tea -> she must be engaged and prioritized first!
+	msgs2, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", approach)
+	if err != nil {
+		t.Fatalf("approach message failed: %v", err)
+	}
+	if len(msgs2) == 0 || msgs2[0].SenderName == nil || *msgs2[0].SenderName != "角落的女精靈" {
+		t.Fatalf("expected 角落的女精靈 to reply first when directly addressed, got %+v", msgs2)
+	}
+}

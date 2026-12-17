@@ -168,7 +168,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.director != nil && locale != domain.DefaultLocale {
+	if h.director != nil {
 		h.director.EnsureTranslationsAsync(roomID, resp.Data, locale)
 	}
 

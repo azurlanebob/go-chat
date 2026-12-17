@@ -35,24 +35,35 @@ func (t *LLMTranslator) Translate(ctx context.Context, text, sourceLocale, targe
 	if trimmed == "" || t == nil || t.completer == nil {
 		return text, nil
 	}
-	src := domain.NormalizeLocale(sourceLocale)
 	dst := domain.NormalizeLocale(targetLocale)
-	if sourceLocale == "" {
-		src = domain.DefaultLocale
+	rawSrc := strings.TrimSpace(sourceLocale)
+	srcLabel := "the original language"
+	if rawSrc != "" && !strings.EqualFold(rawSrc, "auto") {
+		src := domain.NormalizeLocale(rawSrc)
+		if src == dst {
+			return text, nil
+		}
+		srcLabel = fmt.Sprintf("%s (%s)", domain.LocaleDisplayName(src), src)
 	}
-	if src == dst {
-		return text, nil
+
+	scriptRule := ""
+	switch dst {
+	case "zh-TW":
+		scriptRule = "\n2. CRITICAL SCRIPT RULE: Output 100% Traditional Chinese (繁體中文 / 台灣正體漢字) and Traditional Chinese punctuation (「」、『』、，、。). NEVER output ANY Simplified Chinese (简体字) characters (e.g., never use 这/说/为/压/剑/转/现/连/让/时/边/视/见/里/后/发/么)."
+	case "zh-CN":
+		scriptRule = "\n2. CRITICAL SCRIPT RULE: Output 100% Simplified Chinese (简体中文). Do not mix Traditional Chinese characters."
 	}
 
 	sysPrompt := fmt.Sprintf(
 		`You are the literary localization engine for the medieval sword-and-magic RPG "Storing".
-Translate the user-provided text from %s (%s) into natural, immersive %s (%s).
+Translate the user-provided text from %s into natural, immersive %s (%s).
 Rules:
-1. Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.
-2. Output strictly valid JSON with a single key "translated_text" and nothing else:
+1. Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.%s
+3. Output strictly valid JSON with a single key "translated_text" and nothing else:
 {"translated_text": "..."}`,
-		domain.LocaleDisplayName(src), src,
+		srcLabel,
 		domain.LocaleDisplayName(dst), dst,
+		scriptRule,
 	)
 
 	raw, err := t.completer.Complete(ctx, sysPrompt, trimmed)
@@ -61,7 +72,7 @@ Rules:
 	}
 	parsed := parseTranslatedJSON(raw)
 	if parsed == "" {
-		return "", fmt.Errorf("empty translation returned for %s -> %s", src, dst)
+		return "", fmt.Errorf("empty translation returned for %s -> %s", rawSrc, dst)
 	}
 	return parsed, nil
 }
