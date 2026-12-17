@@ -27,11 +27,24 @@ type CharacterKnowledgeRepository interface {
 	FetchMessagesByCausality(ctx context.Context, roomID string, maxStarTimestamp int64, limit int) ([]domain.Message, error)
 }
 
+// RoomNPCRepository persists and queries NPC rosters and room presence states (anchored vs companion).
+type RoomNPCRepository interface {
+	ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error)
+	UpsertRoomNPC(ctx context.Context, roomID string, npc domain.NPC) error
+	SaveRoomNPCStates(ctx context.Context, roomID string, npcs []domain.NPC) error
+}
+
 // HotCache caches the newest messages per room to absorb frequent room-open reads.
 type HotCache interface {
 	GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error)
 	PutLatest(ctx context.Context, roomID string, limit int, messages []domain.Message, ttl time.Duration) error
 	InvalidateRoom(ctx context.Context, roomID string) error
+}
+
+// RoomStateCache caches live room scene & NPC roster snapshots in Redis Sentinel across Pods.
+type RoomStateCache interface {
+	GetRoomState(ctx context.Context, roomID string) (*domain.RoomContext, bool, error)
+	PutRoomState(ctx context.Context, roomID string, rc domain.RoomContext, ttl time.Duration) error
 }
 
 // PubSubBroker distributes real-time room events across stateless WebSocket Pods.

@@ -26,6 +26,7 @@ type MemoryMessageRepository struct {
 	storyFacts map[string][]memoryStoryFact
 	knowledge  map[string][]domain.NPCKnowledgeFact
 	rooms      map[string]domain.SceneSnapshot
+	roomNPCs   map[string][]domain.NPC
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
@@ -35,6 +36,7 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		storyFacts: make(map[string][]memoryStoryFact),
 		knowledge:  make(map[string][]domain.NPCKnowledgeFact),
 		rooms:      make(map[string]domain.SceneSnapshot),
+		roomNPCs:   make(map[string][]domain.NPC),
 	}
 }
 
@@ -218,6 +220,42 @@ func (r *MemoryMessageRepository) SaveRoomScene(_ context.Context, roomID string
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rooms[roomID] = scene
+	return nil
+}
+
+func (r *MemoryMessageRepository) ListRoomNPCs(_ context.Context, roomID string) ([]domain.NPC, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	list := r.roomNPCs[roomID]
+	if len(list) == 0 {
+		return nil, nil
+	}
+	out := make([]domain.NPC, len(list))
+	copy(out, list)
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) UpsertRoomNPC(_ context.Context, roomID string, npc domain.NPC) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.roomNPCs[roomID]
+	for i := range list {
+		if list[i].ID == npc.ID {
+			list[i] = npc
+			r.roomNPCs[roomID] = list
+			return nil
+		}
+	}
+	r.roomNPCs[roomID] = append(list, npc)
+	return nil
+}
+
+func (r *MemoryMessageRepository) SaveRoomNPCStates(_ context.Context, roomID string, npcs []domain.NPC) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	copied := make([]domain.NPC, len(npcs))
+	copy(copied, npcs)
+	r.roomNPCs[roomID] = copied
 	return nil
 }
 

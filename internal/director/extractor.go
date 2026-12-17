@@ -351,6 +351,9 @@ func ApplyExtractionDelta(
 		}
 		if factText != "" {
 			for _, npc := range room.NPCs {
+				if !npc.IsPresentInScene() {
+					continue
+				}
 				suspLevel := 50
 				if npc.PersonalityProfile != nil {
 					suspLevel = npc.PersonalityProfile.SuspicionLevel
@@ -501,6 +504,9 @@ func applyClaimedName(
 		true,
 	)...)
 	for _, npc := range room.NPCs {
+		if !npc.IsPresentInScene() {
+			continue
+		}
 		suspLevel := 50
 		if npc.PersonalityProfile != nil {
 			suspLevel = npc.PersonalityProfile.SuspicionLevel
@@ -692,6 +698,9 @@ func buildRoomNPCFacts(
 ) []domain.NPCKnowledgeFact {
 	facts := make([]domain.NPCKnowledgeFact, 0, len(room.NPCs))
 	for _, npc := range room.NPCs {
+		if !npc.IsPresentInScene() {
+			continue
+		}
 		facts = append(facts, domain.NPCKnowledgeFact{
 			ID:                   domain.NewULID(),
 			NPCID:                npc.ID,

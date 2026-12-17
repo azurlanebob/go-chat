@@ -87,6 +87,36 @@ func (s *RedisSentinelStore) InvalidateRoom(ctx context.Context, roomID string) 
 	return iter.Err()
 }
 
+func (s *RedisSentinelStore) roomStateKey(roomID string) string {
+	return fmt.Sprintf("gochat:room:%s:state", roomID)
+}
+
+func (s *RedisSentinelStore) GetRoomState(ctx context.Context, roomID string) (*domain.RoomContext, bool, error) {
+	raw, err := s.client.Get(ctx, s.roomStateKey(roomID)).Bytes()
+	if err == redis.Nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var rc domain.RoomContext
+	if err := json.Unmarshal(raw, &rc); err != nil {
+		return nil, false, err
+	}
+	return &rc, true, nil
+}
+
+func (s *RedisSentinelStore) PutRoomState(ctx context.Context, roomID string, rc domain.RoomContext, ttl time.Duration) error {
+	raw, err := json.Marshal(rc)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		ttl = 6 * time.Hour
+	}
+	return s.client.Set(ctx, s.roomStateKey(roomID), raw, ttl).Err()
+}
+
 func (s *RedisSentinelStore) Publish(ctx context.Context, roomID string, event domain.WSEvent) error {
 	raw, err := json.Marshal(event)
 	if err != nil {
@@ -148,16 +178,41 @@ func (s *RedisSentinelStore) Subscribe(ctx context.Context, roomID string) (<-ch
 
 // MemoryCacheAndBroker is an in-process fallback for unit tests when Redis Sentinel isn't configured.
 type MemoryCacheAndBroker struct {
-	mu    sync.RWMutex
-	cache map[string][]domain.Message
-	subs  map[string]map[chan domain.WSEvent]struct{}
+	mu         sync.RWMutex
+	cache      map[string][]domain.Message
+	roomStates map[string]domain.RoomContext
+	subs       map[string]map[chan domain.WSEvent]struct{}
 }
 
 func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
 	return &MemoryCacheAndBroker{
-		cache: make(map[string][]domain.Message),
-		subs:  make(map[string]map[chan domain.WSEvent]struct{}),
+		cache:      make(map[string][]domain.Message),
+		roomStates: make(map[string]domain.RoomContext),
+		subs:       make(map[string]map[chan domain.WSEvent]struct{}),
 	}
+}
+
+func (m *MemoryCacheAndBroker) GetRoomState(_ context.Context, roomID string) (*domain.RoomContext, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rc, ok := m.roomStates[roomID]
+	if !ok {
+		return nil, false, nil
+	}
+	copied := rc
+	copied.NPCs = append([]domain.NPC(nil), rc.NPCs...)
+	copied.LocationHistory = append([]string(nil), rc.LocationHistory...)
+	return &copied, true, nil
+}
+
+func (m *MemoryCacheAndBroker) PutRoomState(_ context.Context, roomID string, rc domain.RoomContext, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copied := rc
+	copied.NPCs = append([]domain.NPC(nil), rc.NPCs...)
+	copied.LocationHistory = append([]string(nil), rc.LocationHistory...)
+	m.roomStates[roomID] = copied
+	return nil
 }
 
 func (m *MemoryCacheAndBroker) GetLatest(_ context.Context, roomID string, limit int) ([]domain.Message, bool, error) {

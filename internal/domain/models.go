@@ -99,12 +99,49 @@ type NPCPersonalityProfile struct {
 }
 
 type NPC struct {
-	ID                 string                 `json:"id"`
-	Name               string                 `json:"name"`
-	PersonaPrompt      string                 `json:"persona_prompt"`
-	SpeakingStyle      string                 `json:"speaking_style"`
-	LifeGoal           string                 `json:"life_goal,omitempty"`
-	PersonalityProfile *NPCPersonalityProfile `json:"personality_profile,omitempty"`
+	ID                      string                 `json:"id"`
+	Name                    string                 `json:"name"`
+	Race                    string                 `json:"race,omitempty"`
+	RPGClass                string                 `json:"rpg_class,omitempty"`
+	AvatarURL               string                 `json:"avatar_url,omitempty"`
+	PersonaPrompt           string                 `json:"persona_prompt"`
+	SpeakingStyle           string                 `json:"speaking_style"`
+	LifeGoal                string                 `json:"life_goal,omitempty"`
+	PersonalityProfile      *NPCPersonalityProfile `json:"personality_profile,omitempty"`
+	Mobility                string                 `json:"mobility,omitempty"` // "anchored" | "companion"
+	HomeLocation            string                 `json:"home_location,omitempty"`
+	AppearanceSummary       string                 `json:"appearance_summary,omitempty"`
+	IsDynamic               bool                   `json:"is_dynamic,omitempty"`
+	SpawnedRoomID           string                 `json:"spawned_room_id,omitempty"`
+	Location                string                 `json:"location,omitempty"`
+	IsActive                bool                   `json:"is_active"`
+	IsEngaged               bool                   `json:"is_engaged"`
+	Mood                    string                 `json:"mood,omitempty"`
+	DiscoveredStarTimestamp int64                  `json:"discovered_star_timestamp,omitempty"`
+}
+
+const (
+	NPCMobilityAnchored  = "anchored"
+	NPCMobilityCompanion = "companion"
+)
+
+// IsPresentInScene reports whether the NPC is currently active in the room's scene.
+func (n NPC) IsPresentInScene() bool {
+	if n.IsActive {
+		return true
+	}
+	return n.Mobility == "" && n.HomeLocation == "" && n.Location == "" && !n.IsDynamic
+}
+
+// CanRespondInRound reports whether the NPC is active and engaged for dialogue turns.
+func (n NPC) CanRespondInRound() bool {
+	if !n.IsPresentInScene() {
+		return false
+	}
+	if n.IsEngaged {
+		return true
+	}
+	return n.Mobility == "" && n.HomeLocation == "" && n.Location == "" && !n.IsDynamic
 }
 
 // CardEntry represents an append-only, timestamped identity or equipment entry.
@@ -319,9 +356,21 @@ type CharacterCardChange struct {
 }
 
 type RoomContext struct {
-	RoomID string
-	Scene  SceneSnapshot
-	NPCs   []NPC
+	RoomID          string   `json:"room_id"`
+	Scene           SceneSnapshot `json:"scene"`
+	NPCs            []NPC    `json:"npcs"`
+	LocationHistory []string `json:"location_history,omitempty"`
+}
+
+// ActiveNPCs returns a copy of NPCs currently present in the active scene location.
+func (rc RoomContext) ActiveNPCs() []NPC {
+	out := make([]NPC, 0, len(rc.NPCs))
+	for _, npc := range rc.NPCs {
+		if npc.IsPresentInScene() {
+			out = append(out, npc)
+		}
+	}
+	return out
 }
 
 type WSEvent struct {
@@ -340,6 +389,9 @@ type WSEvent struct {
 	Content           string                   `json:"content,omitempty"`
 	Chunk             string                   `json:"chunk,omitempty"`
 	Scene             *SceneSnapshot           `json:"scene,omitempty"`
+	NPCs              []NPC                    `json:"npcs,omitempty"`
+	LocationHistory   []string                 `json:"location_history,omitempty"`
+	TransitionReason  string                   `json:"transition_reason,omitempty"`
 	TimeConfirmation  *TimeAdvanceConfirmation `json:"time_confirmation,omitempty"`
 	CalendarID        string                   `json:"calendar_id,omitempty"`
 	LLM               *LLMStatusSnapshot       `json:"llm,omitempty"`

@@ -558,3 +558,95 @@ func TestWebSocketAsyncExtractionBroadcastsCardUpdateAndWritesNPCKnowledge(t *te
 		t.Fatalf("expected innkeeper knowledge persisted, got len=%d err=%v", len(facts), err)
 	}
 }
+
+func TestWebSocketNarrativeSceneTransitionAndHearsayFilter(t *testing.T) {
+	h, _ := newTestHandler(3)
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	var initial domain.WSEvent
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.ReadJSON(&initial); err != nil {
+		t.Fatalf("read initial snapshot: %v", err)
+	}
+	if len(initial.NPCs) != 2 {
+		t.Fatalf("expected 2 initial tavern NPCs in scene.snapshot, got %d", len(initial.NPCs))
+	}
+
+	// 1. Hearsay must NOT emit scene.updated
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:       "user.message",
+		SenderID:   "user-scene-1",
+		SenderName: "無名旅人",
+		Content:    "聽說森林常起霧",
+	}); err != nil {
+		t.Fatalf("write hearsay message: %v", err)
+	}
+
+	var hearsayEnds int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && hearsayEnds < 2 {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read hearsay event: %v", err)
+		}
+		if evt.Type == "scene.updated" {
+			t.Fatalf("hearsay message must NOT trigger scene.updated: %+v", evt)
+		}
+		if evt.Type == "message.stream.end" {
+			hearsayEnds++
+		}
+	}
+
+	// 2. Settled transition message -> scene.updated (迷霧森林 / 細雨綿綿) + narrator + companion knight (anchored innkeeper stays behind)
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:       "user.message",
+		SenderID:   "user-scene-1",
+		SenderName: "無名旅人",
+		Content:    "我們大家起身離開酒館，冒著細雨走進迷霧森林",
+	}); err != nil {
+		t.Fatalf("write transition message: %v", err)
+	}
+
+	var sceneEvt *domain.WSEvent
+	var ended []domain.WSEvent
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (sceneEvt == nil || len(ended) < 2) {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read transition event: %v", err)
+		}
+		if evt.Type == "scene.updated" {
+			copyEvt := evt
+			sceneEvt = &copyEvt
+		}
+		if evt.Type == "message.stream.end" {
+			ended = append(ended, evt)
+		}
+	}
+
+	if sceneEvt == nil || sceneEvt.Scene == nil {
+		t.Fatalf("expected scene.updated event")
+	}
+	if sceneEvt.Scene.Location != "迷霧森林" || sceneEvt.Scene.Weather != "細雨綿綿" {
+		t.Fatalf("expected 迷霧森林 / 細雨綿綿, got %+v", sceneEvt.Scene)
+	}
+	if len(sceneEvt.LocationHistory) != 2 || sceneEvt.LocationHistory[1] != "迷霧森林" {
+		t.Fatalf("expected location_history [港邊酒館, 迷霧森林], got %+v", sceneEvt.LocationHistory)
+	}
+	if len(sceneEvt.NPCs) != 1 || sceneEvt.NPCs[0].ID != "npc-knight" {
+		t.Fatalf("expected only companion npc-knight active after leaving tavern, got %+v", sceneEvt.NPCs)
+	}
+	if len(ended) != 2 || ended[0].SenderType != domain.SenderNarrator || ended[1].SenderID != "npc-knight" {
+		t.Fatalf("expected [narrator, npc-knight], got %+v", ended)
+	}
+}

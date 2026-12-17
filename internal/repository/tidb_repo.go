@@ -651,6 +651,149 @@ func (r *TiDBMessageRepository) SaveRoomScene(ctx context.Context, roomID string
 	return err
 }
 
+func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT n.id, n.name, COALESCE(n.race, '人類'), COALESCE(n.rpg_class, '冒險者'),
+		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
+		       COALESCE(n.life_goal, ''), n.personality_profile,
+		       COALESCE(n.mobility, 'anchored'), COALESCE(n.home_location, ''),
+		       COALESCE(n.appearance_summary, ''), COALESCE(n.is_dynamic, 0),
+		       COALESCE(n.spawned_room_id, ''),
+		       COALESCE(rn.location, COALESCE(n.home_location, '')),
+		       COALESCE(rn.is_active, 1), COALESCE(rn.is_engaged, 0),
+		       COALESCE(rn.mood, '平靜'), COALESCE(rn.discovered_star_timestamp, 0)
+		FROM room_npcs rn
+		INNER JOIN npcs n ON n.id = rn.npc_id
+		WHERE rn.room_id = ?
+		ORDER BY rn.created_at ASC, n.id ASC
+	`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var npcs []domain.NPC
+	for rows.Next() {
+		var (
+			npc        domain.NPC
+			profileRaw []byte
+		)
+		if err := rows.Scan(
+			&npc.ID,
+			&npc.Name,
+			&npc.Race,
+			&npc.RPGClass,
+			&npc.AvatarURL,
+			&npc.PersonaPrompt,
+			&npc.SpeakingStyle,
+			&npc.LifeGoal,
+			&profileRaw,
+			&npc.Mobility,
+			&npc.HomeLocation,
+			&npc.AppearanceSummary,
+			&npc.IsDynamic,
+			&npc.SpawnedRoomID,
+			&npc.Location,
+			&npc.IsActive,
+			&npc.IsEngaged,
+			&npc.Mood,
+			&npc.DiscoveredStarTimestamp,
+		); err != nil {
+			return nil, err
+		}
+		if len(profileRaw) > 0 {
+			var prof domain.NPCPersonalityProfile
+			if json.Unmarshal(profileRaw, &prof) == nil {
+				npc.PersonalityProfile = &prof
+			}
+		}
+		npcs = append(npcs, npc)
+	}
+	return npcs, rows.Err()
+}
+
+func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string, npc domain.NPC) error {
+	now := time.Now().UTC()
+	var profileBytes []byte
+	if npc.PersonalityProfile != nil {
+		profileBytes, _ = json.Marshal(npc.PersonalityProfile)
+	}
+	race := npc.Race
+	if race == "" {
+		race = "人類"
+	}
+	rpgClass := npc.RPGClass
+	if rpgClass == "" {
+		rpgClass = "冒險者"
+	}
+	mobility := npc.Mobility
+	if mobility == "" {
+		mobility = domain.NPCMobilityAnchored
+	}
+	loc := npc.Location
+	if loc == "" {
+		loc = npc.HomeLocation
+	}
+	mood := npc.Mood
+	if mood == "" {
+		mood = "平靜"
+	}
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO npcs (
+			id, name, race, rpg_class, persona_prompt, speaking_style, life_goal,
+			personality_profile, mobility, home_location, appearance_summary,
+			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			name = VALUES(name),
+			race = VALUES(race),
+			rpg_class = VALUES(rpg_class),
+			persona_prompt = VALUES(persona_prompt),
+			speaking_style = VALUES(speaking_style),
+			life_goal = VALUES(life_goal),
+			personality_profile = VALUES(personality_profile),
+			mobility = VALUES(mobility),
+			home_location = VALUES(home_location),
+			appearance_summary = VALUES(appearance_summary),
+			updated_at = VALUES(updated_at)
+	`, npc.ID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal),
+		nullableBytes(profileBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
+		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
+	if err != nil {
+		return err
+	}
+
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO room_npcs (
+			room_id, npc_id, location, is_active, is_engaged, mood, discovered_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			location = VALUES(location),
+			is_active = VALUES(is_active),
+			is_engaged = VALUES(is_engaged),
+			mood = VALUES(mood),
+			updated_at = VALUES(updated_at)
+	`, roomID, npc.ID, loc, npc.IsActive, npc.IsEngaged, mood, npc.DiscoveredStarTimestamp, now, now)
+	return err
+}
+
+func (r *TiDBMessageRepository) SaveRoomNPCStates(ctx context.Context, roomID string, npcs []domain.NPC) error {
+	for _, npc := range npcs {
+		if err := r.UpsertRoomNPC(ctx, roomID, npc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nullableStr(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
 func nullableBytes(b []byte) any {
 	if len(b) == 0 {
 		return nil
