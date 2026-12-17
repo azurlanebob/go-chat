@@ -260,3 +260,41 @@ func TestStarCalendarMathAndTimeParser(t *testing.T) {
 		t.Fatalf("unexpected next morning time: %+v", afterMorning)
 	}
 }
+
+func TestBuildSystemPromptIncludesRaceVisualTraits(t *testing.T) {
+	st := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	scene := domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", Atmosphere: "溫暖熱鬧"}
+	domain.SyncSceneCalendar(&scene, st, domain.DefaultCalendars()["orion"])
+
+	room := domain.RoomContext{RoomID: "tavern-1", Scene: scene}
+	speaker := &domain.PlayerCharacterContext{
+		ID:            "01JCHAR0000000000000000002",
+		Name:          "無名旅人",
+		Age:           24,
+		BirthStarYear: 1076,
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "星詠混血",
+			BodyType:        "一般體型",
+			AppearanceNotes: "一般長相",
+		},
+	}
+
+	prompt := director.BuildSystemPrompt(room, director.TurnSpec{
+		SenderType: domain.SenderNPC,
+		SenderID:   "npc-innkeeper",
+		SenderName: "老闆娘・艾琳",
+		NPC: &domain.NPC{
+			ID:            "npc-innkeeper",
+			Name:          "老闆娘・艾琳",
+			PersonaPrompt: "熱情爽朗的老闆娘",
+			SpeakingStyle: "親切自然",
+		},
+		Speaker: speaker,
+	}, "玩家發言")
+
+	for _, want := range []string{"星詠混血", "星塵般的銀藍或紫金微光", "星紋印記"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected prompt to include %q for 星詠混血, got:\n%s", want, prompt)
+		}
+	}
+}
