@@ -16,11 +16,12 @@ var tracer = otel.Tracer("azurlanebob/go-chat/hotpath")
 
 // HotPathService implements the exact OpenAPI 3.1 contract shared with laravel-api.
 type HotPathService struct {
-	repo      repository.MessageRepository
-	transRepo repository.MessageTranslationRepository
-	cache     repository.HotCache
-	locCache  repository.LocaleHotCache
-	logger    *slog.Logger
+	repo       repository.MessageRepository
+	transRepo  repository.MessageTranslationRepository
+	avatarRepo repository.NPCAvatarRepository
+	cache      repository.HotCache
+	locCache   repository.LocaleHotCache
+	logger     *slog.Logger
 }
 
 func NewHotPathService(repo repository.MessageRepository, cache repository.HotCache, logger *slog.Logger) *HotPathService {
@@ -28,24 +29,33 @@ func NewHotPathService(repo repository.MessageRepository, cache repository.HotCa
 	if tr, ok := repo.(repository.MessageTranslationRepository); ok {
 		transRepo = tr
 	}
+	var avatarRepo repository.NPCAvatarRepository
+	if ar, ok := repo.(repository.NPCAvatarRepository); ok {
+		avatarRepo = ar
+	}
 	var locCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		locCache = lc
 	}
 	return &HotPathService{
-		repo:      repo,
-		transRepo: transRepo,
-		cache:     cache,
-		locCache:  locCache,
-		logger:    logger,
+		repo:       repo,
+		transRepo:  transRepo,
+		avatarRepo: avatarRepo,
+		cache:      cache,
+		locCache:   locCache,
+		logger:     logger,
 	}
 }
 
 func (s *HotPathService) ListMessages(ctx context.Context, roomID string, beforeID string, limit int) (domain.MessagesResponse, error) {
-	return s.ListMessagesForLocale(ctx, roomID, beforeID, limit, domain.DefaultLocale)
+	return s.ListMessagesForViewer(ctx, roomID, beforeID, limit, domain.DefaultLocale, 0)
 }
 
 func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID string, beforeID string, limit int, viewerLocale string) (domain.MessagesResponse, error) {
+	return s.ListMessagesForViewer(ctx, roomID, beforeID, limit, viewerLocale, 0)
+}
+
+func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID string, beforeID string, limit int, viewerLocale string, viewerStarTimestamp int64) (domain.MessagesResponse, error) {
 	locale := domain.NormalizeLocale(viewerLocale)
 	ctx, span := tracer.Start(ctx, "HotPathService.ListMessages")
 	defer span.End()
@@ -57,7 +67,7 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 		attribute.String("engine", domain.EngineName),
 	)
 
-	isHotLatest := beforeID == ""
+	isHotLatest := beforeID == "" && viewerStarTimestamp <= 0
 	cacheHit := false
 	var rows []domain.Message
 
@@ -128,9 +138,44 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 			}
 		}
 
+		var avatarsByNPC map[string][]domain.NPCAvatar
+		if s.avatarRepo != nil && len(rows) > 0 {
+			seenNPC := make(map[string]bool)
+			var npcIDs []string
+			for _, r := range rows {
+				if r.SenderType == domain.SenderNPC && r.SenderID != "" && !seenNPC[r.SenderID] {
+					seenNPC[r.SenderID] = true
+					npcIDs = append(npcIDs, r.SenderID)
+				}
+			}
+			if len(npcIDs) > 0 {
+				if loaded, aErr := s.avatarRepo.ListNPCAvatarsBatch(ctx, npcIDs, -1); aErr == nil {
+					avatarsByNPC = loaded
+				}
+			}
+		}
+
 		anyPending := false
 		for i := range rows {
 			rows[i] = domain.ResolveMessageForLocale(rows[i], locale, transMap[rows[i].ID])
+			if rows[i].StarTimestamp == 0 && rows[i].SceneSnapshot != nil && rows[i].SceneSnapshot.StarTimestamp > 0 {
+				rows[i].StarTimestamp = rows[i].SceneSnapshot.StarTimestamp
+			}
+			if rows[i].SenderType == domain.SenderNPC && len(avatarsByNPC[rows[i].SenderID]) > 0 {
+				msgTs := rows[i].StarTimestamp
+				capTs := msgTs
+				switch {
+				case msgTs > 0 && viewerStarTimestamp > 0:
+					if viewerStarTimestamp < msgTs {
+						capTs = viewerStarTimestamp
+					}
+				case msgTs == 0 && viewerStarTimestamp > 0:
+					capTs = viewerStarTimestamp
+				}
+				if avURL, _ := domain.ResolveNPCAvatarAt(avatarsByNPC[rows[i].SenderID], capTs); avURL != "" {
+					rows[i].SenderAvatarURL = domain.StrPtr(avURL)
+				}
+			}
 			if rows[i].TranslationPending {
 				anyPending = true
 			}
@@ -181,4 +226,20 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 			Engine:     domain.EngineName,
 		},
 	}, nil
+}
+
+func (s *HotPathService) ListNPCAvatars(ctx context.Context, npcID string, asOfStarTimestamp int64) ([]domain.NPCAvatar, error) {
+	if s.avatarRepo == nil || npcID == "" {
+		return nil, nil
+	}
+	list, err := s.avatarRepo.ListNPCAvatars(ctx, npcID, asOfStarTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.NPCAvatar, len(list))
+	for i, av := range list {
+		av.VisualPrompt = ""
+		out[i] = av
+	}
+	return out, nil
 }

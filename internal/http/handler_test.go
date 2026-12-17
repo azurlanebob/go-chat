@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -821,5 +822,148 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 	_ = json.Unmarshal(recFR2.Body.Bytes(), &frResp2)
 	if len(frResp2.Data) == 0 || frResp2.Data[0].TranslationPending || !strings.HasPrefix(frResp2.Data[0].Content, "[fr]") {
 		t.Fatalf("expected persisted fr translation after async backfill, got %+v", frResp2.Data)
+	}
+}
+
+func TestWebSocketAndAPINPCAvatarCausalityAndSidebarSanitization(t *testing.T) {
+	h, repo := newTestHandler(3)
+	ctx := context.Background()
+
+	t1 := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 18, Minute: 30}
+	t2 := domain.StarTime{Year: 1100, Month: 1, Day: 2, Hour: 18, Minute: 30}
+	t1Ts := t1.ToTimestamp()
+	t2Ts := t2.ToTimestamp()
+
+	charT1 := "01JCHAR00000000000000000T1"
+	charT2 := "01JCHAR00000000000000000T2"
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charT1,
+		Name:                 "無名旅人",
+		CurrentStarTime:      &t1,
+		CurrentStarTimestamp: t1Ts,
+	})
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charT2,
+		Name:                 "無名旅人",
+		CurrentStarTime:      &t2,
+		CurrentStarTimestamp: t2Ts,
+	})
+
+	_ = repo.AppendNPCAvatar(ctx, domain.NPCAvatar{
+		ID:                     "01JFAV000000000000000000T1",
+		NPCID:                  "npc-knight",
+		EffectiveStarTime:      &t1,
+		EffectiveStarTimestamp: t1Ts,
+		ImageURL:               "https://cdn.azurlane.uk/npcs/npc-knight/t1_sword.png",
+		AppearanceDelta:        "Holding rune longsword",
+		TriggerReason:          domain.AvatarTriggerEquipmentChanged,
+	})
+	_ = repo.AppendNPCAvatar(ctx, domain.NPCAvatar{
+		ID:                     "01JFAV000000000000000000T2",
+		NPCID:                  "npc-knight",
+		EffectiveStarTime:      &t2,
+		EffectiveStarTimestamp: t2Ts,
+		ImageURL:               "https://cdn.azurlane.uk/npcs/npc-knight/t2_shield.png",
+		AppearanceDelta:        "Carrying iron shield",
+		TriggerReason:          domain.AvatarTriggerEquipmentChanged,
+	})
+
+	_ = repo.SaveMessage(ctx, domain.Message{
+		ID:            "01JMSG000000000000000000T1",
+		RoomID:        "tavern-1",
+		SenderType:    domain.SenderNPC,
+		SenderID:      "npc-knight",
+		SenderName:    domain.StrPtr("流浪劍士・雷恩"),
+		Content:       "My sword is drawn.",
+		StarTimestamp: t1Ts,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+	_ = repo.SaveMessage(ctx, domain.Message{
+		ID:            "01JMSG000000000000000000T2",
+		RoomID:        "tavern-1",
+		SenderType:    domain.SenderNPC,
+		SenderID:      "npc-knight",
+		SenderName:    domain.StrPtr("流浪劍士・雷恩"),
+		Content:       "Now I bear an iron shield.",
+		StarTimestamp: t2Ts,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	// 1. WebSocket connected as T1 must ONLY receive T1 sword avatar, NEVER T2 shield avatar, and hidden fields must be stripped
+	wsT1, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tavern-1?character_id="+charT1, nil)
+	if err != nil {
+		t.Fatalf("dial wsT1: %v", err)
+	}
+	defer wsT1.Close()
+
+	var snapT1 domain.WSEvent
+	_ = wsT1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := wsT1.ReadJSON(&snapT1); err != nil {
+		t.Fatalf("read snapT1: %v", err)
+	}
+	var knightT1 *domain.NPC
+	for i := range snapT1.NPCs {
+		if snapT1.NPCs[i].ID == "npc-knight" {
+			knightT1 = &snapT1.NPCs[i]
+		}
+		if snapT1.NPCs[i].RPGClass != "" || snapT1.NPCs[i].PersonaPrompt != "" || snapT1.NPCs[i].LifeGoal != "" || snapT1.NPCs[i].PersonalityProfile != nil {
+			t.Fatalf("sidebar NPC leaked hidden attributes: %+v", snapT1.NPCs[i])
+		}
+	}
+	if knightT1 == nil || knightT1.AvatarURL != "https://cdn.azurlane.uk/npcs/npc-knight/t1_sword.png" {
+		t.Fatalf("expected T1 viewer to see sword avatar, got %+v", knightT1)
+	}
+	for _, av := range knightT1.Avatars {
+		if av.EffectiveStarTimestamp > t1Ts {
+			t.Fatalf("T1 viewer received future avatar in timeline: %+v", av)
+		}
+	}
+
+	// 2. WebSocket connected as T2 sees T2 shield avatar
+	wsT2, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tavern-1?character_id="+charT2, nil)
+	if err != nil {
+		t.Fatalf("dial wsT2: %v", err)
+	}
+	defer wsT2.Close()
+
+	var snapT2 domain.WSEvent
+	_ = wsT2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := wsT2.ReadJSON(&snapT2); err != nil {
+		t.Fatalf("read snapT2: %v", err)
+	}
+	var knightT2 *domain.NPC
+	for i := range snapT2.NPCs {
+		if snapT2.NPCs[i].ID == "npc-knight" {
+			knightT2 = &snapT2.NPCs[i]
+		}
+	}
+	if knightT2 == nil || knightT2.AvatarURL != "https://cdn.azurlane.uk/npcs/npc-knight/t2_shield.png" {
+		t.Fatalf("expected T2 viewer to see shield avatar, got %+v", knightT2)
+	}
+
+	// 3. History REST API resolves each bubble at its own msg.star_timestamp, and viewer_star_timestamp caps future avatars
+	rec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?locale=en", nil))
+	var msgResp domain.MessagesResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &msgResp)
+	if len(msgResp.Data) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgResp.Data))
+	}
+	if msgResp.Data[0].SenderAvatarURL == nil || *msgResp.Data[0].SenderAvatarURL != "https://cdn.azurlane.uk/npcs/npc-knight/t2_shield.png" {
+		t.Fatalf("expected T2 message to resolve shield avatar, got %+v", msgResp.Data[0])
+	}
+	if msgResp.Data[1].SenderAvatarURL == nil || *msgResp.Data[1].SenderAvatarURL != "https://cdn.azurlane.uk/npcs/npc-knight/t1_sword.png" {
+		t.Fatalf("expected T1 message to resolve sword avatar, got %+v", msgResp.Data[1])
+	}
+
+	recCapped := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recCapped, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?locale=en&viewer_star_timestamp="+strconv.FormatInt(t1Ts, 10), nil))
+	var cappedResp domain.MessagesResponse
+	_ = json.Unmarshal(recCapped.Body.Bytes(), &cappedResp)
+	if cappedResp.Data[0].SenderAvatarURL == nil || *cappedResp.Data[0].SenderAvatarURL != "https://cdn.azurlane.uk/npcs/npc-knight/t1_sword.png" {
+		t.Fatalf("expected viewer_star_timestamp=T1 to prevent future shield avatar leak, got %+v", cappedResp.Data[0])
 	}
 }

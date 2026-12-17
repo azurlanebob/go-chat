@@ -38,6 +38,15 @@ type Config struct {
 	GeminiAPIKey        string
 	GeminiModel         string
 	MaxTurnsPerRound    int
+	CloudflareAccountID string
+	CloudflareAIToken   string
+	CloudflareAIModel   string
+	R2AccessKeyID       string
+	R2SecretAccessKey   string
+	R2BucketName        string
+	R2PublicURL         string
+	AvatarDailyLimit    int
+	AvatarCooldownSec   int
 	NewRelicLicenseKey  string
 	OtelEndpoint        string
 	ServiceName         string
@@ -98,6 +107,20 @@ func Load() Config {
 		})
 	}
 
+	avatarDailyLimit := 40
+	if v := strings.TrimSpace(os.Getenv("AVATAR_DAILY_LIMIT")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 && parsed <= 1000 {
+			avatarDailyLimit = parsed
+		}
+	}
+	avatarCooldownSec := 60
+	if v := strings.TrimSpace(os.Getenv("AVATAR_COOLDOWN_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 && parsed <= 3600 {
+			avatarCooldownSec = parsed
+		}
+	}
+	cfAccountID := getEnv("CLOUDFLARE_R2_ACCOUNT_ID", strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")))
+
 	return Config{
 		Port:                getEnv("PORT", "8083"),
 		LogLevel:            getEnv("LOG_LEVEL", "info"),
@@ -120,6 +143,15 @@ func Load() Config {
 		GeminiAPIKey:        strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:         getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		MaxTurnsPerRound:    maxTurns,
+		CloudflareAccountID: cfAccountID,
+		CloudflareAIToken:   strings.TrimSpace(os.Getenv("CLOUDFLARE_AI_API_TOKEN")),
+		CloudflareAIModel:   getEnv("CLOUDFLARE_AI_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"),
+		R2AccessKeyID:       strings.TrimSpace(os.Getenv("CLOUDFLARE_R2_ACCESS_KEY_ID")),
+		R2SecretAccessKey:   strings.TrimSpace(os.Getenv("CLOUDFLARE_R2_SECRET_ACCESS_KEY")),
+		R2BucketName:        getEnv("CLOUDFLARE_R2_BUCKET_NAME", "azurlane-assets"),
+		R2PublicURL:         strings.TrimRight(getEnv("CLOUDFLARE_R2_PUBLIC_URL", "https://cdn.azurlane.uk"), "/"),
+		AvatarDailyLimit:    avatarDailyLimit,
+		AvatarCooldownSec:   avatarCooldownSec,
 		NewRelicLicenseKey:  strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
 		OtelEndpoint:        strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
 		ServiceName:         getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),

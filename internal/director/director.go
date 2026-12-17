@@ -28,14 +28,25 @@ type pendingTimeTurn struct {
 	Confirmation domain.TimeAdvanceConfirmation
 }
 
+type avatarJob struct {
+	RoomID                 string
+	NPC                    domain.NPC
+	TriggerReason          string
+	AppearanceDelta        string
+	EffectiveStarTime      domain.StarTime
+	EffectiveStarTimestamp int64
+	SourceMessageID        string
+}
+
 // SceneDirector orchestrates narrator scene descriptions, Star Calendar timeline progression,
 // narrative-driven scene transitions, causality isolation, sequential multi-NPC replies,
-// real-time multi-locale translation, and async story-driven extraction.
+// real-time multi-locale translation, async story-driven extraction, and sequential NPC avatar generation.
 type SceneDirector struct {
 	repo               repository.MessageRepository
 	transRepo          repository.MessageTranslationRepository
 	knowledgeRepo      repository.CharacterKnowledgeRepository
 	roomNPCRepo        repository.RoomNPCRepository
+	avatarRepo         repository.NPCAvatarRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -43,9 +54,13 @@ type SceneDirector struct {
 	streamer           LLMStreamer
 	completer          LLMCompleter
 	translator         Translator
+	avatarGen          AvatarGenerator
+	uploader           repository.ObjectUploader
 	maxTurnsPerRound   int
 	transitionCooldown time.Duration
 	transitionTimeout  time.Duration
+	avatarDailyLimit   int
+	avatarCooldown     time.Duration
 	logger             *slog.Logger
 
 	mu                 sync.RWMutex
@@ -54,6 +69,12 @@ type SceneDirector struct {
 	pending            map[string]pendingTimeTurn
 	lastAutoTransition map[string]time.Time
 	inFlightBackfill   map[string]bool
+	inFlightAvatar     map[string]bool
+	npcAvatarCooldown  map[string]time.Time
+	avatarDailyDate    string
+	avatarDailyCount   int
+	avatarQueue        chan avatarJob
+	avatarWorkerOnce   sync.Once
 	bgWg               sync.WaitGroup
 }
 
@@ -80,6 +101,10 @@ func NewSceneDirector(
 	if nr, ok := repo.(repository.RoomNPCRepository); ok {
 		roomNPCRepo = nr
 	}
+	var avatarRepo repository.NPCAvatarRepository
+	if ar, ok := repo.(repository.NPCAvatarRepository); ok {
+		avatarRepo = ar
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -101,6 +126,7 @@ func NewSceneDirector(
 		transRepo:          transRepo,
 		knowledgeRepo:      knowledgeRepo,
 		roomNPCRepo:        roomNPCRepo,
+		avatarRepo:         avatarRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -111,12 +137,17 @@ func NewSceneDirector(
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
 		transitionTimeout:  5 * time.Second,
+		avatarDailyLimit:   40,
+		avatarCooldown:     60 * time.Second,
 		logger:             logger,
 		rooms:              make(map[string]domain.RoomContext),
 		roomLocales:        make(map[string]map[string]string),
 		pending:            make(map[string]pendingTimeTurn),
 		lastAutoTransition: make(map[string]time.Time),
 		inFlightBackfill:   make(map[string]bool),
+		inFlightAvatar:     make(map[string]bool),
+		npcAvatarCooldown:  make(map[string]time.Time),
+		avatarQueue:        make(chan avatarJob, 64),
 	}
 }
 
@@ -125,6 +156,26 @@ func (d *SceneDirector) SetTranslator(t Translator) {
 	d.mu.Lock()
 	d.translator = t
 	d.mu.Unlock()
+}
+
+// SetAvatarPipeline configures the sequential single-worker avatar generator and R2 uploader.
+func (d *SceneDirector) SetAvatarPipeline(gen AvatarGenerator, uploader repository.ObjectUploader, dailyLimit int, cooldown time.Duration) {
+	d.mu.Lock()
+	d.avatarGen = gen
+	d.uploader = uploader
+	if dailyLimit > 0 {
+		d.avatarDailyLimit = dailyLimit
+	}
+	if cooldown >= 0 {
+		d.avatarCooldown = cooldown
+	}
+	d.mu.Unlock()
+
+	if gen != nil && uploader != nil {
+		d.avatarWorkerOnce.Do(func() {
+			go d.runAvatarWorker()
+		})
+	}
 }
 
 // RegisterConnectionLocale records a WebSocket client's active locale in both memory and Redis.
@@ -275,21 +326,23 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 
 	npcs := []domain.NPC{
 		{
-			ID:                "npc-innkeeper",
-			Name:              "老闆娘・艾琳",
-			Race:              "人類",
-			RPGClass:          "酒館掌櫃",
-			AvatarURL:         "/assets/npc-innkeeper.jpg",
-			PersonaPrompt:     "熱情爽朗的港邊酒館老闆娘，總會關心旅人冷暖並提供熱湯。",
-			SpeakingStyle:     "親切自然、偶爾帶點打趣",
-			LifeGoal:          "把星錨酒館經營成港邊最溫暖的旅人避風港，收集各地冒險故事與食譜",
-			Mobility:          domain.NPCMobilityAnchored,
-			HomeLocation:      "港邊酒館",
-			AppearanceSummary: "繫著亞麻圍裙、神色溫暖幹練的酒館女主人",
-			Location:          "港邊酒館",
-			IsActive:          LocationsMatch("港邊酒館", snap.Location),
-			IsEngaged:         LocationsMatch("港邊酒館", snap.Location),
-			Mood:              "熱情",
+			ID:                   "npc-innkeeper",
+			Name:                 "老闆娘・艾琳",
+			Race:                 "人類",
+			RPGClass:             "酒館掌櫃",
+			AvatarURL:            "https://cdn.azurlane.uk/npcs/npc-innkeeper/0_initial.jpg",
+			PersonaPrompt:        "熱情爽朗的港邊酒館老闆娘，總會關心旅人冷暖並提供熱湯。",
+			SpeakingStyle:        "親切自然、偶爾帶點打趣",
+			LifeGoal:             "把星錨酒館經營成港邊最溫暖的旅人避風港，收集各地冒險故事與食譜",
+			Mobility:             domain.NPCMobilityAnchored,
+			HomeLocation:         "港邊酒館",
+			AppearanceSummary:    "繫著亞麻圍裙、神色溫暖幹練的酒館女主人",
+			AppearanceSeedPrompt: "medieval fantasy portrait of a warm-hearted human female tavern innkeeper in her thirties, chestnut hair tied back, warm amber eyes, linen apron over practical tavern dress, soft candlelight, painterly oil RPG character portrait",
+			VisualSeed:           101101,
+			Location:             "港邊酒館",
+			IsActive:             LocationsMatch("港邊酒館", snap.Location),
+			IsEngaged:            LocationsMatch("港邊酒館", snap.Location),
+			Mood:                 "熱情",
 			PersonalityProfile: &domain.NPCPersonalityProfile{
 				SuspicionLevel: 40,
 				Directness:     65,
@@ -299,21 +352,23 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 			},
 		},
 		{
-			ID:                "npc-knight",
-			Name:              "流浪劍士・雷恩",
-			Race:              "半精靈",
-			RPGClass:          "符文劍士",
-			AvatarURL:         "/assets/npc-knight.jpg",
-			PersonaPrompt:     "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
-			SpeakingStyle:     "簡短沉穩、略帶防備",
-			LifeGoal:          "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
-			Mobility:          domain.NPCMobilityCompanion,
-			HomeLocation:      "港邊酒館",
-			AppearanceSummary: "身披深藍旅袍、腰佩微光符文長劍的半精靈劍士",
-			Location:          snap.Location,
-			IsActive:          true,
-			IsEngaged:         true,
-			Mood:              "警覺",
+			ID:                   "npc-knight",
+			Name:                 "流浪劍士・雷恩",
+			Race:                 "半精靈",
+			RPGClass:             "符文劍士",
+			AvatarURL:            "https://cdn.azurlane.uk/npcs/npc-knight/0_initial.jpg",
+			PersonaPrompt:        "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
+			SpeakingStyle:        "簡短沉穩、略帶防備",
+			LifeGoal:             "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
+			Mobility:             domain.NPCMobilityCompanion,
+			HomeLocation:         "港邊酒館",
+			AppearanceSummary:    "身披深藍旅袍、腰佩微光符文長劍的半精靈劍士",
+			AppearanceSeedPrompt: "medieval fantasy portrait of a stoic half-elf male wandering swordsman, slightly pointed ears, dark tousled hair, sharp grey eyes, deep blue traveling cloak over leather armor, rune-etched longsword hilt visible, moody painterly oil RPG character portrait",
+			VisualSeed:           202202,
+			Location:             snap.Location,
+			IsActive:             true,
+			IsEngaged:            true,
+			Mood:                 "警覺",
 			PersonalityProfile: &domain.NPCPersonalityProfile{
 				SuspicionLevel: 85,
 				Directness:     75,
@@ -330,6 +385,27 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 		cancel()
 		if err == nil && len(loadedNPCs) > 0 {
 			npcs = loadedNPCs
+		}
+	}
+
+	if d.avatarRepo != nil && len(npcs) > 0 {
+		ids := make([]string, 0, len(npcs))
+		for _, n := range npcs {
+			if len(n.Avatars) == 0 {
+				ids = append(ids, n.ID)
+			}
+		}
+		if len(ids) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			avMap, err := d.avatarRepo.ListNPCAvatarsBatch(ctx, ids, -1)
+			cancel()
+			if err == nil {
+				for i := range npcs {
+					if len(npcs[i].Avatars) == 0 && len(avMap[npcs[i].ID]) > 0 {
+						npcs[i].Avatars = avMap[npcs[i].ID]
+					}
+				}
+			}
 		}
 	}
 
@@ -358,6 +434,67 @@ func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
 	d.mu.Unlock()
 }
 
+// ResolveCharacterStarTimestamp returns the character's current Star Calendar timestamp, or 0 if unavailable.
+func (d *SceneDirector) ResolveCharacterStarTimestamp(ctx context.Context, characterID string) int64 {
+	if characterID == "" || d.knowledgeRepo == nil {
+		return 0
+	}
+	charCtx, err := d.knowledgeRepo.GetCharacterVisibility(ctx, characterID)
+	if err != nil || charCtx == nil {
+		return 0
+	}
+	if charCtx.CurrentStarTimestamp > 0 {
+		return charCtx.CurrentStarTimestamp
+	}
+	if charCtx.CurrentStarTime != nil {
+		return charCtx.CurrentStarTime.ToTimestamp()
+	}
+	return 0
+}
+
+// ProjectRoomNPCsForViewer strips internal hidden fields and strictly truncates each NPC's
+// avatar timeline to effective_star_timestamp <= asOfStarTimestamp (causality isolation).
+func (d *SceneDirector) ProjectRoomNPCsForViewer(ctx context.Context, npcs []domain.NPC, asOfStarTimestamp int64) []domain.NPC {
+	if len(npcs) == 0 {
+		return nil
+	}
+	var avatarMap map[string][]domain.NPCAvatar
+	if d.avatarRepo != nil {
+		ids := make([]string, 0, len(npcs))
+		for _, n := range npcs {
+			ids = append(ids, n.ID)
+		}
+		if loaded, err := d.avatarRepo.ListNPCAvatarsBatch(ctx, ids, -1); err == nil {
+			avatarMap = loaded
+		}
+	}
+
+	out := make([]domain.NPC, 0, len(npcs))
+	for _, npc := range npcs {
+		if asOfStarTimestamp > 0 && npc.IsDynamic && npc.DiscoveredStarTimestamp > asOfStarTimestamp {
+			continue
+		}
+		timeline := avatarMap[npc.ID]
+		if len(timeline) == 0 {
+			timeline = npc.Avatars
+		}
+		out = append(out, domain.SanitizeNPCForViewer(npc, timeline, asOfStarTimestamp))
+	}
+	return out
+}
+
+func (d *SceneDirector) resolveNPCAvatarAt(ctx context.Context, npcID string, starTs int64) string {
+	if npcID == "" || d.avatarRepo == nil {
+		return ""
+	}
+	list, err := d.avatarRepo.ListNPCAvatars(ctx, npcID, starTs)
+	if err != nil || len(list) == 0 {
+		return ""
+	}
+	url, _ := domain.ResolveNPCAvatarAt(list, starTs)
+	return url
+}
+
 // SyncCharacterTimeline binds the room's displayed Star Calendar clock to the active character's timeline
 // and publishes a scene.updated event without triggering NPC turns.
 func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, characterID string) domain.SceneSnapshot {
@@ -377,7 +514,7 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 		RoomID:          roomID,
 		CharacterID:     characterID,
 		Scene:           &sceneCopy,
-		NPCs:            rc.ActiveNPCs(),
+		NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), sceneCopy.StarTimestamp),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
@@ -567,6 +704,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 			OriginalContent:  content,
 			Translations:     userTranslations,
 			Scene:            &sceneCopy,
+			StarTimestamp:    sceneCopy.StarTimestamp,
 			CreatedAt:        userMsg.CreatedAt,
 		})
 
@@ -685,7 +823,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
-	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 		Type:             "message.created",
 		RoomID:           roomID,
 		MessageID:        userMsg.ID,
@@ -699,6 +837,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		OriginalContent:  content,
 		Translations:     userTranslations,
 		Scene:            &sceneCopy,
+		StarTimestamp:    sceneCopy.StarTimestamp,
 		CreatedAt:        userMsg.CreatedAt,
 	})
 
@@ -1142,16 +1281,22 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	for _, turn := range turns {
 		msgID := domain.NewULID()
 		sceneCopy := rc.Scene
+		senderAvatarURL := ""
+		if turn.SenderType == domain.SenderNPC {
+			senderAvatarURL = d.resolveNPCAvatarAt(ctx, turn.SenderID, sceneCopy.StarTimestamp)
+		}
 
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-			Type:         "message.stream.start",
-			RoomID:       rc.RoomID,
-			MessageID:    msgID,
-			SenderType:   turn.SenderType,
-			SenderID:     turn.SenderID,
-			SenderName:   turn.SenderName,
-			SourceLocale: domain.DefaultLocale,
-			Scene:        &sceneCopy,
+			Type:            "message.stream.start",
+			RoomID:          rc.RoomID,
+			MessageID:       msgID,
+			SenderType:      turn.SenderType,
+			SenderID:        turn.SenderID,
+			SenderName:      turn.SenderName,
+			SenderAvatarURL: senderAvatarURL,
+			StarTimestamp:   sceneCopy.StarTimestamp,
+			SourceLocale:    domain.DefaultLocale,
+			Scene:           &sceneCopy,
 		})
 
 		turnMeta := &LLMCallMeta{}
@@ -1306,6 +1451,10 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		if speaker != nil {
 			charID = speaker.ID
 		}
+		var senderAvatarPtr *string
+		if senderAvatarURL != "" {
+			senderAvatarPtr = domain.StrPtr(senderAvatarURL)
+		}
 		completed := domain.Message{
 			ID:               msgID,
 			RoomID:           rc.RoomID,
@@ -1316,6 +1465,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			SourceLocale:     domain.DefaultLocale,
 			Content:          fullContent,
 			CanonicalContent: fullContent,
+			SenderAvatarURL:  senderAvatarPtr,
 			SceneSnapshot:    &sceneCopy,
 			StarTimestamp:    sceneCopy.StarTimestamp,
 			CreatedAt:        now,
@@ -1349,6 +1499,8 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			SenderType:       completed.SenderType,
 			SenderID:         completed.SenderID,
 			SenderName:       turn.SenderName,
+			SenderAvatarURL:  senderAvatarURL,
+			StarTimestamp:    sceneCopy.StarTimestamp,
 			SourceLocale:     domain.DefaultLocale,
 			Content:          completed.Content,
 			CanonicalContent: completed.Content,
@@ -1367,6 +1519,8 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, false)
 		}
 	}
+
+	d.scheduleRoundAvatarCheck(ctx, rc, userContent, canonicalContent, generated)
 
 	return generated, nil
 }
@@ -2208,4 +2362,358 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
 	}
+}
+
+func (d *SceneDirector) scheduleRoundAvatarCheck(
+	ctx context.Context,
+	rc domain.RoomContext,
+	userContent string,
+	canonicalContent string,
+	generated []domain.Message,
+) {
+	d.mu.RLock()
+	gen := d.avatarGen
+	up := d.uploader
+	d.mu.RUnlock()
+	if gen == nil || up == nil || d.avatarRepo == nil {
+		return
+	}
+
+	var roundBuf strings.Builder
+	if strings.TrimSpace(userContent) != "" {
+		roundBuf.WriteString("[player]: ")
+		roundBuf.WriteString(userContent)
+		roundBuf.WriteString("\n")
+	}
+	if strings.TrimSpace(canonicalContent) != "" && canonicalContent != userContent {
+		roundBuf.WriteString("[player_en]: ")
+		roundBuf.WriteString(canonicalContent)
+		roundBuf.WriteString("\n")
+	}
+	lastMsgID := ""
+	for _, m := range generated {
+		lastMsgID = m.ID
+		roundBuf.WriteString(fmt.Sprintf("[%s:%s]: %s\n", m.SenderType, m.SenderID, m.Content))
+		if m.OriginalContent != nil && *m.OriginalContent != "" && *m.OriginalContent != m.Content {
+			roundBuf.WriteString(fmt.Sprintf("[%s_orig]: %s\n", m.SenderType, *m.OriginalContent))
+		}
+	}
+	roundText := roundBuf.String()
+
+	checkCtx := context.WithoutCancel(ctx)
+	rcCopy := rc.Clone()
+
+	d.bgWg.Add(1)
+	go func() {
+		defer d.bgWg.Done()
+		tCtx, cancel := context.WithTimeout(checkCtx, 15*time.Second)
+		defer cancel()
+
+		// 1. Check all present NPCs for missing initial avatars (initial_spawn / lazy backfill)
+		active := rcCopy.ActiveNPCs()
+		initialQueued := make(map[string]bool)
+		for _, npc := range active {
+			existing, err := d.avatarRepo.ListNPCAvatars(tCtx, npc.ID, -1)
+			if err == nil && len(existing) == 0 {
+				effTs := npc.DiscoveredStarTimestamp
+				if effTs == 0 {
+					effTs = rcCopy.Scene.StarTimestamp
+				}
+				effST := domain.StarTimeFromTimestamp(effTs)
+				if d.enqueueAvatarJob(avatarJob{
+					RoomID:                 rcCopy.RoomID,
+					NPC:                    npc,
+					TriggerReason:          domain.AvatarTriggerInitialSpawn,
+					AppearanceDelta:        strings.TrimSpace(npc.AppearanceSummary),
+					EffectiveStarTime:      effST,
+					EffectiveStarTimestamp: effTs,
+					SourceMessageID:        lastMsgID,
+				}) {
+					initialQueued[npc.ID] = true
+				}
+			}
+		}
+
+		// 2. Check at most 1 persistent external appearance/equipment change per round
+		if !ShouldEvaluateAvatarChange(roundText) {
+			return
+		}
+
+		var delta *AvatarChangeDelta
+		if d.completer == nil {
+			delta = DetectAvatarChangeHeuristic(rcCopy, roundText)
+		} else {
+			sysPrompt, userPrompt := BuildAvatarChangePrompts(rcCopy, roundText)
+			llmCtx, llmCancel := context.WithTimeout(tCtx, 8*time.Second)
+			rawJSON, err := d.completer.Complete(llmCtx, sysPrompt, userPrompt)
+			llmCancel()
+			if err == nil {
+				if parsed, pErr := ParseAvatarChangeDelta(rawJSON); pErr == nil {
+					delta = parsed
+				}
+			}
+			if delta == nil {
+				delta = DetectAvatarChangeHeuristic(rcCopy, roundText)
+			}
+		}
+
+		if delta == nil || !delta.HasChange || delta.NPCName == "" || delta.AppearanceDelta == "" {
+			return
+		}
+
+		var matched *domain.NPC
+		for i := range active {
+			if isNPCNameInList(active[i].Name, []string{delta.NPCName}) {
+				matched = &active[i]
+				break
+			}
+		}
+		if matched == nil || initialQueued[matched.ID] {
+			return
+		}
+
+		effTs := rcCopy.Scene.StarTimestamp
+		effST := domain.DefaultStarTime()
+		if rcCopy.Scene.StarTime != nil {
+			effST = rcCopy.Scene.StarTime.Normalize()
+			if effTs == 0 {
+				effTs = effST.ToTimestamp()
+			}
+		} else if effTs > 0 {
+			effST = domain.StarTimeFromTimestamp(effTs)
+		}
+
+		d.enqueueAvatarJob(avatarJob{
+			RoomID:                 rcCopy.RoomID,
+			NPC:                    *matched,
+			TriggerReason:          delta.TriggerReason,
+			AppearanceDelta:        delta.AppearanceDelta,
+			EffectiveStarTime:      effST,
+			EffectiveStarTimestamp: effTs,
+			SourceMessageID:        lastMsgID,
+		})
+	}()
+}
+
+func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
+	if job.NPC.ID == "" {
+		return false
+	}
+	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
+
+	d.mu.Lock()
+	if d.inFlightAvatar == nil {
+		d.inFlightAvatar = make(map[string]bool)
+	}
+	if d.inFlightAvatar[flightKey] {
+		d.mu.Unlock()
+		return false
+	}
+	if job.TriggerReason != domain.AvatarTriggerInitialSpawn && d.avatarCooldown > 0 {
+		if lastAt, ok := d.npcAvatarCooldown[job.NPC.ID]; ok && time.Since(lastAt) < d.avatarCooldown {
+			d.mu.Unlock()
+			return false
+		}
+	}
+	if !d.hasDailyAvatarQuotaLocked() {
+		d.mu.Unlock()
+		if d.logger != nil {
+			d.logger.Warn("avatar.daily_limit_reached", "npc_id", job.NPC.ID, "limit", d.avatarDailyLimit)
+		}
+		return false
+	}
+	d.inFlightAvatar[flightKey] = true
+	d.mu.Unlock()
+
+	d.bgWg.Add(1)
+	select {
+	case d.avatarQueue <- job:
+		return true
+	default:
+		d.mu.Lock()
+		delete(d.inFlightAvatar, flightKey)
+		d.mu.Unlock()
+		d.bgWg.Done()
+		if d.logger != nil {
+			d.logger.Warn("avatar.queue_full_dropped", "npc_id", job.NPC.ID)
+		}
+		return false
+	}
+}
+
+// runAvatarWorker processes queued avatar jobs strictly sequentially (concurrency = 1)
+// to protect Cloudflare Workers AI quotas while keeping chat streaming non-blocking.
+func (d *SceneDirector) runAvatarWorker() {
+	for job := range d.avatarQueue {
+		d.processAvatarJob(job)
+	}
+}
+
+func (d *SceneDirector) processAvatarJob(job avatarJob) {
+	defer d.bgWg.Done()
+
+	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
+	defer func() {
+		d.mu.Lock()
+		delete(d.inFlightAvatar, flightKey)
+		d.mu.Unlock()
+	}()
+
+	d.mu.RLock()
+	gen := d.avatarGen
+	up := d.uploader
+	d.mu.RUnlock()
+	if gen == nil || up == nil || d.avatarRepo == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Avoid duplicate initial_spawn or identical timestamp+delta entry
+	existing, err := d.avatarRepo.ListNPCAvatars(ctx, job.NPC.ID, -1)
+	if err == nil {
+		if job.TriggerReason == domain.AvatarTriggerInitialSpawn && len(existing) > 0 {
+			return
+		}
+		for _, av := range existing {
+			if av.EffectiveStarTimestamp == job.EffectiveStarTimestamp &&
+				strings.EqualFold(strings.TrimSpace(av.AppearanceDelta), strings.TrimSpace(job.AppearanceDelta)) {
+				return
+			}
+		}
+	}
+
+	if !d.tryConsumeDailyAvatarQuota() {
+		if d.logger != nil {
+			d.logger.Warn("avatar.daily_limit_reached", "npc_id", job.NPC.ID, "limit", d.avatarDailyLimit)
+		}
+		return
+	}
+
+	seedPrompt := strings.TrimSpace(job.NPC.AppearanceSeedPrompt)
+	if seedPrompt == "" {
+		seedPrompt = BuildDefaultAppearanceSeedPrompt(job.NPC)
+	}
+	visualSeed := job.NPC.VisualSeed
+	if visualSeed <= 0 {
+		visualSeed = DeriveVisualSeed(job.NPC.ID)
+	}
+	_ = d.avatarRepo.UpdateNPCVisualSeed(ctx, job.NPC.ID, seedPrompt, visualSeed)
+
+	deltaForPrompt := job.AppearanceDelta
+	if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
+		// Seed prompt already encodes initial appearance; avoid duplicating Chinese summary
+		deltaForPrompt = ""
+	}
+	visualPrompt := BuildAvatarVisualPrompt(seedPrompt, deltaForPrompt)
+
+	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
+		NPCID:  job.NPC.ID,
+		Prompt: visualPrompt,
+		Seed:   visualSeed,
+		Steps:  4,
+	})
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("avatar.generate_failed", "npc_id", job.NPC.ID, "reason", job.TriggerReason, "error", err.Error())
+		}
+		return
+	}
+
+	avatarID := domain.NewULID()
+	ext := ImageExtensionForContentType(res.ContentType)
+	objectKey := fmt.Sprintf("npcs/%s/%d_%s.%s", job.NPC.ID, job.EffectiveStarTimestamp, avatarID, ext)
+	publicURL, err := up.PutObject(ctx, objectKey, res.ContentType, res.ImageBytes)
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("avatar.r2_upload_failed", "npc_id", job.NPC.ID, "object_key", objectKey, "error", err.Error())
+		}
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	effST := job.EffectiveStarTime.Normalize()
+	if job.EffectiveStarTimestamp == 0 && effST.Year == domain.DefaultStarYear {
+		// Keep explicit 0_initial timestamp if caller requested 0
+	} else {
+		effST = domain.StarTimeFromTimestamp(job.EffectiveStarTimestamp)
+	}
+
+	record := domain.NPCAvatar{
+		ID:                     avatarID,
+		NPCID:                  job.NPC.ID,
+		EffectiveStarTime:      &effST,
+		EffectiveStarTimestamp: job.EffectiveStarTimestamp,
+		ImageURL:               publicURL,
+		VisualPrompt:           visualPrompt,
+		AppearanceDelta:        job.AppearanceDelta,
+		TriggerReason:          job.TriggerReason,
+		SourceMessageID:        job.SourceMessageID,
+		CreatedAt:              now,
+	}
+	if err := d.avatarRepo.AppendNPCAvatar(ctx, record); err != nil {
+		if d.logger != nil {
+			d.logger.Warn("avatar.persist_failed", "npc_id", job.NPC.ID, "error", err.Error())
+		}
+		return
+	}
+
+	d.mu.Lock()
+	d.npcAvatarCooldown[job.NPC.ID] = time.Now()
+	if rc, ok := d.rooms[job.RoomID]; ok {
+		for i := range rc.NPCs {
+			if rc.NPCs[i].ID == job.NPC.ID {
+				rc.NPCs[i].AvatarURL = publicURL
+				rc.NPCs[i].AppearanceSeedPrompt = seedPrompt
+				rc.NPCs[i].VisualSeed = visualSeed
+				rc.NPCs[i].Avatars = append(rc.NPCs[i].Avatars, record)
+			}
+		}
+		d.rooms[job.RoomID] = rc
+		if d.roomStateCache != nil {
+			_ = d.roomStateCache.PutRoomState(ctx, job.RoomID, rc.Clone(), 6*time.Hour)
+		}
+	}
+	d.mu.Unlock()
+
+	if d.cache != nil {
+		_ = d.cache.InvalidateRoom(ctx, job.RoomID)
+	}
+
+	publicRecord := record
+	publicRecord.VisualPrompt = ""
+	_ = d.broker.Publish(ctx, job.RoomID, domain.WSEvent{
+		Type:                   "npc.avatar.updated",
+		RoomID:                 job.RoomID,
+		NPCID:                  job.NPC.ID,
+		SenderID:               job.NPC.ID,
+		SenderName:             job.NPC.Name,
+		Avatar:                 &publicRecord,
+		AvatarURL:              publicURL,
+		EffectiveStarTimestamp: record.EffectiveStarTimestamp,
+		CreatedAt:              now,
+	})
+}
+
+func (d *SceneDirector) hasDailyAvatarQuotaLocked() bool {
+	if d.avatarDailyLimit <= 0 {
+		return true
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	if d.avatarDailyDate != today {
+		d.avatarDailyDate = today
+		d.avatarDailyCount = 0
+	}
+	return d.avatarDailyCount < d.avatarDailyLimit
+}
+
+func (d *SceneDirector) tryConsumeDailyAvatarQuota() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.hasDailyAvatarQuotaLocked() {
+		return false
+	}
+	d.avatarDailyCount++
+	return true
 }

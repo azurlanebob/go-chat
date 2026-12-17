@@ -55,6 +55,7 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /v1/rooms/{roomId}/messages", h.handleListMessages)
+	mux.HandleFunc("GET /v1/npcs/{npcId}/avatars", h.handleListNPCAvatars)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
 	return corsMiddleware(otelHTTPMiddleware(mux))
 }
@@ -160,7 +161,22 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		locale = domain.ParseAcceptLanguage(acceptLang)
 	}
 
-	resp, err := h.hotPath.ListMessagesForLocale(r.Context(), roomID, beforeID, limit, locale)
+	var viewerStarTs int64
+	if rawTs := r.URL.Query().Get("viewer_star_timestamp"); rawTs != "" {
+		parsed, err := strconv.ParseInt(rawTs, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": "The viewer_star_timestamp field must be a non-negative integer.",
+				"errors": map[string][]string{
+					"viewer_star_timestamp": {"The viewer_star_timestamp field must be a non-negative integer."},
+				},
+			})
+			return
+		}
+		viewerStarTs = parsed
+	}
+
+	resp, err := h.hotPath.ListMessagesForViewer(r.Context(), roomID, beforeID, limit, locale, viewerStarTs)
 	if err != nil {
 		if h.logger != nil {
 			h.logger.Error("http.list_messages_failed", "room_id", roomID, "error", err.Error())
@@ -174,6 +190,43 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleListNPCAvatars(w http.ResponseWriter, r *http.Request) {
+	npcID := r.PathValue("npcId")
+	var asOfTs int64
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		parsed, err := strconv.ParseInt(rawTs, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": "The as_of_star_timestamp field must be a non-negative integer.",
+			})
+			return
+		}
+		asOfTs = parsed
+	}
+
+	avatars, err := h.hotPath.ListNPCAvatars(r.Context(), npcID, asOfTs)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if avatars == nil {
+		avatars = []domain.NPCAvatar{}
+	}
+	var activeURL *string
+	if len(avatars) > 0 {
+		u := avatars[len(avatars)-1].ImageURL
+		activeURL = &u
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": avatars,
+		"meta": map[string]any{
+			"npc_id":               npcID,
+			"as_of_star_timestamp": asOfTs,
+			"active_avatar_url":    activeURL,
+		},
+	})
 }
 
 func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +252,12 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	var localeMu sync.RWMutex
 	connLocale := initialLocale
+	connCharID := r.URL.Query().Get("character_id")
+	var connStarTs int64
+	if connCharID != "" {
+		connStarTs = h.director.ResolveCharacterStarTimestamp(ctx, connCharID)
+	}
+
 	getConnLocale := func() string {
 		localeMu.RLock()
 		l := connLocale
@@ -211,6 +270,33 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		connLocale = norm
 		localeMu.Unlock()
 		return norm
+	}
+	getConnTimeline := func() (string, int64) {
+		localeMu.RLock()
+		cid := connCharID
+		ts := connStarTs
+		localeMu.RUnlock()
+		return cid, ts
+	}
+	setConnTimeline := func(charID string, starTs int64) {
+		localeMu.Lock()
+		if charID != "" {
+			connCharID = charID
+		}
+		if starTs > 0 {
+			connStarTs = starTs
+		}
+		localeMu.Unlock()
+	}
+	resetConnCharacter := func(charID string) {
+		var ts int64
+		if charID != "" {
+			ts = h.director.ResolveCharacterStarTimestamp(ctx, charID)
+		}
+		localeMu.Lock()
+		connCharID = charID
+		connStarTs = ts
+		localeMu.Unlock()
 	}
 
 	connID := domain.NewULID()
@@ -226,26 +312,45 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cleanup()
 
-	// Send initial room scene, active NPC roster, chapter footprints & live LLM status snapshot on connect
+	// Send initial room scene, active NPC roster (sanitized & causality-filtered), chapter footprints & live LLM status snapshot on connect
 	rc := h.director.GetOrDefaultRoom(roomID)
 	sceneCopy := rc.Scene
+	_, initViewerTs := getConnTimeline()
+	if initViewerTs <= 0 {
+		initViewerTs = sceneCopy.StarTimestamp
+	}
 	_ = conn.WriteJSON(domain.WSEvent{
 		Type:            "scene.snapshot",
 		RoomID:          roomID,
 		Locale:          initialLocale,
+		CharacterID:     connCharID,
 		Scene:           &sceneCopy,
-		NPCs:            rc.ActiveNPCs(),
+		NPCs:            h.director.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), initViewerTs),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		LLM:             h.director.LLMStatus(),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
 
-	// Writer goroutine forwarding Pub/Sub room events customized for this connection's active locale
+	// Writer goroutine forwarding Pub/Sub room events customized for this connection's active locale & timeline causality
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for evt := range events {
-			localized, send := localizeWSEvent(evt, getConnLocale())
+			viewerCharID, viewerTs := getConnTimeline()
+			if evt.Type == "scene.updated" {
+				if viewerCharID != "" && evt.CharacterID != "" && evt.CharacterID != viewerCharID {
+					continue
+				}
+				if evt.Scene != nil && evt.Scene.StarTimestamp > 0 && (evt.CharacterID == viewerCharID || viewerCharID == "") {
+					setConnTimeline(viewerCharID, evt.Scene.StarTimestamp)
+					viewerTs = evt.Scene.StarTimestamp
+				}
+			}
+			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs)
+			if !send {
+				continue
+			}
+			localized, send := localizeWSEvent(filtered, getConnLocale())
 			if !send {
 				continue
 			}
@@ -280,6 +385,9 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if evt.Content == "" {
 					return
 				}
+				if evt.CharacterID != "" {
+					resetConnCharacter(evt.CharacterID)
+				}
 				msgLocale := evt.Locale
 				if msgLocale == "" {
 					msgLocale = getConnLocale()
@@ -291,10 +399,14 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if evt.Scene == nil {
 					return
 				}
+				if evt.CharacterID != "" {
+					resetConnCharacter(evt.CharacterID)
+				}
 				if _, err := h.director.UpdateScene(ctx, roomID, *evt.Scene, evt.CharacterID); err != nil && h.logger != nil {
 					h.logger.Error("ws.update_scene_failed", "room_id", roomID, "error", err.Error())
 				}
 			case "character.sync":
+				resetConnCharacter(evt.CharacterID)
 				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
 			case "time.advance.confirm":
 				if evt.TimeConfirmation == nil {
@@ -310,6 +422,41 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	cleanup()
 	<-writerDone
+}
+
+func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt domain.WSEvent, viewerStarTs int64) (domain.WSEvent, bool) {
+	out := evt
+	switch evt.Type {
+	case "npc.avatar.updated":
+		if viewerStarTs > 0 && evt.EffectiveStarTimestamp > viewerStarTs {
+			return out, false
+		}
+		if evt.Avatar != nil {
+			avCopy := *evt.Avatar
+			avCopy.VisualPrompt = ""
+			out.Avatar = &avCopy
+		}
+		return out, true
+
+	case "scene.snapshot", "scene.updated":
+		effectiveTs := viewerStarTs
+		if effectiveTs <= 0 && evt.Scene != nil && evt.Scene.StarTimestamp > 0 {
+			effectiveTs = evt.Scene.StarTimestamp
+		}
+		if len(evt.NPCs) > 0 && d != nil {
+			out.NPCs = d.ProjectRoomNPCsForViewer(ctx, evt.NPCs, effectiveTs)
+		}
+		return out, true
+
+	case "message.stream.start", "message.stream.end", "message.created":
+		if viewerStarTs > 0 && evt.StarTimestamp > viewerStarTs {
+			out.SenderAvatarURL = ""
+		}
+		return out, true
+
+	default:
+		return out, true
+	}
 }
 
 func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, bool) {
