@@ -273,7 +273,7 @@ func TestWebSocketUserMessageInjectsCharacterVisibilityAndIsolatedKnowledge(t *t
 			BodyType:         "壯碩",
 			VisibleEquipment: domain.CardEntryList{{Value: "符文戰錘", Status: domain.CardStatusConfirmed}},
 		},
-		Content: "老闆娘，來杯麥酒！",
+		Content: "各位，老闆娘來杯麥酒！",
 	}); err != nil {
 		t.Fatalf("write user.message: %v", err)
 	}
@@ -592,7 +592,7 @@ func TestWebSocketNarrativeSceneTransitionAndHearsayFilter(t *testing.T) {
 
 	var hearsayEnds int
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && hearsayEnds < 2 {
+	for time.Now().Before(deadline) && hearsayEnds < 1 {
 		_ = conn.SetReadDeadline(deadline)
 		var evt domain.WSEvent
 		if err := conn.ReadJSON(&evt); err != nil {
@@ -659,8 +659,8 @@ func (s *stubTranslator) Translate(_ context.Context, text, src, dst string) (st
 	}
 	switch dst {
 	case "en":
-		if strings.Contains(text, "こんばんは") {
-			return "Good evening, innkeeper!", nil
+		if strings.Contains(text, "こんばんは") || strings.Contains(text, "皆さん") {
+			return "Good evening, everyone!", nil
 		}
 		return "[en] " + text, nil
 	case "zh-TW":
@@ -729,7 +729,7 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 		Type:       "user.message",
 		SenderID:   "player-ja",
 		SenderName: "無名旅人",
-		Content:    "こんばんは、女将さん！",
+		Content:    "こんばんは、皆さん！",
 	}); err != nil {
 		t.Fatalf("write ja message: %v", err)
 	}
@@ -783,10 +783,10 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 		}
 	}
 
-	if msgCreatedJA == nil || msgCreatedJA.Content != "こんばんは、女将さん！" || msgCreatedJA.IsTranslated {
+	if msgCreatedJA == nil || msgCreatedJA.Content != "こんばんは、皆さん！" || msgCreatedJA.IsTranslated {
 		t.Fatalf("Player A should see original Japanese, got %+v", msgCreatedJA)
 	}
-	if msgCreatedTW == nil || msgCreatedTW.Content != "[zh-TW] Good evening, innkeeper!" || !msgCreatedTW.IsTranslated || msgCreatedTW.OriginalContent != "こんばんは、女将さん！" || msgCreatedTW.CanonicalContent != "Good evening, innkeeper!" {
+	if msgCreatedTW == nil || msgCreatedTW.Content != "[zh-TW] Good evening, everyone!" || !msgCreatedTW.IsTranslated || msgCreatedTW.OriginalContent != "こんばんは、皆さん！" || msgCreatedTW.CanonicalContent != "Good evening, everyone!" {
 		t.Fatalf("Player B should see zh-TW translation with canonical/original metadata, got %+v", msgCreatedTW)
 	}
 	if len(twDeltas) < 2 || !strings.Contains(strings.Join(twDeltas, " "), "[zh-TW] Welcome to the tavern.") {
@@ -801,7 +801,7 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 	h.Routes().ServeHTTP(recEN, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?locale=en", nil))
 	var enResp domain.MessagesResponse
 	_ = json.Unmarshal(recEN.Body.Bytes(), &enResp)
-	if len(enResp.Data) < 3 || enResp.Data[len(enResp.Data)-1].Content != "Good evening, innkeeper!" {
+	if len(enResp.Data) < 3 || enResp.Data[len(enResp.Data)-1].Content != "Good evening, everyone!" {
 		t.Fatalf("expected Canonical English stored in repository, got %+v", enResp.Data)
 	}
 

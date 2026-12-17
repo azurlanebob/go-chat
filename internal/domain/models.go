@@ -436,10 +436,30 @@ type CharacterCardChange struct {
 }
 
 type RoomContext struct {
-	RoomID          string   `json:"room_id"`
-	Scene           SceneSnapshot `json:"scene"`
-	NPCs            []NPC    `json:"npcs"`
-	LocationHistory []string `json:"location_history,omitempty"`
+	RoomID                string        `json:"room_id"`
+	Scene                 SceneSnapshot `json:"scene"`
+	NPCs                  []NPC         `json:"npcs"`
+	LocationHistory       []string      `json:"location_history,omitempty"`
+	MessageCountSinceTick int           `json:"message_count_since_tick,omitempty"`
+}
+
+// Clone returns a deep copy of RoomContext so concurrent goroutines never share slice backing arrays.
+func (rc RoomContext) Clone() RoomContext {
+	out := rc
+	if rc.Scene.StarTime != nil {
+		st := *rc.Scene.StarTime
+		out.Scene.StarTime = &st
+	}
+	if rc.Scene.LocationTranslations != nil {
+		locTr := make(map[string]string, len(rc.Scene.LocationTranslations))
+		for k, v := range rc.Scene.LocationTranslations {
+			locTr[k] = v
+		}
+		out.Scene.LocationTranslations = locTr
+	}
+	out.NPCs = append([]NPC(nil), rc.NPCs...)
+	out.LocationHistory = append([]string(nil), rc.LocationHistory...)
+	return out
 }
 
 // ActiveNPCs returns a copy of NPCs currently present in the active scene location.
