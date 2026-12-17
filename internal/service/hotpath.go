@@ -16,22 +16,44 @@ var tracer = otel.Tracer("azurlanebob/go-chat/hotpath")
 
 // HotPathService implements the exact OpenAPI 3.1 contract shared with laravel-api.
 type HotPathService struct {
-	repo   repository.MessageRepository
-	cache  repository.HotCache
-	logger *slog.Logger
+	repo      repository.MessageRepository
+	transRepo repository.MessageTranslationRepository
+	cache     repository.HotCache
+	locCache  repository.LocaleHotCache
+	logger    *slog.Logger
 }
 
 func NewHotPathService(repo repository.MessageRepository, cache repository.HotCache, logger *slog.Logger) *HotPathService {
-	return &HotPathService{repo: repo, cache: cache, logger: logger}
+	var transRepo repository.MessageTranslationRepository
+	if tr, ok := repo.(repository.MessageTranslationRepository); ok {
+		transRepo = tr
+	}
+	var locCache repository.LocaleHotCache
+	if lc, ok := cache.(repository.LocaleHotCache); ok {
+		locCache = lc
+	}
+	return &HotPathService{
+		repo:      repo,
+		transRepo: transRepo,
+		cache:     cache,
+		locCache:  locCache,
+		logger:    logger,
+	}
 }
 
 func (s *HotPathService) ListMessages(ctx context.Context, roomID string, beforeID string, limit int) (domain.MessagesResponse, error) {
+	return s.ListMessagesForLocale(ctx, roomID, beforeID, limit, domain.DefaultLocale)
+}
+
+func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID string, beforeID string, limit int, viewerLocale string) (domain.MessagesResponse, error) {
+	locale := domain.NormalizeLocale(viewerLocale)
 	ctx, span := tracer.Start(ctx, "HotPathService.ListMessages")
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("chat.room_id", roomID),
 		attribute.Int("chat.limit", limit),
 		attribute.Bool("chat.has_cursor", beforeID != ""),
+		attribute.String("chat.locale", locale),
 		attribute.String("engine", domain.EngineName),
 	)
 
@@ -41,13 +63,22 @@ func (s *HotPathService) ListMessages(ctx context.Context, roomID string, before
 
 	if isHotLatest && s.cache != nil {
 		cCtx, cSpan := tracer.Start(ctx, "redis.hot_cache.get")
-		cached, hit, err := s.cache.GetLatest(cCtx, roomID, limit)
+		var (
+			cached []domain.Message
+			hit    bool
+			err    error
+		)
+		if s.locCache != nil {
+			cached, hit, err = s.locCache.GetLatestForLocale(cCtx, roomID, limit, locale)
+		} else if locale == domain.DefaultLocale {
+			cached, hit, err = s.cache.GetLatest(cCtx, roomID, limit)
+		}
 		cSpan.SetAttributes(attribute.Bool("cache.hit", hit), attribute.String("db.system", "redis"))
 		if err != nil {
 			cSpan.RecordError(err)
 			cSpan.SetStatus(codes.Error, err.Error())
 			if s.logger != nil {
-				s.logger.Warn("chat_hotpath.cache_read_failed", "room_id", roomID, "error", err.Error())
+				s.logger.Warn("chat_hotpath.cache_read_failed", "room_id", roomID, "locale", locale, "error", err.Error())
 			}
 		} else if hit {
 			rows = cached
@@ -77,13 +108,34 @@ func (s *HotPathService) ListMessages(ctx context.Context, roomID string, before
 		dbSpan.SetAttributes(attribute.Int("db.rows_returned", len(rows)))
 		dbSpan.End()
 
+		var transMap map[string]string
+		if locale != domain.DefaultLocale && s.transRepo != nil && len(rows) > 0 {
+			ids := make([]string, 0, len(rows))
+			for _, r := range rows {
+				ids = append(ids, r.ID)
+			}
+			if loaded, tErr := s.transRepo.GetTranslations(ctx, ids, locale); tErr == nil {
+				transMap = loaded
+			}
+		}
+
+		for i := range rows {
+			rows[i] = domain.ResolveMessageForLocale(rows[i], locale, transMap[rows[i].ID])
+		}
+
 		if isHotLatest && s.cache != nil {
 			pCtx, pSpan := tracer.Start(ctx, "redis.hot_cache.put")
 			pSpan.SetAttributes(attribute.String("db.system", "redis"))
-			if err := s.cache.PutLatest(pCtx, roomID, limit, rows, 60*time.Second); err != nil {
-				pSpan.RecordError(err)
+			var putErr error
+			if s.locCache != nil {
+				putErr = s.locCache.PutLatestForLocale(pCtx, roomID, limit, locale, rows, 60*time.Second)
+			} else if locale == domain.DefaultLocale {
+				putErr = s.cache.PutLatest(pCtx, roomID, limit, rows, 60*time.Second)
+			}
+			if putErr != nil {
+				pSpan.RecordError(putErr)
 				if s.logger != nil {
-					s.logger.Warn("chat_hotpath.cache_write_failed", "room_id", roomID, "error", err.Error())
+					s.logger.Warn("chat_hotpath.cache_write_failed", "room_id", roomID, "locale", locale, "error", putErr.Error())
 				}
 			}
 			pSpan.End()

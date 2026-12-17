@@ -27,33 +27,83 @@ const (
 )
 
 type SceneSnapshot struct {
-	Location           string    `json:"location,omitempty"`
-	Weather            string    `json:"weather,omitempty"`
-	TimeOfDay          string    `json:"time_of_day,omitempty"`
-	Atmosphere         string    `json:"atmosphere,omitempty"`
-	StarTime           *StarTime `json:"star_time,omitempty"`
-	StarTimestamp      int64     `json:"star_timestamp,omitempty"`
-	Season             string    `json:"season,omitempty"`
-	RegionID           string    `json:"region_id,omitempty"`
-	RegionName         string    `json:"region_name,omitempty"`
-	CalendarID         string    `json:"calendar_id,omitempty"`
-	CalendarName       string    `json:"calendar_name,omitempty"`
-	CalendarYearOffset int       `json:"calendar_year_offset,omitempty"`
-	LocalYear          int       `json:"local_year,omitempty"`
+	Location             string            `json:"location,omitempty"`
+	LocationTranslations map[string]string `json:"location_translations,omitempty"`
+	Weather              string            `json:"weather,omitempty"`
+	TimeOfDay            string            `json:"time_of_day,omitempty"`
+	Atmosphere           string            `json:"atmosphere,omitempty"`
+	StarTime             *StarTime         `json:"star_time,omitempty"`
+	StarTimestamp        int64             `json:"star_timestamp,omitempty"`
+	Season               string            `json:"season,omitempty"`
+	RegionID             string            `json:"region_id,omitempty"`
+	RegionName           string            `json:"region_name,omitempty"`
+	CalendarID           string            `json:"calendar_id,omitempty"`
+	CalendarName         string            `json:"calendar_name,omitempty"`
+	CalendarYearOffset   int               `json:"calendar_year_offset,omitempty"`
+	LocalYear            int               `json:"local_year,omitempty"`
 }
 
 type Message struct {
-	ID            string         `json:"id"`
-	RoomID        string         `json:"room_id"`
-	SenderType    SenderType     `json:"sender_type"`
-	SenderID      string         `json:"sender_id"`
-	SenderName    *string        `json:"sender_name"`
-	CharacterID   string         `json:"character_id,omitempty"`
-	Content       string         `json:"content"`
-	AttachmentURL *string        `json:"attachment_url"`
-	SceneSnapshot *SceneSnapshot `json:"scene_snapshot"`
-	StarTimestamp int64          `json:"star_timestamp,omitempty"`
-	CreatedAt     string         `json:"created_at"`
+	ID                 string         `json:"id"`
+	RoomID             string         `json:"room_id"`
+	SenderType         SenderType     `json:"sender_type"`
+	SenderID           string         `json:"sender_id"`
+	SenderName         *string        `json:"sender_name"`
+	CharacterID        string         `json:"character_id,omitempty"`
+	SourceLocale       string         `json:"source_locale,omitempty"`
+	Content            string         `json:"content"`
+	OriginalContent    *string        `json:"original_content,omitempty"`
+	CanonicalContent   string         `json:"canonical_content,omitempty"`
+	Locale             string         `json:"locale,omitempty"`
+	IsTranslated       bool           `json:"is_translated,omitempty"`
+	TranslationPending bool           `json:"translation_pending,omitempty"`
+	AttachmentURL      *string        `json:"attachment_url"`
+	SceneSnapshot      *SceneSnapshot `json:"scene_snapshot"`
+	StarTimestamp      int64          `json:"star_timestamp,omitempty"`
+	CreatedAt          string         `json:"created_at"`
+}
+
+// ResolveMessageForLocale projects a stored Message (Canonical English + optional original_content)
+// into the viewer's target locale without mutating the underlying DB record.
+func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string) Message {
+	viewer := NormalizeLocale(viewerLocale)
+	source := NormalizeLocale(msg.SourceLocale)
+	if msg.SourceLocale == "" {
+		source = DefaultLocale
+	}
+	canonical := msg.Content
+	if msg.CanonicalContent != "" {
+		canonical = msg.CanonicalContent
+	}
+
+	resolved := msg
+	resolved.SourceLocale = source
+	resolved.CanonicalContent = canonical
+	resolved.IsTranslated = false
+	resolved.TranslationPending = false
+
+	switch {
+	case source == viewer && msg.OriginalContent != nil && *msg.OriginalContent != "":
+		resolved.Content = *msg.OriginalContent
+		resolved.Locale = viewer
+	case viewer == DefaultLocale:
+		resolved.Content = canonical
+		resolved.Locale = DefaultLocale
+		resolved.IsTranslated = source != DefaultLocale
+	case translatedContent != "":
+		resolved.Content = translatedContent
+		resolved.Locale = viewer
+		resolved.IsTranslated = true
+	case source == viewer:
+		resolved.Content = canonical
+		resolved.Locale = viewer
+	default:
+		resolved.Content = canonical
+		resolved.Locale = DefaultLocale
+		resolved.TranslationPending = true
+	}
+
+	return resolved
 }
 
 type MessagesMeta struct {
@@ -377,6 +427,7 @@ type WSEvent struct {
 	Type              string                   `json:"type"`
 	RoomID            string                   `json:"room_id,omitempty"`
 	MessageID         string                   `json:"message_id,omitempty"`
+	MessageIDs        []string                 `json:"message_ids,omitempty"`
 	SenderType        SenderType               `json:"sender_type,omitempty"`
 	SenderID          string                   `json:"sender_id,omitempty"`
 	SenderName        string                   `json:"sender_name,omitempty"`
@@ -387,7 +438,14 @@ type WSEvent struct {
 	Changes           []CharacterCardChange    `json:"changes,omitempty"`
 	NPCKnowledgeAdded []NPCKnowledgeFact       `json:"npc_knowledge_added,omitempty"`
 	Content           string                   `json:"content,omitempty"`
+	OriginalContent   string                   `json:"original_content,omitempty"`
+	CanonicalContent  string                   `json:"canonical_content,omitempty"`
+	SourceLocale      string                   `json:"source_locale,omitempty"`
+	Locale            string                   `json:"locale,omitempty"`
+	IsTranslated      bool                     `json:"is_translated,omitempty"`
+	Translations      map[string]string        `json:"translations,omitempty"`
 	Chunk             string                   `json:"chunk,omitempty"`
+	ChunkTranslations map[string]string        `json:"chunk_translations,omitempty"`
 	Scene             *SceneSnapshot           `json:"scene,omitempty"`
 	NPCs              []NPC                    `json:"npcs,omitempty"`
 	LocationHistory   []string                 `json:"location_history,omitempty"`

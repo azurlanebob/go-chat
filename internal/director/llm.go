@@ -208,7 +208,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 
 	if turn.SenderType == domain.SenderNarrator {
 		var nsb strings.Builder
-		nsb.WriteString(fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境、季節感、移動轉場與氛圍變化（%s 觸發事件：%s）。嚴禁替任何角色說話，也嚴禁洩漏玩家尚未公開的名字、真實年齡或隱藏能力。", sceneDesc, triggerReason))
+		nsb.WriteString(fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的敘事描寫當前環境、季節感、移動轉場與氛圍變化（%s 觸發事件：%s）。嚴禁替任何角色說話，也嚴禁洩漏玩家尚未公開的名字、真實年齡或隱藏能力。", sceneDesc, triggerReason))
 		if len(turn.PassiveNPCs) > 0 {
 			var pNames []string
 			for _, p := range turn.PassiveNPCs {
@@ -223,6 +223,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 				nsb.WriteString("\n旅人公開可見外觀：" + formatVisibilityProfile(turn.Speaker))
 			}
 		}
+		nsb.WriteString("\n\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.")
 		return nsb.String()
 	}
 
@@ -264,7 +265,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 		sb.WriteString("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「星歷」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
 	}
 
-	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。")
+	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above.")
 	return sb.String()
 }
 
@@ -578,40 +579,39 @@ func (s *StubStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 
 func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	var text string
-	season := fallbackStr(room.Scene.Season, "冬")
+	season := fallbackStr(room.Scene.Season, "Winter")
 	switch turn.SenderType {
 	case domain.SenderNarrator:
-		timeLabel := fallbackStr(room.Scene.TimeOfDay, "黃昏")
+		timeLabel := fallbackStr(room.Scene.TimeOfDay, "dusk")
 		if room.Scene.StarTime != nil {
 			timeLabel = domain.FormatStarTimeShort(*room.Scene.StarTime)
 		}
-		text = fmt.Sprintf("時值%s（%s季），一陣微風拂過%s，%s的空氣讓周圍更顯得%s。",
+		text = fmt.Sprintf("At %s (%s), a gentle breeze sweeps through %s as the %s air deepens the %s atmosphere.",
 			timeLabel,
 			season,
-			fallbackStr(room.Scene.Location, "港邊酒館"),
-			fallbackStr(room.Scene.Weather, "微涼"),
-			fallbackStr(room.Scene.Atmosphere, "靜謐"))
+			fallbackStr(room.Scene.Location, "the harbor tavern"),
+			fallbackStr(room.Scene.Weather, "crisp"),
+			fallbackStr(room.Scene.Atmosphere, "quiet"))
 		if len(turn.PassiveNPCs) > 0 {
 			names := make([]string, 0, len(turn.PassiveNPCs))
 			for _, p := range turn.PassiveNPCs {
 				names = append(names, p.Name)
 			}
-			text += fmt.Sprintf("不遠處的%s停下手邊動作，目光不經意掠過旅人的身影。", strings.Join(names, "與"))
+			text += fmt.Sprintf(" Nearby, %s pauses briefly, glancing toward the traveler.", strings.Join(names, " and "))
 		}
 	default:
 		lastLine := ""
 		if len(history) > 0 {
 			lastLine = history[len(history)-1].Content
 		}
-		text = fmt.Sprintf("（%s看了看%s季的天色）%s——剛才提到「%s」，看來接下來的故事不會無聊呢。",
-			turn.SenderName,
+		text = fmt.Sprintf("Looking out at the %s sky, %s speaks calmly: \"Hearing '%s', it seems our tale has only just begun.\"",
 			season,
-			fallbackStr(turn.NPC.SpeakingStyle, "語氣從容"),
-			truncateRunes(lastLine, 24))
+			turn.SenderName,
+			truncateRunes(lastLine, 32))
 	}
 
 	runes := []rune(text)
-	step := 6
+	step := 12
 	for i := 0; i < len(runes); i += step {
 		select {
 		case <-ctx.Done():

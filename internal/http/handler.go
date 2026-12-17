@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/azurlanebob/go-chat/internal/director"
@@ -151,13 +152,24 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		limit = parsed
 	}
 
-	resp, err := h.hotPath.ListMessages(r.Context(), roomID, beforeID, limit)
+	locale := domain.DefaultLocale
+	if rawLocale := r.URL.Query().Get("locale"); rawLocale != "" {
+		locale = domain.NormalizeLocale(rawLocale)
+	} else if acceptLang := r.Header.Get("Accept-Language"); acceptLang != "" {
+		locale = domain.ParseAcceptLanguage(acceptLang)
+	}
+
+	resp, err := h.hotPath.ListMessagesForLocale(r.Context(), roomID, beforeID, limit, locale)
 	if err != nil {
 		if h.logger != nil {
 			h.logger.Error("http.list_messages_failed", "room_id", roomID, "error", err.Error())
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
 		return
+	}
+
+	if h.director != nil && locale != domain.DefaultLocale {
+		h.director.EnsureTranslationsAsync(roomID, resp.Data, locale)
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -177,6 +189,33 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	initialLocale := domain.DefaultLocale
+	if rawLocale := r.URL.Query().Get("locale"); rawLocale != "" {
+		initialLocale = domain.NormalizeLocale(rawLocale)
+	} else if acceptLang := r.Header.Get("Accept-Language"); acceptLang != "" {
+		initialLocale = domain.ParseAcceptLanguage(acceptLang)
+	}
+
+	var localeMu sync.RWMutex
+	connLocale := initialLocale
+	getConnLocale := func() string {
+		localeMu.RLock()
+		l := connLocale
+		localeMu.RUnlock()
+		return l
+	}
+	setConnLocale := func(next string) string {
+		norm := domain.NormalizeLocale(next)
+		localeMu.Lock()
+		connLocale = norm
+		localeMu.Unlock()
+		return norm
+	}
+
+	connID := domain.NewULID()
+	h.director.RegisterConnectionLocale(ctx, roomID, connID, initialLocale)
+	defer h.director.UnregisterConnectionLocale(context.Background(), roomID, connID)
+
 	events, cleanup, err := h.broker.Subscribe(ctx, roomID)
 	if err != nil {
 		if h.logger != nil {
@@ -192,6 +231,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	_ = conn.WriteJSON(domain.WSEvent{
 		Type:            "scene.snapshot",
 		RoomID:          roomID,
+		Locale:          initialLocale,
 		Scene:           &sceneCopy,
 		NPCs:            rc.ActiveNPCs(),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
@@ -199,20 +239,24 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
 
-	// Writer goroutine forwarding Pub/Sub room events to this WebSocket client
+	// Writer goroutine forwarding Pub/Sub room events customized for this connection's active locale
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for evt := range events {
+			localized, send := localizeWSEvent(evt, getConnLocale())
+			if !send {
+				continue
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(evt); err != nil {
+			if err := conn.WriteJSON(localized); err != nil {
 				cancel()
 				return
 			}
 		}
 	}()
 
-	// Reader loop handling inbound user.message and scene.update commands
+	// Reader loop handling inbound user.message, session.locale, messages.translate, and scene.update commands
 	for {
 		var incoming domain.WSEvent
 		if err := conn.ReadJSON(&incoming); err != nil {
@@ -222,11 +266,24 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// Dispatch asynchronously so the WebSocket read loop stays non-blocking
 		go func(evt domain.WSEvent) {
 			switch evt.Type {
+			case "session.locale":
+				nextLoc := setConnLocale(evt.Locale)
+				h.director.RegisterConnectionLocale(ctx, roomID, connID, nextLoc)
+			case "messages.translate":
+				targetLoc := evt.Locale
+				if targetLoc == "" {
+					targetLoc = getConnLocale()
+				}
+				h.director.EnsureTranslationsByIDsAsync(roomID, evt.MessageIDs, targetLoc)
 			case "user.message":
 				if evt.Content == "" {
 					return
 				}
-				if _, err := h.director.HandleUserMessageWithCharacter(ctx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content); err != nil && h.logger != nil {
+				msgLocale := evt.Locale
+				if msgLocale == "" {
+					msgLocale = getConnLocale()
+				}
+				if _, err := h.director.HandleUserMessageWithLocale(ctx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content, msgLocale); err != nil && h.logger != nil {
 					h.logger.Error("ws.handle_user_message_failed", "room_id", roomID, "error", err.Error())
 				}
 			case "scene.update":
@@ -252,6 +309,79 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	cleanup()
 	<-writerDone
+}
+
+func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, bool) {
+	viewer := domain.NormalizeLocale(connLocale)
+	out := evt
+
+	switch evt.Type {
+	case "message.stream.delta":
+		// Translated sentence-level chunk for non-English connections
+		if evt.ChunkTranslations != nil {
+			if viewer == domain.DefaultLocale {
+				return out, false
+			}
+			tr, ok := evt.ChunkTranslations[viewer]
+			if !ok || tr == "" {
+				return out, false
+			}
+			out.Chunk = tr
+			out.Locale = viewer
+			out.IsTranslated = true
+			out.ChunkTranslations = nil
+			return out, true
+		}
+		// Raw English chunk when sentence-translation pipeline is active for non-English connections
+		if evt.Locale == domain.DefaultLocale && viewer != domain.DefaultLocale {
+			return out, false
+		}
+		out.ChunkTranslations = nil
+		return out, true
+
+	case "message.created", "message.stream.end":
+		src := domain.NormalizeLocale(evt.SourceLocale)
+		if evt.SourceLocale == "" {
+			src = domain.DefaultLocale
+		}
+		canonical := evt.CanonicalContent
+		if canonical == "" {
+			canonical = evt.Content
+		}
+		out.SourceLocale = src
+		out.CanonicalContent = canonical
+		out.Translations = nil
+		out.ChunkTranslations = nil
+
+		switch {
+		case src == viewer && evt.OriginalContent != "":
+			out.Content = evt.OriginalContent
+			out.Locale = viewer
+			out.IsTranslated = false
+		case viewer == domain.DefaultLocale:
+			out.Content = canonical
+			out.Locale = domain.DefaultLocale
+			out.IsTranslated = src != domain.DefaultLocale
+		case evt.Translations != nil && evt.Translations[viewer] != "":
+			out.Content = evt.Translations[viewer]
+			out.Locale = viewer
+			out.IsTranslated = true
+		default:
+			out.Content = canonical
+			out.Locale = domain.DefaultLocale
+			out.IsTranslated = src != domain.DefaultLocale
+		}
+		return out, true
+
+	case "message.translation.ready":
+		if evt.Locale != "" && domain.NormalizeLocale(evt.Locale) != viewer {
+			return out, false
+		}
+		return out, true
+
+	default:
+		return out, true
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

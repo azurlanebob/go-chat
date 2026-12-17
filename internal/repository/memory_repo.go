@@ -20,23 +20,25 @@ type memoryStoryFact struct {
 // MemoryMessageRepository is a thread-safe in-memory repository used for unit tests
 // and local bootstrap before TiDB credentials are attached.
 type MemoryMessageRepository struct {
-	mu         sync.RWMutex
-	messages   map[string][]domain.Message
-	characters map[string]domain.PlayerCharacterContext
-	storyFacts map[string][]memoryStoryFact
-	knowledge  map[string][]domain.NPCKnowledgeFact
-	rooms      map[string]domain.SceneSnapshot
-	roomNPCs   map[string][]domain.NPC
+	mu           sync.RWMutex
+	messages     map[string][]domain.Message
+	translations map[string]map[string]string // messageID -> locale -> translatedText
+	characters   map[string]domain.PlayerCharacterContext
+	storyFacts   map[string][]memoryStoryFact
+	knowledge    map[string][]domain.NPCKnowledgeFact
+	rooms        map[string]domain.SceneSnapshot
+	roomNPCs     map[string][]domain.NPC
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
 	return &MemoryMessageRepository{
-		messages:   make(map[string][]domain.Message),
-		characters: make(map[string]domain.PlayerCharacterContext),
-		storyFacts: make(map[string][]memoryStoryFact),
-		knowledge:  make(map[string][]domain.NPCKnowledgeFact),
-		rooms:      make(map[string]domain.SceneSnapshot),
-		roomNPCs:   make(map[string][]domain.NPC),
+		messages:     make(map[string][]domain.Message),
+		translations: make(map[string]map[string]string),
+		characters:   make(map[string]domain.PlayerCharacterContext),
+		storyFacts:   make(map[string][]memoryStoryFact),
+		knowledge:    make(map[string][]domain.NPCKnowledgeFact),
+		rooms:        make(map[string]domain.SceneSnapshot),
+		roomNPCs:     make(map[string][]domain.NPC),
 	}
 }
 
@@ -265,8 +267,65 @@ func (r *MemoryMessageRepository) SaveMessage(_ context.Context, msg domain.Mess
 	if msg.StarTimestamp == 0 && msg.SceneSnapshot != nil && msg.SceneSnapshot.StarTimestamp > 0 {
 		msg.StarTimestamp = msg.SceneSnapshot.StarTimestamp
 	}
+	if msg.SourceLocale == "" {
+		msg.SourceLocale = domain.DefaultLocale
+	} else {
+		msg.SourceLocale = domain.NormalizeLocale(msg.SourceLocale)
+	}
 	r.messages[msg.RoomID] = append(r.messages[msg.RoomID], msg)
 	return nil
+}
+
+func (r *MemoryMessageRepository) GetTranslations(_ context.Context, messageIDs []string, locale string) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	norm := domain.NormalizeLocale(locale)
+	out := make(map[string]string)
+	for _, id := range messageIDs {
+		if byLoc, ok := r.translations[id]; ok {
+			if txt, exists := byLoc[norm]; exists && txt != "" {
+				out[id] = txt
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) SaveTranslation(_ context.Context, messageID, locale, translatedContent string) error {
+	if messageID == "" || translatedContent == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	norm := domain.NormalizeLocale(locale)
+	if r.translations[messageID] == nil {
+		r.translations[messageID] = make(map[string]string)
+	}
+	r.translations[messageID][norm] = translatedContent
+	return nil
+}
+
+func (r *MemoryMessageRepository) GetMessagesByIDs(_ context.Context, messageIDs []string) ([]domain.Message, error) {
+	if len(messageIDs) == 0 {
+		return nil, nil
+	}
+	wanted := make(map[string]bool, len(messageIDs))
+	for _, id := range messageIDs {
+		if id != "" {
+			wanted[id] = true
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.Message
+	for _, list := range r.messages {
+		for _, m := range list {
+			if wanted[m.ID] {
+				out = append(out, m)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *MemoryMessageRepository) FetchCursorPage(_ context.Context, roomID string, beforeID string, limit int) ([]domain.Message, error) {

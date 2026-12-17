@@ -1,0 +1,181 @@
+package director
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"unicode"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+// Translator isolates text translation behind an interface so LLM/third-party providers
+// can be swapped or mocked cleanly without coupling to SceneDirector.
+type Translator interface {
+	Translate(ctx context.Context, text, sourceLocale, targetLocale string) (string, error)
+}
+
+// LLMTranslator implements Translator via an LLMCompleter using structured JSON responses.
+type LLMTranslator struct {
+	completer LLMCompleter
+	logger    *slog.Logger
+}
+
+func NewLLMTranslator(completer LLMCompleter, logger *slog.Logger) *LLMTranslator {
+	return &LLMTranslator{
+		completer: completer,
+		logger:    logger,
+	}
+}
+
+func (t *LLMTranslator) Translate(ctx context.Context, text, sourceLocale, targetLocale string) (string, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || t == nil || t.completer == nil {
+		return text, nil
+	}
+	src := domain.NormalizeLocale(sourceLocale)
+	dst := domain.NormalizeLocale(targetLocale)
+	if sourceLocale == "" {
+		src = domain.DefaultLocale
+	}
+	if src == dst {
+		return text, nil
+	}
+
+	sysPrompt := fmt.Sprintf(
+		`You are the literary localization engine for the medieval sword-and-magic RPG "Storing".
+Translate the user-provided text from %s (%s) into natural, immersive %s (%s).
+Rules:
+1. Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.
+2. Output strictly valid JSON with a single key "translated_text" and nothing else:
+{"translated_text": "..."}`,
+		domain.LocaleDisplayName(src), src,
+		domain.LocaleDisplayName(dst), dst,
+	)
+
+	raw, err := t.completer.Complete(ctx, sysPrompt, trimmed)
+	if err != nil {
+		return "", err
+	}
+	parsed := parseTranslatedJSON(raw)
+	if parsed == "" {
+		return "", fmt.Errorf("empty translation returned for %s -> %s", src, dst)
+	}
+	return parsed, nil
+}
+
+func parseTranslatedJSON(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	if strings.HasPrefix(cleaned, "```") {
+		cleaned = strings.TrimPrefix(cleaned, "```json")
+		cleaned = strings.TrimPrefix(cleaned, "```JSON")
+		cleaned = strings.TrimPrefix(cleaned, "```")
+		if idx := strings.LastIndex(cleaned, "```"); idx >= 0 {
+			cleaned = cleaned[:idx]
+		}
+		cleaned = strings.TrimSpace(cleaned)
+	}
+	if start := strings.Index(cleaned, "{"); start >= 0 {
+		if end := strings.LastIndex(cleaned, "}"); end > start {
+			var payload struct {
+				TranslatedText string `json:"translated_text"`
+				Translation    string `json:"translation"`
+				Text           string `json:"text"`
+			}
+			if json.Unmarshal([]byte(cleaned[start:end+1]), &payload) == nil {
+				if v := strings.TrimSpace(payload.TranslatedText); v != "" {
+					return v
+				}
+				if v := strings.TrimSpace(payload.Translation); v != "" {
+					return v
+				}
+				if v := strings.TrimSpace(payload.Text); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return strings.Trim(cleaned, "\"")
+}
+
+// SentenceSplitter buffers streamed chunks and emits complete sentences for low-latency
+// sentence-by-sentence translation without breaking word-order grammar.
+type SentenceSplitter struct {
+	buf strings.Builder
+}
+
+func (s *SentenceSplitter) Push(chunk string) []string {
+	if chunk == "" {
+		return nil
+	}
+	s.buf.WriteString(chunk)
+	return s.drain(false)
+}
+
+func (s *SentenceSplitter) Flush() []string {
+	return s.drain(true)
+}
+
+func (s *SentenceSplitter) drain(flushAll bool) []string {
+	text := s.buf.String()
+	if text == "" {
+		return nil
+	}
+	runes := []rune(text)
+	var sentences []string
+	start := 0
+
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		isBoundary := false
+		switch r {
+		case '!', '?', '。', '！', '？', '\n':
+			isBoundary = true
+		case '.':
+			prevDigit := i > 0 && unicode.IsDigit(runes[i-1])
+			nextDigit := i+1 < len(runes) && unicode.IsDigit(runes[i+1])
+			// Avoid splitting decimals like 3.5 or version numbers, and require whitespace or end-of-buffer
+			if !(prevDigit && nextDigit) {
+				if i+1 == len(runes) || unicode.IsSpace(runes[i+1]) || runes[i+1] == '"' || runes[i+1] == '\'' || runes[i+1] == '」' {
+					isBoundary = true
+				}
+			}
+		}
+		if !isBoundary {
+			continue
+		}
+		// Consume closing quotes/punctuation attached to the sentence end
+		end := i + 1
+		for end < len(runes) && (runes[end] == '"' || runes[end] == '\'' || runes[end] == '」' || runes[end] == '』' || runes[end] == ')') {
+			end++
+		}
+		seg := strings.TrimSpace(string(runes[start:end]))
+		if seg != "" {
+			sentences = append(sentences, seg)
+		}
+		start = end
+		i = end - 1
+	}
+
+	if flushAll {
+		if start < len(runes) {
+			tail := strings.TrimSpace(string(runes[start:]))
+			if tail != "" {
+				sentences = append(sentences, tail)
+			}
+		}
+		s.buf.Reset()
+		return sentences
+	}
+
+	s.buf.Reset()
+	if start < len(runes) {
+		s.buf.WriteString(string(runes[start:]))
+	}
+	return sentences
+}
