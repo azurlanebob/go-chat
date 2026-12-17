@@ -1,0 +1,264 @@
+package director_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/azurlanebob/go-chat/internal/director"
+	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
+)
+
+func TestShouldEvaluateSceneTransitionAndSpeculativeFiltering(t *testing.T) {
+	skipCases := []string{
+		"",
+		"你好",
+		"老闆娘，來杯麥酒！",
+		"聽說森林常起霧",
+		"明天我們去森林好嗎？",
+		"如果明天去森林的話，要帶雨具嗎？",
+		"要是能去王都魔法塔就好了",
+	}
+	for _, msg := range skipCases {
+		if director.ShouldEvaluateSceneTransition(msg, false) {
+			t.Errorf("expected ShouldEvaluateSceneTransition(%q) = false", msg)
+		}
+	}
+
+	keepCases := []string{
+		"我們大家起身離開酒館，冒著細雨走進迷霧森林",
+		"走吧，我們推開酒館大門走進雨夜的森林",
+		"大家在營火旁聊到深夜了",
+		"我到了新農場，注意到有幾位年輕的農夫",
+	}
+	for _, msg := range keepCases {
+		if !director.ShouldEvaluateSceneTransition(msg, false) {
+			t.Errorf("expected ShouldEvaluateSceneTransition(%q) = true", msg)
+		}
+	}
+}
+
+func TestDetectSceneTransitionHeuristicAndMobility(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &director.StubStreamer{}, 3, nil)
+	rc := d.GetOrDefaultRoom("tavern-1")
+
+	// Hearsay must NOT transition
+	hearsay := director.DetectSceneTransitionHeuristic("聽說森林常起霧", rc)
+	if hearsay.IsTransition {
+		t.Fatalf("expected hearsay not to transition, got %+v", hearsay)
+	}
+
+	// Proposal question must NOT transition
+	proposal := director.DetectSceneTransitionHeuristic("明天我們去森林好嗎？", rc)
+	if proposal.IsTransition {
+		t.Fatalf("expected proposal not to transition, got %+v", proposal)
+	}
+
+	// Settled action -> 迷霧森林 + 細雨綿綿
+	delta := director.DetectSceneTransitionHeuristic("我們大家起身離開酒館，冒著細雨走進迷霧森林", rc)
+	if !delta.IsTransition || delta.Location != "迷霧森林" || delta.Weather != "細雨綿綿" {
+		t.Fatalf("unexpected transition delta: %+v", delta)
+	}
+
+	cal := domain.DefaultCalendars()["orion"]
+	sceneChanged, _, npcChanged := director.ApplySceneTransitionToRoom(&rc, delta, "我們大家起身離開酒館，冒著細雨走進迷霧森林", rc.Scene.StarTimestamp, cal, true)
+	if !sceneChanged || !npcChanged {
+		t.Fatalf("expected both sceneChanged and npcChanged")
+	}
+	if rc.Scene.Location != "迷霧森林" || rc.Scene.Weather != "細雨綿綿" {
+		t.Fatalf("unexpected room scene: %+v", rc.Scene)
+	}
+	if len(rc.LocationHistory) != 2 || rc.LocationHistory[0] != "港邊酒館" || rc.LocationHistory[1] != "迷霧森林" {
+		t.Fatalf("unexpected location history: %+v", rc.LocationHistory)
+	}
+
+	// Anchored innkeeper stays behind; companion knight follows
+	active := rc.ActiveNPCs()
+	if len(active) != 1 || active[0].ID != "npc-knight" {
+		t.Fatalf("expected only companion npc-knight active in forest, got %+v", active)
+	}
+
+	// Returning to 港邊酒館 brings anchored innkeeper back into the active scene
+	backDelta := &director.SceneTransitionDelta{
+		IsTransition: true,
+		Location:     "港邊酒館",
+		Reason:       "返回港邊酒館",
+	}
+	director.ApplySceneTransitionToRoom(&rc, backDelta, "我們回到港邊酒館", rc.Scene.StarTimestamp, cal, true)
+	activeBack := rc.ActiveNPCs()
+	if len(activeBack) != 2 {
+		t.Fatalf("expected both innkeeper and knight active upon returning to tavern, got %+v", activeBack)
+	}
+}
+
+func TestDynamicNPCSpawningGuardrailsAndEngagement(t *testing.T) {
+	rc := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風"},
+		NPCs: []domain.NPC{
+			{
+				ID:           "npc-knight",
+				Name:         "流浪劍士・雷恩",
+				Mobility:     domain.NPCMobilityCompanion,
+				HomeLocation: "港邊酒館",
+				IsActive:     true,
+				IsEngaged:    true,
+			},
+		},
+	}
+
+	delta := &director.SceneTransitionDelta{
+		IsTransition: true,
+		Location:     "新農場",
+		Reason:       "抵達新農場",
+		SpawnedNPCs: []director.SpawnedNPCSpec{
+			{
+				Name:              "年輕的農夫",
+				Race:              "人類",
+				RPGClass:          "農夫",
+				AppearanceSummary: "穿著粗布衣的年輕農夫，與幾名同伴在田邊勞作",
+				PersonaPrompt:     "勤勞的當地農夫，與幾名同伴一同整地。",
+				SpeakingStyle:     "樸實直接",
+				LifeGoal:          "守護今年的好收成",
+			},
+			{
+				Name:              "賽博機器人",
+				Race:              "機械",
+				RPGClass:          "駭客",
+				AppearanceSummary: "拿著雷射槍的機器人",
+				PersonaPrompt:     "來自未來的外星人",
+			},
+		},
+	}
+
+	cal := domain.DefaultCalendars()["orion"]
+	_, spawned, _ := director.ApplySceneTransitionToRoom(&rc, delta, "我到了新農場，注意到有幾位年輕的農夫", 570241110, cal, false)
+	if len(spawned) != 1 {
+		t.Fatalf("expected 1 valid medieval NPC spawned (out-of-world filtered), got %d", len(spawned))
+	}
+	if spawned[0].Mobility != domain.NPCMobilityAnchored || spawned[0].HomeLocation != "新農場" || !spawned[0].IsActive || spawned[0].IsEngaged {
+		t.Fatalf("unexpected spawned NPC state: %+v", spawned[0])
+	}
+
+	// Duplicate arrival at 新農場 should not duplicate 年輕的農夫
+	_, spawnedAgain, _ := director.ApplySceneTransitionToRoom(&rc, delta, "我又看了一眼農夫", 570241120, cal, false)
+	if len(spawnedAgain) != 0 {
+		t.Fatalf("expected no duplicate NPC spawned, got %d", len(spawnedAgain))
+	}
+}
+
+type scriptCompleter struct {
+	delay time.Duration
+	resp  string
+	err   error
+	calls int
+}
+
+func (s *scriptCompleter) Complete(ctx context.Context, _, _ string) (string, error) {
+	s.calls++
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return s.resp, s.err
+}
+
+type spyNarratorStreamer struct {
+	turns []director.TurnSpec
+}
+
+func (s *spyNarratorStreamer) StreamTurn(_ context.Context, _ domain.RoomContext, _ []domain.Message, turn director.TurnSpec, _ string, onChunk func(string) error) (string, error) {
+	s.turns = append(s.turns, turn)
+	out := turn.SenderName + "演出"
+	_ = onChunk(out)
+	return out, nil
+}
+
+func TestSceneDirectorCooldownTimeoutAndPassiveNPCNarration(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	streamer := &spyNarratorStreamer{}
+	d := director.NewSceneDirector(repo, mem, mem, streamer, 3, nil)
+	d.SetTransitionCooldown(1 * time.Minute)
+	d.SetTransitionTimeout(80 * time.Millisecond)
+
+	// 1. Timeout should degrade gracefully without blocking normal chat
+	slow := &scriptCompleter{delay: 300 * time.Millisecond, resp: `{"is_transition":true,"location":"迷霧森林"}`}
+	d.SetCompleter(slow)
+	msgs, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我們起身離開酒館走進迷霧森林")
+	if err != nil {
+		t.Fatalf("expected chat to continue despite transition timeout, got err=%v", err)
+	}
+	if len(msgs) == 0 {
+		t.Fatalf("expected normal NPC responses on timeout fallback")
+	}
+	if rc := d.GetOrDefaultRoom("tavern-1"); rc.Scene.Location != "港邊酒館" {
+		t.Fatalf("expected location unchanged on LLM timeout, got %q", rc.Scene.Location)
+	}
+
+	// 2. Successful LLM transition to 新農場 with passive NPC 年輕的農夫
+	streamer.turns = nil
+	good := &scriptCompleter{
+		resp: `{
+			"is_transition": true,
+			"reason": "前往新農場",
+			"location": "新農場",
+			"weather": "微風轉涼",
+			"atmosphere": "田野開闊",
+			"engaged_npc_names": [],
+			"spawned_npcs": [{
+				"name": "年輕的農夫",
+				"race": "人類",
+				"rpg_class": "農夫",
+				"appearance_summary": "戴著草帽的年輕農夫",
+				"persona_prompt": "在田邊忙著翻土的農夫，與同伴一同工作。",
+				"speaking_style": "質樸親切",
+				"life_goal": "守護今年的好收成",
+				"suspicion_level": 35
+			}]
+		}`,
+	}
+	d.SetCompleter(good)
+	msgs, err = d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我們離開酒館來到新農場，注意到有幾位年輕的農夫")
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	// Narrator + companion knight should speak; passive 年輕的農夫 must NOT hijack turn!
+	if len(msgs) != 2 || msgs[0].SenderType != domain.SenderNarrator || msgs[1].SenderID != "npc-knight" {
+		t.Fatalf("expected [narrator, npc-knight], got %+v", msgs)
+	}
+	if len(streamer.turns[0].PassiveNPCs) != 1 || streamer.turns[0].PassiveNPCs[0].Name != "年輕的農夫" {
+		t.Fatalf("expected narrator turn to receive passive 年輕的農夫, got %+v", streamer.turns[0].PassiveNPCs)
+	}
+	narratorPrompt := director.BuildSystemPrompt(d.GetOrDefaultRoom("tavern-1"), streamer.turns[0], "前往新農場")
+	if !strings.Contains(narratorPrompt, "年輕的農夫") || !strings.Contains(narratorPrompt, "不要強行替他們開口講台詞") {
+		t.Fatalf("expected narrator prompt to mention passive NPC without speaking for them, got:\n%s", narratorPrompt)
+	}
+
+	// 3. Message within cooldown does NOT invoke transition LLM again, but still allows engaging the passive farmer!
+	callsBefore := good.calls
+	streamer.turns = nil
+	msgs2, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我走過去向農夫問路：請問這裡往森林怎麼走？")
+	if err != nil {
+		t.Fatalf("engagement message failed: %v", err)
+	}
+	if good.calls != callsBefore {
+		t.Fatalf("expected cooldown to prevent extra transition LLM call (before=%d after=%d)", callsBefore, good.calls)
+	}
+	var farmerSpoke bool
+	for _, m := range msgs2 {
+		if m.SenderName != nil && *m.SenderName == "年輕的農夫" {
+			farmerSpoke = true
+		}
+	}
+	if !farmerSpoke {
+		t.Fatalf("expected 年輕的農夫 to reply once player addressed them, got %+v", msgs2)
+	}
+}

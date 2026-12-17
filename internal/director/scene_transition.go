@@ -1,0 +1,700 @@
+package director
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+type SpawnedNPCSpec struct {
+	Name              string   `json:"name"`
+	Race              string   `json:"race"`
+	RPGClass          string   `json:"rpg_class"`
+	AppearanceSummary string   `json:"appearance_summary"`
+	PersonaPrompt     string   `json:"persona_prompt"`
+	SpeakingStyle     string   `json:"speaking_style"`
+	LifeGoal          string   `json:"life_goal"`
+	SuspicionLevel    int      `json:"suspicion_level"`
+	Traits            []string `json:"traits"`
+}
+
+type SceneTransitionDelta struct {
+	IsTransition    bool             `json:"is_transition"`
+	Reason          string           `json:"reason"`
+	Location        string           `json:"location"`
+	Weather         string           `json:"weather"`
+	TimeOfDay       string           `json:"time_of_day"`
+	Atmosphere      string           `json:"atmosphere"`
+	EngagedNPCNames []string         `json:"engaged_npc_names"`
+	SpawnedNPCs     []SpawnedNPCSpec `json:"spawned_npcs"`
+}
+
+var (
+	sceneActionClues = []string{
+		"離開", "走出", "走進", "踏入", "踏進", "前往", "出發", "抵達", "來到", "回到", "返回",
+		"穿過", "來到", "到達", "走到", "跑向", "奔向", "趕往", "搬到", "遷往", "推開", "跨過",
+		"進到", "進入", "走上", "走下", "登上", "潛入",
+		"細雨", "大雨", "暴雨", "雷雨", "下雨", "落雨", "起霧", "大霧", "迷霧", "濃霧",
+		"下雪", "暴雪", "飄雪", "放晴", "烏雲", "狂風", "寒風", "微風",
+		"清晨", "黎明", "天亮", "正午", "中午", "黃昏", "傍晚", "入夜", "深夜", "夜晚", "半夜",
+		"營火", "火光", "氣氛", "氛圍", "寂靜", "陰森", "騷動",
+		"注意到", "看見", "看到", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
+		"leave", "walk into", "enter", "head to", "arrive", "return to",
+	}
+
+	hearsayOrHypotheticalPrefixes = []string{
+		"聽說", "據說", "傳聞", "傳說", "聽講", "如果", "假設", "要是", "假如", "萬一",
+		"what if", "i heard", "rumor has it",
+	}
+
+	proposalOnlyMarkers = []string{
+		"好嗎", "好不好", "可以嗎", "行嗎", "要不要", "想不想", "不如明天", "明天去", "明天我們去", "改天去",
+	}
+
+	settledActionOverrides = []string{
+		"走吧", "出發吧", "動身吧", "推開", "起身離開", "走進", "踏入", "踏進", "抵達", "來到", "回到",
+	}
+
+	outOfWorldKeywords = []string{
+		"機器人", "機械人", "賽博", "手機", "電腦", "駭客", "外星人", "太空船", "宇宙飛船",
+		"雷射槍", "衝鋒槍", "手槍", "汽車", "飛機", "電視", "網路", "程式",
+		"robot", "cyborg", "smartphone", "computer", "spaceship", "laser gun", "alien",
+	}
+
+	reMoveToLocation = regexp.MustCompile(`(?:走進|踏入|踏進|進入|進到|來到|抵達|到達|回到|返回|前往|走上|走到)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,18})[」』"']?`)
+	reLeaveLocation  = regexp.MustCompile(`(?:離開|走出)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,14})[」』"']?`)
+	reNoticeNPC      = regexp.MustCompile(`(?:注意到|看見|看到|遇見|遇到|發現)(?:了)?(?:有)?(?:幾位|一群|一位|一名|一個|兩位)?([\p{Han}]{2,12})`)
+)
+
+// IsSpeculativeOrHearsay reports whether text is purely hypothetical, hearsay, or an unconfirmed proposal.
+func IsSpeculativeOrHearsay(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+
+	hasOverride := false
+	for _, ov := range settledActionOverrides {
+		if strings.Contains(lower, ov) {
+			hasOverride = true
+			break
+		}
+	}
+
+	for _, prefix := range hearsayOrHypotheticalPrefixes {
+		if strings.HasPrefix(lower, prefix) && !hasOverride {
+			return true
+		}
+		if strings.Contains(lower, prefix) && !hasOverride {
+			return true
+		}
+	}
+
+	if !hasOverride {
+		for _, prop := range proposalOnlyMarkers {
+			if strings.Contains(lower, prop) {
+				return true
+			}
+		}
+		if (strings.HasSuffix(trimmed, "嗎？") || strings.HasSuffix(trimmed, "嗎?") || strings.HasSuffix(trimmed, "嗎")) &&
+			!strings.Contains(trimmed, "走吧") {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldEvaluateSceneTransition applies a zero-cost pre-filter so ordinary tavern chat
+// skips extra LLM calls, while movement/weather/time/atmosphere/new-NPC clues proceed.
+func ShouldEvaluateSceneTransition(content string, hasPassiveNPCs bool) bool {
+	cleaned := strings.TrimSpace(content)
+	cleaned = strings.Trim(cleaned, "！!？?。.~～、，, ")
+	if cleaned == "" || utf8.RuneCountInString(cleaned) < 4 {
+		return false
+	}
+	lower := strings.ToLower(cleaned)
+	if trivialGreetings[lower] {
+		return false
+	}
+	if IsSpeculativeOrHearsay(content) {
+		return false
+	}
+	for _, clue := range sceneActionClues {
+		if strings.Contains(lower, clue) {
+			return true
+		}
+	}
+	if hasPassiveNPCs {
+		return true
+	}
+	return false
+}
+
+func BuildSceneTransitionPrompts(
+	rc domain.RoomContext,
+	history []domain.Message,
+	latestContent string,
+) (string, string) {
+	systemPrompt := `你是中世紀劍與魔法 RPG「Storing」的場景導演與在場人物判定引擎。
+請閱讀「當前場景快照」、「在場與駐留 NPC 名單」、「最近對話」與「本輪玩家最新發言」，判斷是否發生了實際的場景變化、玩家主動與未互動 NPC 搭話，或故事中明確登場了新 NPC。
+
+【嚴格判定規則】
+1. 嚴格區分「提議／計畫／假設／轉述」（例如「明天我們去森林好嗎？」「聽說森林常起霧」「如果下雨的話」）與「實際行動／定案轉場」（例如「走吧，我們推開酒館大門走進雨夜的森林」「大家在營火旁聊到深夜了」）。
+   - 若僅是提議、疑問、假設或轉述，is_transition 必須為 false，location/weather/time_of_day/atmosphere 全部留空！
+2. 只有在實際發生移動、天候變化、時辰推進或氛圍劇變時才設 is_transition = true，並只填入「實際改變」的欄位，未改變的欄位請留空字串 ""。
+3. time_of_day 僅允許使用：「清晨」、「正午」、「黃昏」、「深夜」或 ""。
+4. 動態建立新 NPC（spawned_npcs）：
+   - 僅當玩家在敘事中明確描述新場景出現或遇見新的 NPC 與其外顯特徵（如「我到了新農場，注意到有幾位年輕的農夫」）時才填入。
+   - **複數群體描述預設建立 1 位代表性 NPC**（例如「幾位年輕的農夫」➔ 只建 1 位「年輕的農夫」，並在 persona_prompt 註記其與同伴一同活動），唯有玩家明確分別描寫不同個體時才各別建檔。
+   - 必須嚴格遵守中世紀劍與魔法世界觀（拒絕現代科技、科幻詞彙），且不可預先填入玩家秘密姓名、年齡或隱藏能力。
+   - 若名單中已有相同或可對應的既有 NPC，不可重複建立。
+5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的 NPC 搭話、問路、交易或互動，請將該 NPC 名稱填入 engaged_npc_names；若只是「注意到」或「經過」，則不要填入（讓旁白帶過即可）。
+6. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
+{
+  "is_transition": false,
+  "reason": "簡短敘事轉場說明（繁體中文，不含工程術語）",
+  "location": "",
+  "weather": "",
+  "time_of_day": "",
+  "atmosphere": "",
+  "engaged_npc_names": [],
+  "spawned_npcs": [
+    {
+      "name": "稱呼（例：年輕的農夫）",
+      "race": "人類",
+      "rpg_class": "農夫",
+      "appearance_summary": "肉眼可見外觀簡述",
+      "persona_prompt": "角色背景與當下情境",
+      "speaking_style": "說話語氣",
+      "life_goal": "短期或人生目標",
+      "suspicion_level": 40,
+      "traits": ["樸實", "勤勞"]
+    }
+  ]
+}`
+
+	var ub strings.Builder
+	ub.WriteString(fmt.Sprintf("【當前場景快照】地點=%s；天氣=%s；時辰=%s；氛圍=%s\n",
+		fallbackStr(rc.Scene.Location, "港邊酒館"),
+		fallbackStr(rc.Scene.Weather, "晴朗微風"),
+		fallbackStr(rc.Scene.TimeOfDay, "黃昏"),
+		fallbackStr(rc.Scene.Atmosphere, "溫暖熱鬧"),
+	))
+	ub.WriteString("【目前在場與相關 NPC】\n")
+	for _, npc := range rc.NPCs {
+		stateLabel := "離開原地"
+		if npc.IsPresentInScene() {
+			if npc.IsEngaged {
+				stateLabel = "在場互動中"
+			} else {
+				stateLabel = "在場未搭話(passive)"
+			}
+		}
+		mob := fallbackStr(npc.Mobility, domain.NPCMobilityAnchored)
+		ub.WriteString(fmt.Sprintf("- %s（%s, home=%s, %s）\n", npc.Name, mob, fallbackStr(npc.HomeLocation, rc.Scene.Location), stateLabel))
+	}
+
+	if len(history) > 0 {
+		ub.WriteString("\n【最近對話】\n")
+		start := 0
+		if len(history) > 6 {
+			start = len(history) - 6
+		}
+		for _, m := range history[start:] {
+			ub.WriteString(fmt.Sprintf("[%s]: %s\n", m.SenderType, truncateRunes(m.Content, 120)))
+		}
+	}
+	ub.WriteString(fmt.Sprintf("\n【本輪玩家最新發言】\n%s\n", latestContent))
+
+	return systemPrompt, ub.String()
+}
+
+func ParseSceneTransitionDelta(raw string) (*SceneTransitionDelta, error) {
+	cleaned := strings.TrimSpace(raw)
+	if strings.HasPrefix(cleaned, "```") {
+		cleaned = strings.TrimPrefix(cleaned, "```json")
+		cleaned = strings.TrimPrefix(cleaned, "```JSON")
+		cleaned = strings.TrimPrefix(cleaned, "```")
+		if idx := strings.LastIndex(cleaned, "```"); idx >= 0 {
+			cleaned = cleaned[:idx]
+		}
+		cleaned = strings.TrimSpace(cleaned)
+	}
+	if start := strings.Index(cleaned, "{"); start >= 0 {
+		if end := strings.LastIndex(cleaned, "}"); end > start {
+			cleaned = cleaned[start : end+1]
+		}
+	}
+	var delta SceneTransitionDelta
+	if err := json.Unmarshal([]byte(cleaned), &delta); err != nil {
+		return nil, err
+	}
+	delta.Location = strings.TrimSpace(delta.Location)
+	delta.Weather = strings.TrimSpace(delta.Weather)
+	delta.TimeOfDay = normalizeTransitionTimeOfDay(delta.TimeOfDay)
+	delta.Atmosphere = strings.TrimSpace(delta.Atmosphere)
+	delta.Reason = strings.TrimSpace(delta.Reason)
+	return &delta, nil
+}
+
+// DetectSceneTransitionHeuristic provides deterministic fallback when no LLMCompleter is attached
+// (e.g. StubStreamer dev mode or unit tests without an API key).
+func DetectSceneTransitionHeuristic(content string, current domain.RoomContext) *SceneTransitionDelta {
+	if IsSpeculativeOrHearsay(content) {
+		return &SceneTransitionDelta{IsTransition: false}
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return &SceneTransitionDelta{IsTransition: false}
+	}
+
+	delta := &SceneTransitionDelta{}
+
+	// 1. Detect destination location
+	if matches := reMoveToLocation.FindAllStringSubmatch(trimmed, -1); len(matches) > 0 {
+		last := matches[len(matches)-1]
+		cand := cleanLocationCandidate(last[1])
+		if cand != "" && !LocationsMatch(cand, current.Scene.Location) {
+			delta.Location = cand
+			delta.IsTransition = true
+		}
+	}
+	if delta.Location == "" {
+		for _, known := range []struct {
+			kw  string
+			loc string
+		}{
+			{"迷霧森林", "迷霧森林"},
+			{"迷霧精靈林", "迷霧精靈林"},
+			{"精靈林", "迷霧精靈林"},
+			{"魔法塔", "王都魔法塔"},
+			{"港邊酒館", "港邊酒館"},
+			{"新農場", "新農場"},
+			{"鐵匠鋪", "鐵匠鋪"},
+		} {
+			if strings.Contains(trimmed, known.kw) && !LocationsMatch(known.loc, current.Scene.Location) {
+				// Ensure we're moving/arriving/leaving toward it rather than merely leaving it
+				if m := reLeaveLocation.FindStringSubmatch(trimmed); len(m) == 2 && strings.Contains(known.loc, m[1]) {
+					continue
+				}
+				delta.Location = known.loc
+				delta.IsTransition = true
+				break
+			}
+		}
+	}
+
+	// 2. Detect weather changes
+	for _, pair := range []struct {
+		kw      string
+		weather string
+	}{
+		{"暴雨", "雷鳴暴雨"},
+		{"雷雨", "雷鳴暴雨"},
+		{"大雨", "傾盆大雨"},
+		{"細雨", "細雨綿綿"},
+		{"下雨", "細雨綿綿"},
+		{"濃霧", "濃霧瀰漫"},
+		{"起霧", "薄霧瀰漫"},
+		{"大雪", "大雪紛飛"},
+		{"飄雪", "初雪飄落"},
+		{"放晴", "晴朗微風"},
+	} {
+		if strings.Contains(trimmed, pair.kw) && pair.weather != current.Scene.Weather {
+			delta.Weather = pair.weather
+			delta.IsTransition = true
+			break
+		}
+	}
+
+	// 3. Detect time of day shifts
+	for _, pair := range []struct {
+		kw  string
+		tod string
+	}{
+		{"深夜", "深夜"},
+		{"入夜", "深夜"},
+		{"半夜", "深夜"},
+		{"清晨", "清晨"},
+		{"天亮", "清晨"},
+		{"正午", "正午"},
+		{"黃昏", "黃昏"},
+		{"傍晚", "黃昏"},
+	} {
+		if strings.Contains(trimmed, pair.kw) && pair.tod != current.Scene.TimeOfDay {
+			delta.TimeOfDay = pair.tod
+			delta.IsTransition = true
+			break
+		}
+	}
+
+	// 4. Detect atmosphere & dynamic NPC clues
+	if strings.Contains(trimmed, "營火") {
+		delta.Atmosphere = "營火搖曳、夜色深沉"
+		delta.IsTransition = true
+	} else if delta.Location != "" || delta.Weather != "" {
+		delta.Atmosphere = buildNarrativeAtmosphere(delta.Location, delta.Weather, delta.TimeOfDay)
+	}
+
+	if m := reNoticeNPC.FindStringSubmatch(trimmed); len(m) == 2 {
+		role := strings.TrimRight(strings.TrimSpace(m[1]), "在旁忙碌")
+		if role != "" && utf8.RuneCountInString(role) >= 2 && !isOutOfWorldText(role) {
+			loc := fallbackStr(delta.Location, current.Scene.Location)
+			delta.SpawnedNPCs = append(delta.SpawnedNPCs, SpawnedNPCSpec{
+				Name:              role,
+				Race:              "人類",
+				RPGClass:          role,
+				AppearanceSummary: fmt.Sprintf("出現在%s的%s", loc, role),
+				PersonaPrompt:     fmt.Sprintf("在%s活動的%s，與同行夥伴一同忙碌著。", loc, role),
+				SpeakingStyle:     "樸實自然",
+				LifeGoal:          fmt.Sprintf("在%s安穩生活", loc),
+				SuspicionLevel:    40,
+			})
+		}
+	}
+
+	if delta.IsTransition && delta.Reason == "" {
+		if delta.Location != "" && delta.Weather != "" {
+			delta.Reason = fmt.Sprintf("前往%s（%s）", delta.Location, delta.Weather)
+		} else if delta.Location != "" {
+			delta.Reason = fmt.Sprintf("移動至%s", delta.Location)
+		} else if delta.Weather != "" {
+			delta.Reason = fmt.Sprintf("天候轉為%s", delta.Weather)
+		} else if delta.TimeOfDay != "" {
+			delta.Reason = fmt.Sprintf("時辰進入%s", delta.TimeOfDay)
+		} else {
+			delta.Reason = "場景氛圍變化"
+		}
+	}
+	return delta
+}
+
+func cleanLocationCandidate(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"雨夜的", "陰暗的", "陌生的", "那片", "這片", "這座", "那座", "這間", "那間", "這家", "那家", "這處", "那處"} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	for _, suffix := range []string{"吧", "了", "裡", "中", "內", "旁", "前", "後", "邊", "側"} {
+		if utf8.RuneCountInString(s) > 2 {
+			s = strings.TrimSuffix(s, suffix)
+		}
+	}
+	s = strings.TrimSpace(s)
+	if isOutOfWorldText(s) {
+		return ""
+	}
+	for _, nonLoc := range []string{"櫃台", "櫃檯", "吧台", "吧檯", "座位", "桌子", "餐桌", "窗", "門", "角落", "壁爐", "樓梯", "二樓"} {
+		if s == nonLoc || strings.Contains(s, nonLoc) {
+			return ""
+		}
+	}
+	return s
+}
+
+func buildNarrativeAtmosphere(loc, weather, tod string) string {
+	var parts []string
+	if loc != "" {
+		parts = append(parts, "踏入"+loc)
+	}
+	if weather != "" {
+		parts = append(parts, weather)
+	}
+	if tod != "" {
+		parts = append(parts, tod+"時分")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "・")
+}
+
+func normalizeTransitionTimeOfDay(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "清晨", "早上":
+		return "清晨"
+	case "正午", "中午":
+		return "正午"
+	case "黃昏", "傍晚":
+		return "黃昏"
+	case "深夜", "夜晚", "晚上":
+		return "深夜"
+	default:
+		return ""
+	}
+}
+
+func isOutOfWorldText(text string) bool {
+	lower := strings.ToLower(text)
+	for _, kw := range outOfWorldKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// LocationsMatch compares two location names loosely (handling partial overlaps like "酒館" vs "港邊酒館").
+func LocationsMatch(a, b string) bool {
+	na := strings.TrimSpace(a)
+	nb := strings.TrimSpace(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if strings.EqualFold(na, nb) {
+		return true
+	}
+	if utf8.RuneCountInString(na) >= 2 && utf8.RuneCountInString(nb) >= 2 {
+		if strings.Contains(na, nb) || strings.Contains(nb, na) {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplySceneTransitionToRoom mutates rc.Scene, rc.LocationHistory, and rc.NPCs (anchored vs companion + dynamic spawning).
+// Returns whether the scene snapshot changed, newly spawned NPCs, and whether any NPC roster state changed.
+func ApplySceneTransitionToRoom(
+	rc *domain.RoomContext,
+	delta *SceneTransitionDelta,
+	content string,
+	starTs int64,
+	cal domain.CalendarConfig,
+	advanceClock bool,
+) (sceneChanged bool, newlySpawned []domain.NPC, npcChanged bool) {
+	if rc == nil || delta == nil {
+		return false, nil, false
+	}
+
+	prevLoc := rc.Scene.Location
+	locationChanged := false
+
+	if delta.IsTransition {
+		if delta.Location != "" && !LocationsMatch(delta.Location, rc.Scene.Location) {
+			rc.Scene.Location = delta.Location
+			locationChanged = true
+			sceneChanged = true
+		}
+		if delta.Weather != "" && delta.Weather != rc.Scene.Weather {
+			rc.Scene.Weather = delta.Weather
+			sceneChanged = true
+		}
+		if delta.Atmosphere != "" && delta.Atmosphere != rc.Scene.Atmosphere {
+			rc.Scene.Atmosphere = delta.Atmosphere
+			sceneChanged = true
+		}
+		if delta.TimeOfDay != "" && delta.TimeOfDay != rc.Scene.TimeOfDay {
+			if advanceClock && rc.Scene.StarTime != nil {
+				h, m := domain.TimeOfDayToHourMinute(delta.TimeOfDay)
+				nextST := rc.Scene.StarTime.AdvanceToTimeOfDay(h, m, false)
+				domain.SyncSceneCalendar(&rc.Scene, nextST, cal)
+			} else {
+				rc.Scene.TimeOfDay = delta.TimeOfDay
+			}
+			sceneChanged = true
+		}
+	}
+
+	if locationChanged {
+		rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
+		if applyLocationMobilityToNPCs(rc, prevLoc, rc.Scene.Location, delta.EngagedNPCNames) {
+			npcChanged = true
+		}
+	}
+
+	// Dynamic NPC Spawning (worldview-guarded, deduplicated, strictly cognitively isolated)
+	if len(delta.SpawnedNPCs) > 0 {
+		targetLoc := fallbackStr(delta.Location, rc.Scene.Location)
+		added := 0
+		for _, spec := range delta.SpawnedNPCs {
+			if added >= 3 {
+				break
+			}
+			name := strings.TrimSpace(spec.Name)
+			if name == "" || isOutOfWorldText(name) || isOutOfWorldText(spec.PersonaPrompt) || isOutOfWorldText(spec.AppearanceSummary) {
+				continue
+			}
+			if idx := findMatchingNPCIndex(rc.NPCs, name, targetLoc, spec.RPGClass); idx >= 0 {
+				if !rc.NPCs[idx].IsActive {
+					rc.NPCs[idx].IsActive = true
+					rc.NPCs[idx].Location = targetLoc
+					npcChanged = true
+				}
+				continue
+			}
+
+			susp := spec.SuspicionLevel
+			if susp <= 0 || susp > 100 {
+				susp = 40
+			}
+			newNPC := domain.NPC{
+				ID:                      "npc-dyn-" + strings.ToLower(domain.NewULID()),
+				Name:                    name,
+				Race:                    fallbackStr(spec.Race, "人類"),
+				RPGClass:                fallbackStr(spec.RPGClass, "旅人"),
+				PersonaPrompt:           fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
+				SpeakingStyle:           fallbackStr(spec.SpeakingStyle, "自然親切"),
+				LifeGoal:                strings.TrimSpace(spec.LifeGoal),
+				Mobility:                domain.NPCMobilityAnchored,
+				HomeLocation:            targetLoc,
+				AppearanceSummary:       fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
+				IsDynamic:               true,
+				SpawnedRoomID:           rc.RoomID,
+				Location:                targetLoc,
+				IsActive:                true,
+				IsEngaged:               isNPCNameInList(name, delta.EngagedNPCNames),
+				Mood:                    "平靜",
+				DiscoveredStarTimestamp: starTs,
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: susp,
+					Directness:     60,
+					Warmth:         60,
+					Curiosity:      65,
+					Traits:         spec.Traits,
+				},
+			}
+			rc.NPCs = append(rc.NPCs, newNPC)
+			newlySpawned = append(newlySpawned, newNPC)
+			npcChanged = true
+			added++
+		}
+	}
+
+	if markEngagedNPCs(rc, content, delta.EngagedNPCNames) {
+		npcChanged = true
+	}
+
+	return sceneChanged, newlySpawned, npcChanged
+}
+
+func appendLocationHistory(history []string, loc string) []string {
+	loc = strings.TrimSpace(loc)
+	if loc == "" {
+		return history
+	}
+	if len(history) > 0 && LocationsMatch(history[len(history)-1], loc) {
+		return history
+	}
+	out := append(append([]string(nil), history...), loc)
+	if len(out) > 20 {
+		out = out[len(out)-20:]
+	}
+	return out
+}
+
+func applyLocationMobilityToNPCs(rc *domain.RoomContext, prevLoc, nextLoc string, engagedNames []string) bool {
+	changed := false
+	for i := range rc.NPCs {
+		npc := &rc.NPCs[i]
+		mob := fallbackStr(npc.Mobility, domain.NPCMobilityAnchored)
+		if mob == domain.NPCMobilityCompanion {
+			if !npc.IsActive || npc.Location != nextLoc || !npc.IsEngaged {
+				npc.IsActive = true
+				npc.Location = nextLoc
+				npc.IsEngaged = true
+				changed = true
+			}
+			continue
+		}
+
+		home := fallbackStr(npc.HomeLocation, prevLoc)
+		if LocationsMatch(home, nextLoc) {
+			wasInactive := !npc.IsActive
+			npc.IsActive = true
+			npc.Location = nextLoc
+			if wasInactive {
+				// Upon returning to an anchored NPC's home location, narrator introduces them unless directly addressed
+				npc.IsEngaged = isNPCNameInList(npc.Name, engagedNames)
+			}
+			changed = true
+		} else if npc.IsActive || npc.IsEngaged {
+			npc.IsActive = false
+			npc.IsEngaged = false
+			changed = true
+		}
+	}
+	return changed
+}
+
+func findMatchingNPCIndex(npcs []domain.NPC, name, location, rpgClass string) int {
+	normName := strings.TrimSpace(name)
+	for i, n := range npcs {
+		if strings.EqualFold(strings.TrimSpace(n.Name), normName) {
+			return i
+		}
+		if n.HomeLocation != "" && LocationsMatch(n.HomeLocation, location) {
+			if rpgClass != "" && strings.EqualFold(n.RPGClass, rpgClass) && strings.Contains(n.Name, normName) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func isNPCNameInList(npcName string, candidates []string) bool {
+	short := shortNPCAlias(npcName)
+	for _, c := range candidates {
+		cc := strings.TrimSpace(c)
+		if cc == "" {
+			continue
+		}
+		if strings.EqualFold(cc, npcName) || (short != "" && strings.Contains(cc, short)) || strings.Contains(npcName, cc) {
+			return true
+		}
+	}
+	return false
+}
+
+func markEngagedNPCs(rc *domain.RoomContext, content string, llmEngaged []string) bool {
+	changed := false
+	trimmed := strings.TrimSpace(content)
+	for i := range rc.NPCs {
+		npc := &rc.NPCs[i]
+		if !npc.IsPresentInScene() || npc.IsEngaged {
+			continue
+		}
+		if isNPCNameInList(npc.Name, llmEngaged) {
+			npc.IsEngaged = true
+			changed = true
+			continue
+		}
+		// Direct address check (skip if player merely "noticed" them without talking to them)
+		if trimmed != "" && !isMereObservationOnly(trimmed) {
+			short := shortNPCAlias(npc.Name)
+			if (short != "" && strings.Contains(trimmed, short)) ||
+				(npc.RPGClass != "" && strings.Contains(trimmed, npc.RPGClass) && hasDialogueAddressCue(trimmed)) {
+				npc.IsEngaged = true
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func isMereObservationOnly(content string) bool {
+	hasNotice := strings.Contains(content, "注意到") || strings.Contains(content, "看見") || strings.Contains(content, "看到")
+	return hasNotice && !hasDialogueAddressCue(content)
+}
+
+func hasDialogueAddressCue(content string) bool {
+	for _, cue := range []string{"你好", "請問", "向", "對", "問", "搭話", "打招呼", "交談", "說話", "「", "『", "？", "?"} {
+		if strings.Contains(content, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func shortNPCAlias(name string) string {
+	if idx := strings.LastIndex(name, "・"); idx >= 0 {
+		part := strings.TrimSpace(name[idx+len("・"):])
+		if part != "" {
+			return part
+		}
+	}
+	return strings.TrimSpace(name)
+}

@@ -15,12 +15,13 @@ import (
 
 // TurnSpec describes a single planned speaker turn (either scene narrator or an NPC).
 type TurnSpec struct {
-	SenderType domain.SenderType
-	SenderID   string
-	SenderName string
-	NPC        *domain.NPC
-	Speaker    *domain.PlayerCharacterContext
-	KnownFacts []domain.NPCKnowledgeFact
+	SenderType  domain.SenderType
+	SenderID    string
+	SenderName  string
+	NPC         *domain.NPC
+	Speaker     *domain.PlayerCharacterContext
+	KnownFacts  []domain.NPCKnowledgeFact
+	PassiveNPCs []domain.NPC
 }
 
 // LLMStreamer isolates third-party LLM streaming providers behind an interface.
@@ -206,7 +207,23 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	sceneDesc := formatSceneDesc(room.Scene)
 
 	if turn.SenderType == domain.SenderNarrator {
-		return fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境、季節感與氛圍變化（%s 觸發事件：%s）。不要替任何角色說話。", sceneDesc, triggerReason)
+		var nsb strings.Builder
+		nsb.WriteString(fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境、季節感、移動轉場與氛圍變化（%s 觸發事件：%s）。嚴禁替任何角色說話，也嚴禁洩漏玩家尚未公開的名字、真實年齡或隱藏能力。", sceneDesc, triggerReason))
+		if len(turn.PassiveNPCs) > 0 {
+			var pNames []string
+			for _, p := range turn.PassiveNPCs {
+				desc := p.Name
+				if p.AppearanceSummary != "" {
+					desc += "（" + p.AppearanceSummary + "）"
+				}
+				pNames = append(pNames, desc)
+			}
+			nsb.WriteString(fmt.Sprintf("\n目前場景中尚有以下尚未主動搭話的在場人物：%s。請在旁白中自然帶過他們的存在與外顯反應（例如留意到旅人的外觀或裝備），但不要強行替他們開口講台詞，讓玩家決定是否主動搭話。", strings.Join(pNames, "、")))
+			if turn.Speaker != nil {
+				nsb.WriteString("\n旅人公開可見外觀：" + formatVisibilityProfile(turn.Speaker))
+			}
+		}
+		return nsb.String()
 	}
 
 	var sb strings.Builder
@@ -559,6 +576,13 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 			fallbackStr(room.Scene.Location, "港邊酒館"),
 			fallbackStr(room.Scene.Weather, "微涼"),
 			fallbackStr(room.Scene.Atmosphere, "靜謐"))
+		if len(turn.PassiveNPCs) > 0 {
+			names := make([]string, 0, len(turn.PassiveNPCs))
+			for _, p := range turn.PassiveNPCs {
+				names = append(names, p.Name)
+			}
+			text += fmt.Sprintf("不遠處的%s停下手邊動作，目光不經意掠過旅人的身影。", strings.Join(names, "與"))
+		}
 	default:
 		lastLine := ""
 		if len(history) > 0 {
