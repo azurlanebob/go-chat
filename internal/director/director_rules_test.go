@@ -2,6 +2,7 @@ package director_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,5 +145,182 @@ func TestSelectiveNPCTurnsAvoidForcedChorus(t *testing.T) {
 	}
 	if len(msgs2) != 1 || msgs2[0].SenderID != "npc-knight" {
 		t.Fatalf("expected single rotating npc-knight reply on general remark, got %+v", msgs2)
+	}
+}
+
+type scriptedTurnStreamer struct {
+	replies map[string]string
+}
+
+func (s *scriptedTurnStreamer) StreamTurn(_ context.Context, _ domain.RoomContext, _ []domain.Message, turn director.TurnSpec, _ string, onChunk func(string) error) (string, error) {
+	reply := s.replies[turn.SenderID]
+	if reply == "" {
+		reply = "I hear you clearly."
+	}
+	if err := onChunk(reply); err != nil {
+		return reply, err
+	}
+	return reply, nil
+}
+
+func TestAddressingElfByChineseAndEnglishRoutesToElfNotHalfElfOrInnkeeper(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	roomID := "tavern-elf-routing"
+	_ = repo.UpsertRoomNPC(context.Background(), roomID, domain.NPC{
+		ID:           "npc-innkeeper",
+		Name:         "老闆娘・艾琳",
+		Race:         "人類",
+		RPGClass:     "酒館掌櫃",
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsActive:     true,
+		IsEngaged:    true,
+	})
+	_ = repo.UpsertRoomNPC(context.Background(), roomID, domain.NPC{
+		ID:           "npc-knight",
+		Name:         "流浪劍士・雷恩",
+		Race:         "半精靈",
+		RPGClass:     "符文劍士",
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsActive:     true,
+		IsEngaged:    true,
+	})
+	_ = repo.UpsertRoomNPC(context.Background(), roomID, domain.NPC{
+		ID:           "npc-dyn-elf",
+		Name:         "美麗的精靈",
+		Race:         "精靈",
+		RPGClass:     "旅人",
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsDynamic:    true,
+		IsActive:     true,
+		IsEngaged:    true,
+	})
+
+	d := director.NewSceneDirector(repo, mem, mem, &scriptedTurnStreamer{
+		replies: map[string]string{
+			"npc-dyn-elf":   "I am listening carefully. Let me explain what happened to the relic.",
+			"npc-innkeeper": "Fresh stew and ale coming right up!",
+		},
+	}, 3, nil)
+	d.SetTransitionCooldown(1 * time.Minute)
+
+	// Case 1: Chinese short race alias ("精靈") routes strictly to 美麗的精靈, NOT 半精靈 雷恩
+	msgs1, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "精靈，你先說明")
+	if err != nil {
+		t.Fatalf("round 1 failed: %v", err)
+	}
+	if len(msgs1) != 1 || msgs1[0].SenderID != "npc-dyn-elf" {
+		t.Fatalf("expected only npc-dyn-elf to reply to '精靈，你先說明', got %+v", msgs1)
+	}
+
+	// Case 2: English race address ("Dear elf") routes strictly to 美麗的精靈
+	msgs2, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "Dear elf, I want to find a companion. Would you like to travel with me?")
+	if err != nil {
+		t.Fatalf("round 2 failed: %v", err)
+	}
+	if len(msgs2) != 1 || msgs2[0].SenderID != "npc-dyn-elf" {
+		t.Fatalf("expected only npc-dyn-elf to reply to 'Dear elf', got %+v", msgs2)
+	}
+
+	// Case 3: Addressing BOTH 精靈 and 老闆娘 triggers both NPCs
+	msgs3, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "精靈，先喝一杯吧。老闆娘，菜趕快上上來。")
+	if err != nil {
+		t.Fatalf("round 3 failed: %v", err)
+	}
+	if len(msgs3) != 2 {
+		t.Fatalf("expected 2 replies (innkeeper + elf), got %d: %+v", len(msgs3), msgs3)
+	}
+	seen := map[string]bool{msgs3[0].SenderID: true, msgs3[1].SenderID: true}
+	if !seen["npc-innkeeper"] || !seen["npc-dyn-elf"] {
+		t.Fatalf("expected both npc-innkeeper and npc-dyn-elf, got %+v", seen)
+	}
+
+	// Case 4: Word-boundary guard — "myself" must NOT falsely match "elf"
+	msgs4, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "I will handle this myself tonight.")
+	if err != nil {
+		t.Fatalf("round 4 failed: %v", err)
+	}
+	if len(msgs4) != 1 {
+		t.Fatalf("expected 1 rotating reply, got %d", len(msgs4))
+	}
+	if msgs4[0].SenderID == "npc-dyn-elf" {
+		t.Fatalf("word 'myself' should not falsely address elf; last speaker was elf/innkeeper, got %s", msgs4[0].SenderID)
+	}
+}
+
+func TestNPCToNPCHandoffWhenInnkeeperAsksElf(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	roomID := "tavern-handoff"
+	_ = repo.UpsertRoomNPC(context.Background(), roomID, domain.NPC{
+		ID:           "npc-innkeeper",
+		Name:         "老闆娘・艾琳",
+		Race:         "人類",
+		RPGClass:     "酒館掌櫃",
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsActive:     true,
+		IsEngaged:    true,
+	})
+	_ = repo.UpsertRoomNPC(context.Background(), roomID, domain.NPC{
+		ID:           "npc-dyn-elf",
+		Name:         "美麗的精靈",
+		Race:         "精靈",
+		RPGClass:     "旅人",
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsDynamic:    true,
+		IsActive:     true,
+		IsEngaged:    true,
+	})
+
+	d := director.NewSceneDirector(repo, mem, mem, &scriptedTurnStreamer{
+		replies: map[string]string{
+			"npc-innkeeper": "Warm stew is coming! By the way, elf maiden, do you have any special food to recommend?",
+			// Even if the elf asks a question back to the innkeeper, cap at 1 handoff so it never loops infinitely.
+			"npc-dyn-elf": "A light honey-herb bread pairs best with moonberry tea. Innkeeper, do you have any fresh herbs left?",
+		},
+	}, 3, nil)
+	d.SetTransitionCooldown(1 * time.Minute)
+
+	msgs, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "老闆娘，今晚有什麼好吃的？")
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages (innkeeper -> elf handoff, capped at 1 handoff), got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].SenderID != "npc-innkeeper" || msgs[1].SenderID != "npc-dyn-elf" {
+		t.Fatalf("expected [npc-innkeeper, npc-dyn-elf], got [%s, %s]", msgs[0].SenderID, msgs[1].SenderID)
+	}
+}
+
+func TestBuildSystemPromptIncludesFocusedStoryPacingRules(t *testing.T) {
+	rc := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", TimeOfDay: "黃昏"},
+	}
+	npc := domain.NPC{
+		ID:            "npc-dyn-elf",
+		Name:          "美麗的精靈",
+		Race:          "精靈",
+		PersonaPrompt: "舉止優雅的銀髮精靈旅人",
+		SpeakingStyle: "溫和從容",
+	}
+	prompt := director.BuildSystemPrompt(rc, director.TurnSpec{
+		SenderType: domain.SenderNPC,
+		SenderID:   npc.ID,
+		SenderName: npc.Name,
+		NPC:        &npc,
+	}, "user_message")
+
+	if !strings.Contains(prompt, "對話聚焦與劇情推進鐵則") {
+		t.Fatalf("expected story-pacing section in system prompt")
+	}
+	if !strings.Contains(prompt, "Directly answer the latest question or invitation") {
+		t.Fatalf("expected English direct-answer pacing constraint in system prompt")
 	}
 }

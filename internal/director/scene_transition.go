@@ -718,9 +718,8 @@ func markEngagedNPCsExcluding(rc *domain.RoomContext, content string, llmEngaged
 		// Direct address check (skip if player merely "noticed" them without talking to them)
 		if trimmed != "" && !isMereObservationOnly(trimmed) {
 			short := shortNPCAlias(npc.Name)
-			if (short != "" && strings.Contains(trimmed, short)) ||
-				(npc.RPGClass != "" && strings.Contains(trimmed, npc.RPGClass) && hasDialogueAddressCue(trimmed)) ||
-				(npc.Race != "" && strings.Contains(trimmed, npc.Race) && hasDialogueAddressCue(trimmed)) {
+			if (short != "" && strings.Contains(trimmed, short) && !(short == "精靈" && !strings.Contains(strings.ReplaceAll(trimmed, "半精靈", ""), "精靈"))) ||
+				(isNPCAddressedInMessage(*npc, trimmed) && hasDialogueAddressCue(trimmed)) {
 				npc.IsEngaged = true
 				changed = true
 			}
@@ -738,8 +737,8 @@ func hasDialogueAddressCue(content string) bool {
 	lower := strings.ToLower(content)
 	for _, cue := range []string{
 		"你好", "您好", "哈囉", "嗨", "嘿", "喂", "請問", "向", "對", "問", "搭話", "打招呼", "打聲招呼", "交談", "說話", "聊聊", "談談",
-		"請你", "請喝", "去了", "走過去", "走向", "遞", "小姐", "先生", "閣下",
-		"「", "『", "？", "?", "hello", "hi", "hey", "greet", "excuse me", "ask", "offer", "approached", "walked over", "talk to", "speak to",
+		"請你", "請喝", "去了", "走過去", "走向", "遞", "小姐", "先生", "閣下", "說明", "同行",
+		"「", "『", "？", "?", "hello", "hi", "hey", "dear", "greet", "excuse me", "ask", "offer", "approached", "walked over", "talk to", "speak to", "would you", "would like",
 	} {
 		if strings.Contains(lower, cue) {
 			return true
@@ -759,6 +758,12 @@ func shortNPCAlias(name string) string {
 	for _, prefix := range []string{"角落的", "吧台旁的", "年輕的", "飲酒的", "沉默的", "神秘的"} {
 		if strings.HasPrefix(alias, prefix) && utf8.RuneCountInString(alias) > utf8.RuneCountInString(prefix)+1 {
 			alias = strings.TrimPrefix(alias, prefix)
+		}
+	}
+	if idx := strings.LastIndex(alias, "的"); idx >= 0 {
+		suffix := strings.TrimSpace(alias[idx+len("的"):])
+		if utf8.RuneCountInString(suffix) >= 2 {
+			alias = suffix
 		}
 	}
 	return strings.TrimSpace(alias)

@@ -136,7 +136,7 @@ func NewSceneDirector(
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
-		transitionTimeout:  5 * time.Second,
+		transitionTimeout:  10 * time.Second,
 		avatarDailyLimit:   40,
 		avatarCooldown:     60 * time.Second,
 		logger:             logger,
@@ -1277,8 +1277,15 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	cal := calendarForScene(rc.Scene)
 	translator := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+	spokenNPCIDs := make(map[string]bool, len(turns)+1)
+	npcHandoffs := 0
+	const maxNPCHandoffsPerRound = 1
 
-	for _, turn := range turns {
+	for turnIdx := 0; turnIdx < len(turns); turnIdx++ {
+		turn := turns[turnIdx]
+		if turn.SenderType == domain.SenderNPC && turn.SenderID != "" {
+			spokenNPCIDs[turn.SenderID] = true
+		}
 		msgID := domain.NewULID()
 		sceneCopy := rc.Scene
 		senderAvatarURL := ""
@@ -1517,6 +1524,38 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		generated = append(generated, completed)
 		if completed.SenderType == domain.SenderNPC {
 			speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, false)
+
+			// NPC-to-NPC handoff: if an NPC directly asks/addresses another present NPC,
+			// schedule that target NPC to reply immediately (capped at 1 handoff per round).
+			if npcHandoffs < maxNPCHandoffsPerRound {
+				if nextNPC := findNPCAddressedByNPCReply(rc.NPCs, completed.SenderID, completed.Content, finalTranslations, spokenNPCIDs, turns[turnIdx+1:]); nextNPC != nil {
+					if !nextNPC.IsEngaged {
+						for idx := range rc.NPCs {
+							if rc.NPCs[idx].ID == nextNPC.ID {
+								rc.NPCs[idx].IsEngaged = true
+								nextNPC.IsEngaged = true
+								break
+							}
+						}
+						d.persistRoomContext(ctx, rc, nil)
+					}
+					npcCopy := *nextNPC
+					handoffTurn := TurnSpec{
+						SenderType: domain.SenderNPC,
+						SenderID:   npcCopy.ID,
+						SenderName: npcCopy.Name,
+						NPC:        &npcCopy,
+						Speaker:    speaker,
+					}
+					if speaker != nil && speaker.ID != "" && d.knowledgeRepo != nil {
+						if facts, kErr := d.knowledgeRepo.ListNPCKnowledge(ctx, handoffTurn.SenderID, speaker.ID, asOfStarTs); kErr == nil {
+							handoffTurn.KnownFacts = facts
+						}
+					}
+					turns = append(turns, handoffTurn)
+					npcHandoffs++
+				}
+			}
 		}
 	}
 
@@ -1717,7 +1756,14 @@ func isNPCAddressedInMessage(npc domain.NPC, content string) bool {
 		return true
 	}
 	if short := shortNPCAlias(npc.Name); short != "" && strings.Contains(lower, strings.ToLower(short)) {
-		return true
+		// Prevent "精靈" suffix matching when only "半精靈" is mentioned
+		if short == "精靈" {
+			if strings.Contains(strings.ReplaceAll(lower, "半精靈", ""), "精靈") {
+				return true
+			}
+		} else {
+			return true
+		}
 	}
 	if idx := strings.Index(npc.Name, "・"); idx > 0 {
 		prefix := strings.TrimSpace(npc.Name[:idx])
@@ -1725,17 +1771,159 @@ func isNPCAddressedInMessage(npc domain.NPC, content string) bool {
 			return true
 		}
 	}
-	if npc.RPGClass != "" && strings.Contains(lower, strings.ToLower(npc.RPGClass)) {
+	if npc.RPGClass != "" && npc.RPGClass != "旅人" && strings.Contains(lower, strings.ToLower(npc.RPGClass)) {
 		return true
 	}
-	if npc.ID == "npc-innkeeper" && (strings.Contains(lower, "老闆娘") || strings.Contains(lower, "innkeeper") || strings.Contains(lower, "女将")) {
+	if npc.ID == "npc-innkeeper" && (strings.Contains(lower, "老闆娘") || containsEnglishWord(lower, "innkeeper") || strings.Contains(lower, "女将")) {
 		return true
 	}
-	if npc.ID == "npc-knight" && (strings.Contains(lower, "劍士") || strings.Contains(lower, "swordsman") || strings.Contains(lower, "knight")) &&
-		!strings.Contains(lower, "女精靈") && !strings.Contains(lower, "精靈") {
+	if npc.ID == "npc-knight" && (strings.Contains(lower, "劍士") || containsEnglishWord(lower, "swordsman") || containsEnglishWord(lower, "knight")) &&
+		!strings.Contains(lower, "女精靈") && !strings.Contains(strings.ReplaceAll(lower, "半精靈", ""), "精靈") {
+		return true
+	}
+	if matchesNPCRaceInMessage(npc.Race, lower) {
 		return true
 	}
 	return false
+}
+
+func matchesNPCRaceInMessage(race, lowerContent string) bool {
+	switch strings.TrimSpace(race) {
+	case "精靈":
+		strippedZh := strings.ReplaceAll(lowerContent, "半精靈", "")
+		for _, kw := range []string{"精靈", "女精靈", "男精靈"} {
+			if strings.Contains(strippedZh, kw) {
+				return true
+			}
+		}
+		strippedEn := strings.ReplaceAll(strings.ReplaceAll(lowerContent, "half-elf", ""), "half elf", "")
+		for _, kw := range []string{"elf", "elven", "elvish"} {
+			if containsEnglishWord(strippedEn, kw) {
+				return true
+			}
+		}
+	case "半精靈":
+		if strings.Contains(lowerContent, "半精靈") || strings.Contains(lowerContent, "half-elf") || strings.Contains(lowerContent, "half elf") {
+			return true
+		}
+	case "矮人":
+		if strings.Contains(lowerContent, "矮人") {
+			return true
+		}
+		for _, kw := range []string{"dwarf", "dwarven", "dwarves"} {
+			if containsEnglishWord(lowerContent, kw) {
+				return true
+			}
+		}
+	case "獸人":
+		if strings.Contains(lowerContent, "獸人") || containsEnglishWord(lowerContent, "orc") || containsEnglishWord(lowerContent, "orcish") {
+			return true
+		}
+	case "龍裔":
+		if strings.Contains(lowerContent, "龍裔") || containsEnglishWord(lowerContent, "dragonborn") {
+			return true
+		}
+	case "星詠混血":
+		if strings.Contains(lowerContent, "星詠混血") || strings.Contains(lowerContent, "starborn") || strings.Contains(lowerContent, "star-touched") {
+			return true
+		}
+	}
+	return false
+}
+
+func containsEnglishWord(lowerText, word string) bool {
+	if word == "" || lowerText == "" {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(lowerText[offset:], word)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(word)
+		leftOK := start == 0 || !isASCIIAlphaNum(lowerText[start-1])
+		rightOK := end == len(lowerText) || !isASCIIAlphaNum(lowerText[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasNPCHandoffCue(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, cue := range []string{
+		"?", "？", "嗎", "呢", "如何", "覺得", "推薦", "怎麼看", "怎麼說", "說說", "告訴",
+		"what do you", "would you", "could you", "do you have", "how about", "tell us", "recommend", "right?",
+	} {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func findNPCAddressedByNPCReply(
+	npcs []domain.NPC,
+	senderID string,
+	canonicalContent string,
+	translations map[string]string,
+	spokenNPCIDs map[string]bool,
+	remainingTurns []TurnSpec,
+) *domain.NPC {
+	candidates := []string{canonicalContent}
+	for _, tr := range translations {
+		if strings.TrimSpace(tr) != "" {
+			candidates = append(candidates, tr)
+		}
+	}
+	hasCue := false
+	for _, txt := range candidates {
+		if hasNPCHandoffCue(txt) {
+			hasCue = true
+			break
+		}
+	}
+	if !hasCue {
+		return nil
+	}
+
+	alreadyQueued := make(map[string]bool, len(remainingTurns))
+	for _, rt := range remainingTurns {
+		if rt.SenderType == domain.SenderNPC && rt.SenderID != "" {
+			alreadyQueued[rt.SenderID] = true
+		}
+	}
+
+	// Prefer engaged NPCs first, then passive present NPCs
+	for _, preferEngaged := range []bool{true, false} {
+		for i := range npcs {
+			npc := npcs[i]
+			if npc.ID == senderID || spokenNPCIDs[npc.ID] || alreadyQueued[npc.ID] || !npc.IsPresentInScene() {
+				continue
+			}
+			if npc.IsEngaged != preferEngaged {
+				continue
+			}
+			for _, txt := range candidates {
+				if isNPCAddressedInMessage(npc, txt) {
+					matched := npc
+					return &matched
+				}
+			}
+		}
+	}
+	return nil
 }
 
 const autoTickMessageInterval = 6
@@ -2050,7 +2238,7 @@ func (d *SceneDirector) translateWithFallback(ctx context.Context, text, srcLoca
 	if t == nil || strings.TrimSpace(text) == "" {
 		return text
 	}
-	tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	translated, err := t.Translate(tCtx, text, srcLocale, dstLocale)
 	if err != nil {
@@ -2087,7 +2275,7 @@ func (d *SceneDirector) translateToLocales(
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
-			tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			tr, err := t.Translate(tCtx, text, srcLocale, target)
 			if err != nil {
