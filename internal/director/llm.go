@@ -299,12 +299,27 @@ func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
 	return "你的個性設定：" + strings.Join(parts, "；") + "。"
 }
 
+var raceVisualTraits = map[string]string{
+	"人類":   "五官與身形貼近常人，黑髮或栗棕髮與深色雙瞳為主",
+	"精靈":   "修長尖耳、清冽勻稱輪廓，髮色偏銀白、亞麻金或翠綠",
+	"半精靈":  "耳尖略呈微弧尖形，兼具精靈靈氣與人類親和感",
+	"矮人":   "身形結實敦厚、肩背寬闊，多蓄絡腮鬍或厚實編辮",
+	"獸人":   "體格高大健壯，下顎微露犬齒、膚色偏灰綠或古銅",
+	"龍裔":   "臉頰、頸側或手背覆有細緻龍鱗紋理，金色或琥珀色豎瞳",
+	"星詠混血": "瞳孔深處隱約流轉星塵般的銀藍或紫金微光，髮絲偶夾銀白，眉心或鎖骨常有淡微星紋印記；整體輪廓仍接近常人",
+}
+
 // formatVisibilityProfile intentionally omits speaker.Name, speaker.Age, and speaker.BirthStarYear
 // to enforce strict cognitive isolation until learned via npc_character_knowledge.
 func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
 	v := speaker.VisibilityProfile
 	var parts []string
-	parts = append(parts, "種族："+fallbackStr(v.Race, "人類"))
+	race := fallbackStr(v.Race, "人類")
+	if trait, ok := raceVisualTraits[race]; ok {
+		parts = append(parts, fmt.Sprintf("種族：%s（肉眼外觀：%s）", race, trait))
+	} else {
+		parts = append(parts, "種族："+race)
+	}
 	if strings.TrimSpace(v.Gender) != "" && v.Gender != "未指定" {
 		parts = append(parts, "性別："+v.Gender)
 	}
