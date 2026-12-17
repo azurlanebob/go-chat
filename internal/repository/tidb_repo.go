@@ -1025,6 +1025,11 @@ func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar doma
 		}
 	}
 
+	delta := strings.TrimSpace(avatar.AppearanceDelta)
+	if runes := []rune(delta); len(runes) > 255 {
+		delta = string(runes[:255])
+	}
+
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npc_avatars (
 			id, npc_id, effective_star_time, effective_star_timestamp,
@@ -1033,7 +1038,7 @@ func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar doma
 		ON DUPLICATE KEY UPDATE
 			image_url = VALUES(image_url)
 	`, avatar.ID, avatar.NPCID, nullableBytes(starJSON), starTs,
-		avatar.ImageURL, nullableStr(avatar.VisualPrompt), nullableStr(avatar.AppearanceDelta),
+		avatar.ImageURL, nullableStr(avatar.VisualPrompt), nullableStr(delta),
 		reason, nullableStr(avatar.SourceMessageID), createdAt)
 	if err != nil {
 		return err

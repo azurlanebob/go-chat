@@ -76,10 +76,6 @@ func (g *CloudflareWorkersAIGenerator) GenerateAvatar(ctx context.Context, req A
 	if steps <= 0 || steps > 8 {
 		steps = 4
 	}
-	seed := req.Seed
-	if seed <= 0 {
-		seed = DeriveVisualSeed(req.NPCID)
-	}
 	prompt := strings.TrimSpace(req.Prompt)
 	if len(prompt) > 2000 {
 		prompt = prompt[:2000]
@@ -87,8 +83,12 @@ func (g *CloudflareWorkersAIGenerator) GenerateAvatar(ctx context.Context, req A
 
 	payload := map[string]any{
 		"prompt": prompt,
-		"seed":   seed,
 		"steps":  steps,
+	}
+	// Cloudflare Workers AI @cf/black-forest-labs/flux-1-schnell enforces
+	// additionalProperties=false (only "prompt" and "steps") and rejects "seed" with HTTP 400 (code 5006).
+	if !strings.Contains(strings.ToLower(g.model), "flux-1-schnell") && req.Seed > 0 {
+		payload["seed"] = req.Seed
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

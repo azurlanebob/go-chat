@@ -2615,6 +2615,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		Steps:  4,
 	})
 	if err != nil {
+		d.refundDailyAvatarQuota()
 		if d.logger != nil {
 			d.logger.Warn("avatar.generate_failed", "npc_id", job.NPC.ID, "reason", job.TriggerReason, "error", err.Error())
 		}
@@ -2626,6 +2627,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	objectKey := fmt.Sprintf("npcs/%s/%d_%s.%s", job.NPC.ID, job.EffectiveStarTimestamp, avatarID, ext)
 	publicURL, err := up.PutObject(ctx, objectKey, res.ContentType, res.ImageBytes)
 	if err != nil {
+		d.refundDailyAvatarQuota()
 		if d.logger != nil {
 			d.logger.Warn("avatar.r2_upload_failed", "npc_id", job.NPC.ID, "object_key", objectKey, "error", err.Error())
 		}
@@ -2653,6 +2655,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		CreatedAt:              now,
 	}
 	if err := d.avatarRepo.AppendNPCAvatar(ctx, record); err != nil {
+		d.refundDailyAvatarQuota()
 		if d.logger != nil {
 			d.logger.Warn("avatar.persist_failed", "npc_id", job.NPC.ID, "error", err.Error())
 		}
@@ -2716,4 +2719,12 @@ func (d *SceneDirector) tryConsumeDailyAvatarQuota() bool {
 	}
 	d.avatarDailyCount++
 	return true
+}
+
+func (d *SceneDirector) refundDailyAvatarQuota() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.avatarDailyCount > 0 {
+		d.avatarDailyCount--
+	}
 }
