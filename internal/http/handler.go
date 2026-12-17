@@ -128,6 +128,7 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		Status:    "ok",
 		Service:   "chat-hotpath",
 		Engine:    domain.EngineName,
+		Version:   domain.AppVersion,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 		LLM:       llmStatus,
 	})

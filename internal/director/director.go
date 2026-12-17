@@ -53,6 +53,7 @@ type SceneDirector struct {
 	roomLocales        map[string]map[string]string
 	pending            map[string]pendingTimeTurn
 	lastAutoTransition map[string]time.Time
+	inFlightBackfill   map[string]bool
 	bgWg               sync.WaitGroup
 }
 
@@ -115,6 +116,7 @@ func NewSceneDirector(
 		roomLocales:        make(map[string]map[string]string),
 		pending:            make(map[string]pendingTimeTurn),
 		lastAutoTransition: make(map[string]time.Time),
+		inFlightBackfill:   make(map[string]bool),
 	}
 }
 
@@ -615,7 +617,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if !ShouldEvaluateSceneTransition(transInput, false) && canonicalContent != content {
 		transInput = canonicalContent
 	}
-	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, cal, !timeUpdated)
+	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated)
 	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
 		if transReason != "" {
@@ -759,7 +761,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, chosen, cal)
-	sceneChanged, _, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, pending.OriginalText, cal, false)
+	sceneChanged, _, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false)
 	if sceneChanged {
 		includeNarrator = true
 		if transReason != "" {
@@ -1419,6 +1421,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 	ctx context.Context,
 	rc *domain.RoomContext,
 	content string,
+	canonicalContent string,
 	cal domain.CalendarConfig,
 	advanceClock bool,
 ) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC) {
@@ -1453,6 +1456,24 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		return false, false, "", nil
 	}
 
+	heuristicNPCFallback := func() *SceneTransitionDelta {
+		h := DetectSceneTransitionHeuristic(content, *rc)
+		if len(h.SpawnedNPCs) == 0 && canonicalContent != "" && canonicalContent != content {
+			h = DetectSceneTransitionHeuristic(canonicalContent, *rc)
+		}
+		if len(h.SpawnedNPCs) == 0 && len(h.EngagedNPCNames) == 0 {
+			return nil
+		}
+		// Keep scene location/weather unchanged on LLM timeout/error; only preserve NPC spawning/engagement.
+		h.IsTransition = false
+		h.Location = ""
+		h.Weather = ""
+		h.TimeOfDay = ""
+		h.Atmosphere = ""
+		h.Reason = ""
+		return h
+	}
+
 	var delta *SceneTransitionDelta
 	if d.completer == nil {
 		delta = DetectSceneTransitionHeuristic(content, *rc)
@@ -1480,23 +1501,32 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 			if d.logger != nil {
 				d.logger.Warn("director.scene_transition_llm_fallback", "room_id", rc.RoomID, "error", err.Error())
 			}
-			// Timeout/LLM failure silently degrades without blocking normal chat; still allow direct NPC engagement
-			if markEngagedNPCs(rc, content, nil) {
-				return false, true, "", nil
+			if fb := heuristicNPCFallback(); fb != nil {
+				delta = fb
+			} else {
+				if markEngagedNPCs(rc, content, nil) {
+					return false, true, "", nil
+				}
+				return false, false, "", nil
 			}
-			return false, false, "", nil
+		} else {
+			parsed, err := ParseSceneTransitionDelta(rawJSON)
+			if err != nil {
+				if d.logger != nil {
+					d.logger.Warn("director.scene_transition_parse_failed", "room_id", rc.RoomID, "error", err.Error())
+				}
+				if fb := heuristicNPCFallback(); fb != nil {
+					delta = fb
+				} else {
+					if markEngagedNPCs(rc, content, nil) {
+						return false, true, "", nil
+					}
+					return false, false, "", nil
+				}
+			} else {
+				delta = parsed
+			}
 		}
-		parsed, err := ParseSceneTransitionDelta(rawJSON)
-		if err != nil {
-			if d.logger != nil {
-				d.logger.Warn("director.scene_transition_parse_failed", "room_id", rc.RoomID, "error", err.Error())
-			}
-			if markEngagedNPCs(rc, content, nil) {
-				return false, true, "", nil
-			}
-			return false, false, "", nil
-		}
-		delta = parsed
 	}
 
 	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock)
@@ -1688,29 +1718,33 @@ func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *d
 	}
 }
 
+const maxBackfillBatch = 12
+
 // EnsureTranslationsAsync backfills missing translations for historical messages in the background
 // and pushes message.translation.ready WebSocket events once ready.
 func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Message, targetLocale string) {
 	locale := domain.NormalizeLocale(targetLocale)
-	if d.getTranslator() == nil || len(msgs) == 0 {
+	if d.getTranslator() == nil || len(msgs) == 0 || d.allProvidersCooling() {
 		return
 	}
 	var pending []domain.Message
 	for _, m := range msgs {
 		if m.TranslationPending && m.ID != "" {
 			pending = append(pending, m)
+			if len(pending) >= maxBackfillBatch {
+				break
+			}
 		}
 	}
+	pending = d.claimBackfillBatch(roomID, locale, pending)
 	if len(pending) == 0 {
 		return
-	}
-	if len(pending) > 50 {
-		pending = pending[:50]
 	}
 
 	d.bgWg.Add(1)
 	go func() {
 		defer d.bgWg.Done()
+		defer d.releaseBackfillBatch(roomID, locale, pending)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		d.backfillTranslations(ctx, roomID, pending, locale)
@@ -1721,11 +1755,12 @@ func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Mes
 // while viewing Laravel Swoole hot-path results) and translates missing entries asynchronously.
 func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []string, targetLocale string) {
 	locale := domain.NormalizeLocale(targetLocale)
-	if d.getTranslator() == nil || d.transRepo == nil || len(msgIDs) == 0 {
+	if d.getTranslator() == nil || d.transRepo == nil || len(msgIDs) == 0 || d.allProvidersCooling() {
 		return
 	}
-	if len(msgIDs) > 50 {
-		msgIDs = msgIDs[:50]
+	if len(msgIDs) > maxBackfillBatch {
+		// Prioritize newest messages (frontend sends chronological list; take tail first)
+		msgIDs = msgIDs[len(msgIDs)-maxBackfillBatch:]
 	}
 	d.bgWg.Add(1)
 	go func() {
@@ -1744,10 +1779,51 @@ func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []str
 				missing = append(missing, resolved)
 			}
 		}
-		if len(missing) > 0 {
-			d.backfillTranslations(ctx, roomID, missing, locale)
+		claimed := d.claimBackfillBatch(roomID, locale, missing)
+		if len(claimed) > 0 {
+			defer d.releaseBackfillBatch(roomID, locale, claimed)
+			d.backfillTranslations(ctx, roomID, claimed, locale)
 		}
 	}()
+}
+
+func (d *SceneDirector) allProvidersCooling() bool {
+	if c, ok := d.streamer.(interface{ AllProvidersCooling() bool }); ok {
+		return c.AllProvidersCooling()
+	}
+	return false
+}
+
+func (d *SceneDirector) claimBackfillBatch(roomID, locale string, msgs []domain.Message) []domain.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.inFlightBackfill == nil {
+		d.inFlightBackfill = make(map[string]bool)
+	}
+	out := make([]domain.Message, 0, len(msgs))
+	for _, m := range msgs {
+		key := roomID + "|" + locale + "|" + m.ID
+		if d.inFlightBackfill[key] {
+			continue
+		}
+		d.inFlightBackfill[key] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+func (d *SceneDirector) releaseBackfillBatch(roomID, locale string, msgs []domain.Message) {
+	if len(msgs) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, m := range msgs {
+		delete(d.inFlightBackfill, roomID+"|"+locale+"|"+m.ID)
+	}
 }
 
 func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string, msgs []domain.Message, locale string) {
@@ -1756,7 +1832,17 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 		return
 	}
 	updatedAny := false
-	for _, m := range msgs {
+	for idx, m := range msgs {
+		if ctx.Err() != nil || d.allProvidersCooling() {
+			break
+		}
+		if idx > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(120 * time.Millisecond):
+			}
+		}
 		canonical := m.CanonicalContent
 		if canonical == "" {
 			canonical = m.Content
@@ -1772,7 +1858,13 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		tr, err := t.Translate(tCtx, canonical, srcForTrans, locale)
 		cancel()
-		if err != nil || strings.TrimSpace(tr) == "" {
+		if err != nil {
+			if strings.Contains(err.Error(), "429") || strings.Contains(err.Error(), "all ") {
+				break
+			}
+			continue
+		}
+		if strings.TrimSpace(tr) == "" {
 			continue
 		}
 		tr = strings.TrimSpace(tr)

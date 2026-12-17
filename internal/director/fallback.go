@@ -246,6 +246,23 @@ func (f *FallbackStreamer) orderedCandidates() []NamedStreamer {
 	return append(healthy, cooling...)
 }
 
+// AllProvidersCooling reports whether every configured provider is currently in cooldown.
+func (f *FallbackStreamer) AllProvidersCooling() bool {
+	if len(f.providers) == 0 {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.nowFunc()
+	for _, p := range f.providers {
+		until, ok := f.cooldownUntil[p.Name]
+		if !ok || !now.Before(until) {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -31,7 +31,8 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/go-chat ./cmd/server
+ARG APP_VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X github.com/azurlanebob/go-chat/internal/domain.AppVersion=${APP_VERSION}" -o /out/go-chat ./cmd/server
 
 # ==============================================================================
 # Stage 3: Ultra-slim Alpine production runtime (non-root)

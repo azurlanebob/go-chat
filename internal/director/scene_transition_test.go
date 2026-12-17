@@ -323,3 +323,62 @@ func TestSameLocationDynamicNPCSpawningAndPriorityEngagement(t *testing.T) {
 		t.Fatalf("expected 角落的女精靈 to reply first when directly addressed, got %+v", msgs2)
 	}
 }
+
+func TestGreetingUnspawnedFemaleElfSpawnsOnFallbackAndProperName(t *testing.T) {
+	greet := "我對女精靈打聲招呼並等待他的回應"
+	if !director.ShouldEvaluateSceneTransition(greet, false) {
+		t.Fatalf("expected ShouldEvaluateSceneTransition(%q) = true", greet)
+	}
+
+	// Case 1: Transition LLM fails (e.g. 429 rate-limit) -> heuristic fallback still spawns and engages 女精靈
+	repo1 := repository.NewMemoryMessageRepository()
+	mem1 := repository.NewMemoryCacheAndBroker()
+	d1 := director.NewSceneDirector(repo1, mem1, mem1, &spyNarratorStreamer{}, 3, nil)
+	d1.SetCompleter(&scriptCompleter{err: context.DeadlineExceeded})
+
+	msgs1, err := d1.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", greet)
+	if err != nil {
+		t.Fatalf("greeting on transition failure returned error: %v", err)
+	}
+	rc1 := d1.GetOrDefaultRoom("tavern-1")
+	if len(rc1.NPCs) != 3 || rc1.NPCs[2].Name != "女精靈" || !rc1.NPCs[2].IsEngaged {
+		t.Fatalf("expected heuristic fallback to spawn engaged 女精靈, got %+v", rc1.NPCs)
+	}
+	if len(msgs1) < 2 || msgs1[0].SenderType != domain.SenderNarrator || msgs1[1].SenderName == nil || *msgs1[1].SenderName != "女精靈" {
+		t.Fatalf("expected narrator then 女精靈 to reply first on fallback spawn, got %+v", msgs1)
+	}
+
+	// Case 2: LLM gives a personal name ("艾莉絲") while engaged_npc_names contains "女精靈" -> still engaged and prioritized
+	repo2 := repository.NewMemoryMessageRepository()
+	mem2 := repository.NewMemoryCacheAndBroker()
+	d2 := director.NewSceneDirector(repo2, mem2, mem2, &spyNarratorStreamer{}, 3, nil)
+	d2.SetCompleter(&scriptCompleter{
+		resp: `{
+			"is_transition": false,
+			"reason": "旅人向角落的女精靈打招呼",
+			"engaged_npc_names": ["女精靈"],
+			"spawned_npcs": [{
+				"name": "艾莉絲",
+				"race": "精靈",
+				"rpg_class": "旅人",
+				"appearance_summary": "獨自品茶的銀髮女精靈",
+				"persona_prompt": "冷靜敏銳的精靈旅人",
+				"speaking_style": "簡潔冷淡",
+				"life_goal": "尋找古籍",
+				"suspicion_level": 60
+			}]
+		}`,
+	})
+
+	msgs2, err := d2.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", greet)
+	if err != nil {
+		t.Fatalf("greeting with proper-named elf returned error: %v", err)
+	}
+	rc2 := d2.GetOrDefaultRoom("tavern-1")
+	if len(rc2.NPCs) != 3 || rc2.NPCs[2].Name != "艾莉絲" || !rc2.NPCs[2].IsEngaged {
+		t.Fatalf("expected 艾莉絲 to be spawned and engaged, got %+v", rc2.NPCs)
+	}
+	if len(msgs2) < 2 || msgs2[0].SenderType != domain.SenderNarrator || msgs2[1].SenderName == nil || *msgs2[1].SenderName != "艾莉絲" {
+		t.Fatalf("expected narrator then 艾莉絲 to reply first, got %+v", msgs2)
+	}
+}
