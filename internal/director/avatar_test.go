@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,11 +23,7 @@ func TestCloudflareWorkersAIGeneratorRequestAndDecode(t *testing.T) {
 	b64 := base64.StdEncoding.EncodeToString(pngBytes)
 
 	var gotPath, gotAuth string
-	var gotBody struct {
-		Prompt string `json:"prompt"`
-		Seed   int64  `json:"seed"`
-		Steps  int    `json:"steps"`
-	}
+	var gotBody map[string]any
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -55,7 +52,10 @@ func TestCloudflareWorkersAIGeneratorRequestAndDecode(t *testing.T) {
 	if gotPath != "/accounts/acct123/ai/run/@cf/black-forest-labs/flux-1-schnell" {
 		t.Fatalf("unexpected path: %s", gotPath)
 	}
-	if gotAuth != "Bearer tok_secret" || gotBody.Seed != 4242 || gotBody.Steps != 4 {
+	if _, hasSeed := gotBody["seed"]; hasSeed {
+		t.Fatalf("flux-1-schnell payload must NOT include 'seed' (rejected by Cloudflare Workers AI schema), got: %+v", gotBody)
+	}
+	if gotAuth != "Bearer tok_secret" || gotBody["prompt"] != "medieval fantasy portrait of a silver-haired female elf" || gotBody["steps"] != float64(4) {
 		t.Fatalf("unexpected request: auth=%s body=%+v", gotAuth, gotBody)
 	}
 	if res.ContentType != "image/png" || len(res.ImageBytes) != len(pngBytes) {
@@ -254,5 +254,71 @@ func TestAvatarEquipmentChangeAppendsTimelineAndIgnoresRoutineGestures(t *testin
 	}
 	if timeline[0].EffectiveStarTimestamp != 0 || timeline[1].TriggerReason != domain.AvatarTriggerEquipmentChanged {
 		t.Fatalf("unexpected timeline entries: %+v", timeline)
+	}
+}
+
+type flakyAvatarGen struct {
+	failNext atomic.Bool
+	calls    atomic.Int32
+}
+
+func (f *flakyAvatarGen) GenerateAvatar(_ context.Context, _ director.AvatarGenerateRequest) (director.AvatarGenerateResult, error) {
+	f.calls.Add(1)
+	if f.failNext.Swap(false) {
+		return director.AvatarGenerateResult{}, errors.New("transient workers ai error")
+	}
+	return director.AvatarGenerateResult{
+		ImageBytes:  []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A},
+		ContentType: "image/png",
+	}, nil
+}
+
+func TestAvatarFailedGenerationRefundsDailyQuota(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	gen := &flakyAvatarGen{}
+	gen.failNext.Store(true)
+	up := &mockUploader{}
+
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	d.SetAvatarPipeline(gen, up, 1, 0)
+	d.SetCompleter(&scriptCompleter{
+		resp: `{
+			"is_transition": false,
+			"reason": "注意到新人物",
+			"engaged_npc_names": [],
+			"spawned_npcs": [
+				{
+					"name": "吧台旁的精靈少女",
+					"race": "精靈",
+					"rpg_class": "旅人",
+					"appearance_summary": "坐在吧台旁的精靈少女",
+					"appearance_seed_en": "young female elf sitting by the tavern bar",
+					"persona_prompt": "安靜喝酒",
+					"speaking_style": "輕聲",
+					"suspicion_level": 50
+				}
+			]
+		}`,
+	})
+
+	if _, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我看向吧台旁的精靈少女。"); err != nil {
+		t.Fatalf("round 1 failed: %v", err)
+	}
+	d.WaitBackgroundTasks()
+
+	if gen.calls.Load() != 1 {
+		t.Fatalf("expected 1 failed attempt, got %d", gen.calls.Load())
+	}
+
+	// Next round under dailyLimit=1 must still have quota because the failed attempt refunded it
+	d.SetCompleter(nil)
+	if _, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我點了一杯麥酒。"); err != nil {
+		t.Fatalf("round 2 failed: %v", err)
+	}
+	d.WaitBackgroundTasks()
+
+	if gen.calls.Load() != 2 {
+		t.Fatalf("expected lazy backfill to retry after quota refund, got %d calls", gen.calls.Load())
 	}
 }
