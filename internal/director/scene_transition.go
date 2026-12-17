@@ -43,7 +43,8 @@ var (
 		"清晨", "黎明", "天亮", "正午", "中午", "黃昏", "傍晚", "入夜", "深夜", "夜晚", "半夜",
 		"營火", "火光", "氣氛", "氛圍", "寂靜", "陰森", "騷動",
 		"注意到", "看見", "看到", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
-		"leave", "walk into", "enter", "head to", "arrive", "return to",
+		"leave", "walk into", "step into", "enter", "head to", "arrive", "return to",
+		"rain", "drizzle", "thunderstorm", "snow", "fog", "mist", "campfire", "dawn", "dusk", "midnight",
 	}
 
 	hearsayOrHypotheticalPrefixes = []string{

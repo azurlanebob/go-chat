@@ -48,8 +48,10 @@ var (
 	reWeekSpan       = regexp.MustCompile(`(?:經過了?|過了|轉眼|大約)?\s*([一二兩三四五六七八九十百0-9]+)\s*(?:個)?(?:週|周|星期|禮拜)(?:後|之後|了|過去)?`)
 	reDaySpan        = regexp.MustCompile(`(?:經過了?|過了|轉眼|大約)?\s*([一二兩三四五六七八九十百0-9]+)\s*(?:天|日)(?:後|之後|了|過去)?`)
 	reHourSpan       = regexp.MustCompile(`(?:經過了?|過了|轉眼|大約)?\s*([一二兩三四五六七八九十百半0-9]+)\s*(?:個)?(?:小時|鐘頭)(?:後|之後|了|過去)?`)
+	reEnYearSpan     = regexp.MustCompile(`(?i)(\d+)\s+years?\s+later`)
 	reEnMonthSpan    = regexp.MustCompile(`(?i)(\d+)\s+months?\s+later`)
 	reEnDaySpan      = regexp.MustCompile(`(?i)(\d+)\s+days?\s+later`)
+	reEnHourSpan     = regexp.MustCompile(`(?i)(\d+)\s+hours?\s+later`)
 	reNextDayWithTOD = regexp.MustCompile(`(?:隔天|翌日|第二天)(清晨|早上|一早|正午|中午|黃昏|傍晚|深夜|晚上|夜晚)`)
 )
 
@@ -101,6 +103,10 @@ func ParseTimeIntent(text string) TimeIntent {
 		if n := parseFlexibleNumber(m[1]); n > 0 {
 			months += n * 12
 		}
+	} else if m := reEnYearSpan.FindStringSubmatch(trimmed); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			months += n * 12
+		}
 	}
 	if m := reMonthSpan.FindStringSubmatch(trimmed); len(m) == 2 {
 		if n := parseFlexibleNumber(m[1]); n > 0 {
@@ -129,6 +135,10 @@ func ParseTimeIntent(text string) TimeIntent {
 		if m[1] == "半" {
 			mins += 30
 		} else if n := parseFlexibleNumber(m[1]); n > 0 {
+			hours += n
+		}
+	} else if m := reEnHourSpan.FindStringSubmatch(trimmed); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
 			hours += n
 		}
 	}

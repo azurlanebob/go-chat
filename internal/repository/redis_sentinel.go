@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -47,12 +50,33 @@ func (s *RedisSentinelStore) cacheKey(roomID string, limit int) string {
 	return fmt.Sprintf("gochat:room:%s:latest:%d", roomID, limit)
 }
 
+func (s *RedisSentinelStore) cacheKeyLocale(roomID string, limit int, locale string) string {
+	return fmt.Sprintf("gochat:room:%s:latest:%d:%s", roomID, limit, domain.NormalizeLocale(locale))
+}
+
+func (s *RedisSentinelStore) roomLocalesKey(roomID string) string {
+	return fmt.Sprintf("gochat:room:%s:locales", roomID)
+}
+
+func (s *RedisSentinelStore) termKey(term, targetLocale string) string {
+	sum := sha256.Sum256([]byte(term))
+	return fmt.Sprintf("gochat:term:%s:%s", hex.EncodeToString(sum[:8]), domain.NormalizeLocale(targetLocale))
+}
+
 func (s *RedisSentinelStore) roomChannel(roomID string) string {
 	return fmt.Sprintf("chat:pubsub:room:%s", roomID)
 }
 
 func (s *RedisSentinelStore) GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error) {
-	raw, err := s.client.Get(ctx, s.cacheKey(roomID, limit)).Bytes()
+	return s.GetLatestForLocale(ctx, roomID, limit, domain.DefaultLocale)
+}
+
+func (s *RedisSentinelStore) PutLatest(ctx context.Context, roomID string, limit int, messages []domain.Message, ttl time.Duration) error {
+	return s.PutLatestForLocale(ctx, roomID, limit, domain.DefaultLocale, messages, ttl)
+}
+
+func (s *RedisSentinelStore) GetLatestForLocale(ctx context.Context, roomID string, limit int, locale string) ([]domain.Message, bool, error) {
+	raw, err := s.client.Get(ctx, s.cacheKeyLocale(roomID, limit, locale)).Bytes()
 	if err == redis.Nil {
 		return nil, false, nil
 	}
@@ -66,12 +90,72 @@ func (s *RedisSentinelStore) GetLatest(ctx context.Context, roomID string, limit
 	return msgs, true, nil
 }
 
-func (s *RedisSentinelStore) PutLatest(ctx context.Context, roomID string, limit int, messages []domain.Message, ttl time.Duration) error {
+func (s *RedisSentinelStore) PutLatestForLocale(ctx context.Context, roomID string, limit int, locale string, messages []domain.Message, ttl time.Duration) error {
 	raw, err := json.Marshal(messages)
 	if err != nil {
 		return err
 	}
-	return s.client.Set(ctx, s.cacheKey(roomID, limit), raw, ttl).Err()
+	return s.client.Set(ctx, s.cacheKeyLocale(roomID, limit, locale), raw, ttl).Err()
+}
+
+func (s *RedisSentinelStore) InvalidateRoomLocale(ctx context.Context, roomID, locale string) error {
+	pattern := fmt.Sprintf("gochat:room:%s:latest:*:%s", roomID, domain.NormalizeLocale(locale))
+	iter := s.client.Scan(ctx, 0, pattern, 50).Iterator()
+	var keys []string
+	for iter.Next(ctx) {
+		keys = append(keys, iter.Val())
+	}
+	if len(keys) > 0 {
+		return s.client.Del(ctx, keys...).Err()
+	}
+	return iter.Err()
+}
+
+func (s *RedisSentinelStore) GetTermTranslation(ctx context.Context, term, targetLocale string) (string, bool, error) {
+	val, err := s.client.Get(ctx, s.termKey(term, targetLocale)).Result()
+	if err == redis.Nil {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+func (s *RedisSentinelStore) PutTermTranslation(ctx context.Context, term, targetLocale, translated string, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	return s.client.Set(ctx, s.termKey(term, targetLocale), translated, ttl).Err()
+}
+
+func (s *RedisSentinelStore) TrackRoomLocale(ctx context.Context, roomID, connID, locale string) error {
+	key := s.roomLocalesKey(roomID)
+	if err := s.client.HSet(ctx, key, connID, domain.NormalizeLocale(locale)).Err(); err != nil {
+		return err
+	}
+	return s.client.Expire(ctx, key, 12*time.Hour).Err()
+}
+
+func (s *RedisSentinelStore) UntrackRoomLocale(ctx context.Context, roomID, connID string) error {
+	return s.client.HDel(ctx, s.roomLocalesKey(roomID), connID).Err()
+}
+
+func (s *RedisSentinelStore) ActiveRoomLocales(ctx context.Context, roomID string) ([]string, error) {
+	vals, err := s.client.HGetAll(ctx, s.roomLocalesKey(roomID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(vals))
+	for _, loc := range vals {
+		seen[domain.NormalizeLocale(loc)] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for loc := range seen {
+		out = append(out, loc)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (s *RedisSentinelStore) InvalidateRoom(ctx context.Context, roomID string) error {
@@ -132,7 +216,7 @@ func (s *RedisSentinelStore) Subscribe(ctx context.Context, roomID string) (<-ch
 		return nil, nil, err
 	}
 
-	out := make(chan domain.WSEvent, 64)
+	out := make(chan domain.WSEvent, 512)
 	done := make(chan struct{})
 
 	go func() {
@@ -178,17 +262,21 @@ func (s *RedisSentinelStore) Subscribe(ctx context.Context, roomID string) (<-ch
 
 // MemoryCacheAndBroker is an in-process fallback for unit tests when Redis Sentinel isn't configured.
 type MemoryCacheAndBroker struct {
-	mu         sync.RWMutex
-	cache      map[string][]domain.Message
-	roomStates map[string]domain.RoomContext
-	subs       map[string]map[chan domain.WSEvent]struct{}
+	mu          sync.RWMutex
+	cache       map[string][]domain.Message
+	roomStates  map[string]domain.RoomContext
+	roomLocales map[string]map[string]string
+	termCache   map[string]string
+	subs        map[string]map[chan domain.WSEvent]struct{}
 }
 
 func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
 	return &MemoryCacheAndBroker{
-		cache:      make(map[string][]domain.Message),
-		roomStates: make(map[string]domain.RoomContext),
-		subs:       make(map[string]map[chan domain.WSEvent]struct{}),
+		cache:       make(map[string][]domain.Message),
+		roomStates:  make(map[string]domain.RoomContext),
+		roomLocales: make(map[string]map[string]string),
+		termCache:   make(map[string]string),
+		subs:        make(map[string]map[chan domain.WSEvent]struct{}),
 	}
 }
 
@@ -215,20 +303,28 @@ func (m *MemoryCacheAndBroker) PutRoomState(_ context.Context, roomID string, rc
 	return nil
 }
 
-func (m *MemoryCacheAndBroker) GetLatest(_ context.Context, roomID string, limit int) ([]domain.Message, bool, error) {
+func (m *MemoryCacheAndBroker) GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error) {
+	return m.GetLatestForLocale(ctx, roomID, limit, domain.DefaultLocale)
+}
+
+func (m *MemoryCacheAndBroker) PutLatest(ctx context.Context, roomID string, limit int, messages []domain.Message, ttl time.Duration) error {
+	return m.PutLatestForLocale(ctx, roomID, limit, domain.DefaultLocale, messages, ttl)
+}
+
+func (m *MemoryCacheAndBroker) GetLatestForLocale(_ context.Context, roomID string, limit int, locale string) ([]domain.Message, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	msgs, ok := m.cache[fmt.Sprintf("%s:%d", roomID, limit)]
+	msgs, ok := m.cache[fmt.Sprintf("%s:%d:%s", roomID, limit, domain.NormalizeLocale(locale))]
 	if !ok {
 		return nil, false, nil
 	}
 	return append([]domain.Message(nil), msgs...), true, nil
 }
 
-func (m *MemoryCacheAndBroker) PutLatest(_ context.Context, roomID string, limit int, messages []domain.Message, _ time.Duration) error {
+func (m *MemoryCacheAndBroker) PutLatestForLocale(_ context.Context, roomID string, limit int, locale string, messages []domain.Message, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cache[fmt.Sprintf("%s:%d", roomID, limit)] = append([]domain.Message(nil), messages...)
+	m.cache[fmt.Sprintf("%s:%d:%s", roomID, limit, domain.NormalizeLocale(locale))] = append([]domain.Message(nil), messages...)
 	return nil
 }
 
@@ -244,6 +340,67 @@ func (m *MemoryCacheAndBroker) InvalidateRoom(_ context.Context, roomID string) 
 	return nil
 }
 
+func (m *MemoryCacheAndBroker) InvalidateRoomLocale(_ context.Context, roomID, locale string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := roomID + ":"
+	suffix := ":" + domain.NormalizeLocale(locale)
+	for k := range m.cache {
+		if len(k) >= len(prefix)+len(suffix) && k[:len(prefix)] == prefix && k[len(k)-len(suffix):] == suffix {
+			delete(m.cache, k)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) GetTermTranslation(_ context.Context, term, targetLocale string) (string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.termCache[term+"|"+domain.NormalizeLocale(targetLocale)]
+	return v, ok, nil
+}
+
+func (m *MemoryCacheAndBroker) PutTermTranslation(_ context.Context, term, targetLocale, translated string, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.termCache[term+"|"+domain.NormalizeLocale(targetLocale)] = translated
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) TrackRoomLocale(_ context.Context, roomID, connID, locale string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.roomLocales[roomID] == nil {
+		m.roomLocales[roomID] = make(map[string]string)
+	}
+	m.roomLocales[roomID][connID] = domain.NormalizeLocale(locale)
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) UntrackRoomLocale(_ context.Context, roomID, connID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.roomLocales[roomID] != nil {
+		delete(m.roomLocales[roomID], connID)
+	}
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) ActiveRoomLocales(_ context.Context, roomID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	seen := make(map[string]struct{})
+	for _, loc := range m.roomLocales[roomID] {
+		seen[domain.NormalizeLocale(loc)] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for loc := range seen {
+		out = append(out, loc)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 func (m *MemoryCacheAndBroker) Publish(_ context.Context, roomID string, event domain.WSEvent) error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -257,7 +414,7 @@ func (m *MemoryCacheAndBroker) Publish(_ context.Context, roomID string, event d
 }
 
 func (m *MemoryCacheAndBroker) Subscribe(_ context.Context, roomID string) (<-chan domain.WSEvent, func(), error) {
-	ch := make(chan domain.WSEvent, 64)
+	ch := make(chan domain.WSEvent, 512)
 	m.mu.Lock()
 	if m.subs[roomID] == nil {
 		m.subs[roomID] = make(map[chan domain.WSEvent]struct{})

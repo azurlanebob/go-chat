@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,16 +29,20 @@ type pendingTimeTurn struct {
 }
 
 // SceneDirector orchestrates narrator scene descriptions, Star Calendar timeline progression,
-// narrative-driven scene transitions, causality isolation, sequential multi-NPC replies, and async story-driven extraction.
+// narrative-driven scene transitions, causality isolation, sequential multi-NPC replies,
+// real-time multi-locale translation, and async story-driven extraction.
 type SceneDirector struct {
 	repo               repository.MessageRepository
+	transRepo          repository.MessageTranslationRepository
 	knowledgeRepo      repository.CharacterKnowledgeRepository
 	roomNPCRepo        repository.RoomNPCRepository
 	cache              repository.HotCache
+	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
 	broker             repository.PubSubBroker
 	streamer           LLMStreamer
 	completer          LLMCompleter
+	translator         Translator
 	maxTurnsPerRound   int
 	transitionCooldown time.Duration
 	transitionTimeout  time.Duration
@@ -45,6 +50,7 @@ type SceneDirector struct {
 
 	mu                 sync.RWMutex
 	rooms              map[string]domain.RoomContext
+	roomLocales        map[string]map[string]string
 	pending            map[string]pendingTimeTurn
 	lastAutoTransition map[string]time.Time
 	bgWg               sync.WaitGroup
@@ -61,6 +67,10 @@ func NewSceneDirector(
 	if maxTurns <= 0 {
 		maxTurns = 3
 	}
+	var transRepo repository.MessageTranslationRepository
+	if tr, ok := repo.(repository.MessageTranslationRepository); ok {
+		transRepo = tr
+	}
 	var knowledgeRepo repository.CharacterKnowledgeRepository
 	if kr, ok := repo.(repository.CharacterKnowledgeRepository); ok {
 		knowledgeRepo = kr
@@ -68,6 +78,10 @@ func NewSceneDirector(
 	var roomNPCRepo repository.RoomNPCRepository
 	if nr, ok := repo.(repository.RoomNPCRepository); ok {
 		roomNPCRepo = nr
+	}
+	var localeCache repository.LocaleHotCache
+	if lc, ok := cache.(repository.LocaleHotCache); ok {
+		localeCache = lc
 	}
 	var roomStateCache repository.RoomStateCache
 	if rc, ok := cache.(repository.RoomStateCache); ok {
@@ -77,23 +91,104 @@ func NewSceneDirector(
 	if c, ok := streamer.(LLMCompleter); ok {
 		completer = c
 	}
+	var translator Translator
+	if completer != nil {
+		translator = NewLLMTranslator(completer, logger)
+	}
 	return &SceneDirector{
 		repo:               repo,
+		transRepo:          transRepo,
 		knowledgeRepo:      knowledgeRepo,
 		roomNPCRepo:        roomNPCRepo,
 		cache:              cache,
+		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
+		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
 		transitionTimeout:  2 * time.Second,
 		logger:             logger,
 		rooms:              make(map[string]domain.RoomContext),
+		roomLocales:        make(map[string]map[string]string),
 		pending:            make(map[string]pendingTimeTurn),
 		lastAutoTransition: make(map[string]time.Time),
 	}
+}
+
+// SetTranslator overrides the Translator implementation (e.g. for unit tests).
+func (d *SceneDirector) SetTranslator(t Translator) {
+	d.mu.Lock()
+	d.translator = t
+	d.mu.Unlock()
+}
+
+// RegisterConnectionLocale records a WebSocket client's active locale in both memory and Redis.
+func (d *SceneDirector) RegisterConnectionLocale(ctx context.Context, roomID, connID, locale string) {
+	if roomID == "" || connID == "" {
+		return
+	}
+	norm := domain.NormalizeLocale(locale)
+	d.mu.Lock()
+	if d.roomLocales[roomID] == nil {
+		d.roomLocales[roomID] = make(map[string]string)
+	}
+	d.roomLocales[roomID][connID] = norm
+	d.mu.Unlock()
+	if d.localeCache != nil {
+		_ = d.localeCache.TrackRoomLocale(ctx, roomID, connID, norm)
+	}
+}
+
+// UnregisterConnectionLocale removes a disconnected WebSocket client's locale entry.
+func (d *SceneDirector) UnregisterConnectionLocale(ctx context.Context, roomID, connID string) {
+	if roomID == "" || connID == "" {
+		return
+	}
+	d.mu.Lock()
+	if d.roomLocales[roomID] != nil {
+		delete(d.roomLocales[roomID], connID)
+		if len(d.roomLocales[roomID]) == 0 {
+			delete(d.roomLocales, roomID)
+		}
+	}
+	d.mu.Unlock()
+	if d.localeCache != nil {
+		_ = d.localeCache.UntrackRoomLocale(ctx, roomID, connID)
+	}
+}
+
+// ActiveRoomLocales returns the deduplicated list of locales currently connected to a room.
+func (d *SceneDirector) ActiveRoomLocales(ctx context.Context, roomID string) []string {
+	seen := make(map[string]struct{})
+	d.mu.RLock()
+	for _, loc := range d.roomLocales[roomID] {
+		seen[domain.NormalizeLocale(loc)] = struct{}{}
+	}
+	d.mu.RUnlock()
+
+	if d.localeCache != nil {
+		if remote, err := d.localeCache.ActiveRoomLocales(ctx, roomID); err == nil {
+			for _, loc := range remote {
+				seen[domain.NormalizeLocale(loc)] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	for loc := range seen {
+		out = append(out, loc)
+	}
+	return out
+}
+
+func (d *SceneDirector) getTranslator() Translator {
+	d.mu.RLock()
+	t := d.translator
+	d.mu.RUnlock()
+	return t
 }
 
 // SetTransitionCooldown overrides the per-room debounce duration for narrative-driven transitions.
@@ -115,6 +210,9 @@ func (d *SceneDirector) SetTransitionTimeout(t time.Duration) {
 // SetCompleter overrides the non-streaming LLM completer used for background character extraction.
 func (d *SceneDirector) SetCompleter(c LLMCompleter) {
 	d.completer = c
+	if c != nil && d.getTranslator() == nil {
+		d.SetTranslator(NewLLMTranslator(c, d.logger))
+	}
 }
 
 // WaitBackgroundTasks blocks until all asynchronous extraction goroutines finish (primarily for tests).
@@ -343,6 +441,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 			speaker = updated
 		}
 	}
+	d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
 	d.persistRoomContext(ctx, rc, nil)
 
 	sceneCopy := rc.Scene
@@ -361,7 +460,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 
 // HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
 func (d *SceneDirector) HandleUserMessage(ctx context.Context, roomID, senderID, senderName, content string) ([]domain.Message, error) {
-	return d.HandleUserMessageWithCharacter(ctx, roomID, senderID, senderName, "", nil, content)
+	return d.HandleUserMessageWithLocale(ctx, roomID, senderID, senderName, "", nil, content, domain.DefaultLocale)
 }
 
 // HandleUserMessageWithCharacter handles Star Calendar time intent, cognitive isolation,
@@ -372,11 +471,25 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	visibility *domain.VisibilityProfile,
 	content string,
 ) ([]domain.Message, error) {
+	return d.HandleUserMessageWithLocale(ctx, roomID, senderID, senderName, characterID, visibility, content, domain.DefaultLocale)
+}
+
+// HandleUserMessageWithLocale translates non-English player messages to Canonical English for TiDB storage
+// and NPC context, translates for other active room locales in parallel, and runs multi-NPC responses.
+func (d *SceneDirector) HandleUserMessageWithLocale(
+	ctx context.Context,
+	roomID, senderID, senderName, characterID string,
+	visibility *domain.VisibilityProfile,
+	content string,
+	sourceLocale string,
+) ([]domain.Message, error) {
+	srcLocale := domain.NormalizeLocale(sourceLocale)
 	ctx, span := directorTracer.Start(ctx, "ws.user_message", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("chat.room_id", roomID),
 		attribute.String("chat.character_id", characterID),
+		attribute.String("chat.source_locale", srcLocale),
 		attribute.Int("chat.content_chars", len([]rune(content))),
 	)
 
@@ -401,40 +514,57 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	}
 	domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
 
+	canonicalContent := content
+	var originalPtr *string
+	if srcLocale != domain.DefaultLocale {
+		originalPtr = domain.StrPtr(content)
+		canonicalContent = d.translateWithFallback(ctx, content, srcLocale, domain.DefaultLocale)
+	}
+
 	intent := ParseTimeIntent(content)
+	if intent.Kind == TimeIntentNone && canonicalContent != content {
+		intent = ParseTimeIntent(canonicalContent)
+	}
 
 	// Fuzzy time description: save user message, emit confirmation card, and pause narrator/NPC responses!
 	if intent.Kind == TimeIntentFuzzy {
 		sceneCopy := rc.Scene
 		userMsg := domain.Message{
-			ID:            domain.NewULID(),
-			RoomID:        roomID,
-			SenderType:    domain.SenderUser,
-			SenderID:      senderID,
-			SenderName:    domain.StrPtr(senderName),
-			CharacterID:   characterID,
-			Content:       content,
-			SceneSnapshot: &sceneCopy,
-			StarTimestamp: sceneCopy.StarTimestamp,
-			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+			ID:              domain.NewULID(),
+			RoomID:          roomID,
+			SenderType:      domain.SenderUser,
+			SenderID:        senderID,
+			SenderName:      domain.StrPtr(senderName),
+			CharacterID:     characterID,
+			SourceLocale:    srcLocale,
+			Content:         canonicalContent,
+			OriginalContent: originalPtr,
+			SceneSnapshot:   &sceneCopy,
+			StarTimestamp:   sceneCopy.StarTimestamp,
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 			return nil, err
 		}
+		userTranslations := d.translateAndPersistForActiveLocales(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
 		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
-			Type:        "message.created",
-			RoomID:      roomID,
-			MessageID:   userMsg.ID,
-			SenderType:  userMsg.SenderType,
-			SenderID:    userMsg.SenderID,
-			SenderName:  senderName,
-			CharacterID: characterID,
-			Content:     userMsg.Content,
-			Scene:       &sceneCopy,
-			CreatedAt:   userMsg.CreatedAt,
+			Type:             "message.created",
+			RoomID:           roomID,
+			MessageID:        userMsg.ID,
+			SenderType:       userMsg.SenderType,
+			SenderID:         userMsg.SenderID,
+			SenderName:       senderName,
+			CharacterID:      characterID,
+			SourceLocale:     srcLocale,
+			Content:          canonicalContent,
+			CanonicalContent: canonicalContent,
+			OriginalContent:  content,
+			Translations:     userTranslations,
+			Scene:            &sceneCopy,
+			CreatedAt:        userMsg.CreatedAt,
 		})
 
 		confirm := buildFuzzyTimeConfirmation(characterID, senderID, senderName, content, intent.Description, activeStarTime)
@@ -480,7 +610,11 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	}
 
 	// Same-round pre-filtered narrative scene transition & dynamic NPC spawning
-	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, content, cal, !timeUpdated)
+	transInput := content
+	if !ShouldEvaluateSceneTransition(transInput, false) && canonicalContent != content {
+		transInput = canonicalContent
+	}
+	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, cal, !timeUpdated)
 	if sceneChanged {
 		includeNarrator = true
 		if transReason != "" {
@@ -494,6 +628,7 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	}
 
 	if timeUpdated || sceneChanged || npcChanged {
+		d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
 		d.mu.Lock()
 		d.rooms[roomID] = rc
 		d.mu.Unlock()
@@ -515,39 +650,49 @@ func (d *SceneDirector) HandleUserMessageWithCharacter(
 	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
 	if d.completer == nil {
 		d.recordSelfDisclosures(ctx, rc, speaker, senderName, content, activeStarTime)
+		if canonicalContent != content {
+			d.recordSelfDisclosures(ctx, rc, speaker, senderName, canonicalContent, activeStarTime)
+		}
 	}
 
 	sceneCopy := rc.Scene
 	userMsg := domain.Message{
-		ID:            domain.NewULID(),
-		RoomID:        roomID,
-		SenderType:    domain.SenderUser,
-		SenderID:      senderID,
-		SenderName:    domain.StrPtr(senderName),
-		CharacterID:   characterID,
-		Content:       content,
-		SceneSnapshot: &sceneCopy,
-		StarTimestamp: sceneCopy.StarTimestamp,
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		ID:              domain.NewULID(),
+		RoomID:          roomID,
+		SenderType:      domain.SenderUser,
+		SenderID:        senderID,
+		SenderName:      domain.StrPtr(senderName),
+		CharacterID:     characterID,
+		SourceLocale:    srcLocale,
+		Content:         canonicalContent,
+		OriginalContent: originalPtr,
+		SceneSnapshot:   &sceneCopy,
+		StarTimestamp:   sceneCopy.StarTimestamp,
+		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
 
 	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 		return nil, err
 	}
+	userTranslations := d.translateAndPersistForActiveLocales(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
-		Type:        "message.created",
-		RoomID:      roomID,
-		MessageID:   userMsg.ID,
-		SenderType:  userMsg.SenderType,
-		SenderID:    userMsg.SenderID,
-		SenderName:  senderName,
-		CharacterID: characterID,
-		Content:     userMsg.Content,
-		Scene:       &sceneCopy,
-		CreatedAt:   userMsg.CreatedAt,
+		Type:             "message.created",
+		RoomID:           roomID,
+		MessageID:        userMsg.ID,
+		SenderType:       userMsg.SenderType,
+		SenderID:         userMsg.SenderID,
+		SenderName:       senderName,
+		CharacterID:      characterID,
+		SourceLocale:     srcLocale,
+		Content:          canonicalContent,
+		CanonicalContent: canonicalContent,
+		OriginalContent:  content,
+		Translations:     userTranslations,
+		Scene:            &sceneCopy,
+		CreatedAt:        userMsg.CreatedAt,
 	})
 
 	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
@@ -953,18 +1098,22 @@ func (d *SceneDirector) runRoundWithSpeaker(
 	history := reverseMessages(recentDesc)
 
 	generated := make([]domain.Message, 0, len(turns))
+	translator := d.getTranslator()
+	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+
 	for _, turn := range turns {
 		msgID := domain.NewULID()
 		sceneCopy := rc.Scene
 
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-			Type:       "message.stream.start",
-			RoomID:     rc.RoomID,
-			MessageID:  msgID,
-			SenderType: turn.SenderType,
-			SenderID:   turn.SenderID,
-			SenderName: turn.SenderName,
-			Scene:      &sceneCopy,
+			Type:         "message.stream.start",
+			RoomID:       rc.RoomID,
+			MessageID:    msgID,
+			SenderType:   turn.SenderType,
+			SenderID:     turn.SenderID,
+			SenderName:   turn.SenderName,
+			SourceLocale: domain.DefaultLocale,
+			Scene:        &sceneCopy,
 		})
 
 		turnMeta := &LLMCallMeta{}
@@ -977,6 +1126,16 @@ func (d *SceneDirector) runRoundWithSpeaker(
 			attribute.String("scene.weather", rc.Scene.Weather),
 			attribute.String("scene.location", rc.Scene.Location),
 		)
+
+		translateStreaming := translator != nil && len(activeNonEn) > 0
+		var splitter *SentenceSplitter
+		translatedBuf := make(map[string]*strings.Builder, len(activeNonEn))
+		if translateStreaming {
+			splitter = &SentenceSplitter{}
+			for _, loc := range activeNonEn {
+				translatedBuf[loc] = &strings.Builder{}
+			}
+		}
 
 		firstChunk := true
 		fullContent, err := d.streamer.StreamTurn(turnCtx, rc, history, turn, reason, func(chunk string) error {
@@ -992,11 +1151,45 @@ func (d *SceneDirector) runRoundWithSpeaker(
 				LLMModel:    turnMeta.Model,
 				LLMFallback: turnMeta.FallbackUsed,
 			}
+			if translateStreaming {
+				evt.Locale = domain.DefaultLocale
+			}
 			if firstChunk {
 				firstChunk = false
 				evt.LLM = d.LLMStatus()
 			}
-			return d.broker.Publish(turnCtx, rc.RoomID, evt)
+			if err := d.broker.Publish(turnCtx, rc.RoomID, evt); err != nil {
+				return err
+			}
+
+			if translateStreaming && splitter != nil {
+				for _, sentence := range splitter.Push(chunk) {
+					sentMap := d.translateToLocales(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn)
+					if len(sentMap) > 0 {
+						for loc, tr := range sentMap {
+							if b := translatedBuf[loc]; b != nil && tr != "" {
+								if b.Len() > 0 {
+									b.WriteString(" ")
+								}
+								b.WriteString(tr)
+							}
+						}
+						_ = d.broker.Publish(turnCtx, rc.RoomID, domain.WSEvent{
+							Type:              "message.stream.delta",
+							RoomID:            rc.RoomID,
+							MessageID:         msgID,
+							SenderType:        turn.SenderType,
+							SenderID:          turn.SenderID,
+							SenderName:        turn.SenderName,
+							ChunkTranslations: sentMap,
+							LLMProvider:       turnMeta.Provider,
+							LLMModel:          turnMeta.Model,
+							LLMFallback:       turnMeta.FallbackUsed,
+						})
+					}
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			turnSpan.RecordError(err)
@@ -1016,22 +1209,78 @@ func (d *SceneDirector) runRoundWithSpeaker(
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
 		turnSpan.End()
 
+		if translateStreaming && splitter != nil {
+			for _, sentence := range splitter.Flush() {
+				sentMap := d.translateToLocales(ctx, translator, sentence, domain.DefaultLocale, activeNonEn)
+				if len(sentMap) > 0 {
+					for loc, tr := range sentMap {
+						if b := translatedBuf[loc]; b != nil && tr != "" {
+							if b.Len() > 0 {
+								b.WriteString(" ")
+							}
+							b.WriteString(tr)
+						}
+					}
+					_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+						Type:              "message.stream.delta",
+						RoomID:            rc.RoomID,
+						MessageID:         msgID,
+						SenderType:        turn.SenderType,
+						SenderID:          turn.SenderID,
+						SenderName:        turn.SenderName,
+						ChunkTranslations: sentMap,
+						LLMProvider:       turnMeta.Provider,
+						LLMModel:          turnMeta.Model,
+						LLMFallback:       turnMeta.FallbackUsed,
+					})
+				}
+			}
+		}
+
+		finalTranslations := make(map[string]string, len(activeNonEn))
+		if translateStreaming {
+			var missing []string
+			for _, loc := range activeNonEn {
+				if b := translatedBuf[loc]; b != nil && strings.TrimSpace(b.String()) != "" {
+					finalTranslations[loc] = strings.TrimSpace(b.String())
+				} else {
+					missing = append(missing, loc)
+				}
+			}
+			if len(missing) > 0 && strings.TrimSpace(fullContent) != "" {
+				for loc, tr := range d.translateToLocales(ctx, translator, fullContent, domain.DefaultLocale, missing) {
+					if tr != "" {
+						finalTranslations[loc] = tr
+					}
+				}
+			}
+			if d.transRepo != nil {
+				for loc, tr := range finalTranslations {
+					if tr != "" {
+						_ = d.transRepo.SaveTranslation(ctx, msgID, loc, tr)
+					}
+				}
+			}
+		}
+
 		now := time.Now().UTC().Format(time.RFC3339)
 		charID := ""
 		if speaker != nil {
 			charID = speaker.ID
 		}
 		completed := domain.Message{
-			ID:            msgID,
-			RoomID:        rc.RoomID,
-			SenderType:    turn.SenderType,
-			SenderID:      turn.SenderID,
-			SenderName:    domain.StrPtr(turn.SenderName),
-			CharacterID:   charID,
-			Content:       fullContent,
-			SceneSnapshot: &sceneCopy,
-			StarTimestamp: sceneCopy.StarTimestamp,
-			CreatedAt:     now,
+			ID:               msgID,
+			RoomID:           rc.RoomID,
+			SenderType:       turn.SenderType,
+			SenderID:         turn.SenderID,
+			SenderName:       domain.StrPtr(turn.SenderName),
+			CharacterID:      charID,
+			SourceLocale:     domain.DefaultLocale,
+			Content:          fullContent,
+			CanonicalContent: fullContent,
+			SceneSnapshot:    &sceneCopy,
+			StarTimestamp:    sceneCopy.StarTimestamp,
+			CreatedAt:        now,
 		}
 
 		saveCtx, saveSpan := directorTracer.Start(ctx, "tidb.save_message")
@@ -1056,19 +1305,22 @@ func (d *SceneDirector) runRoundWithSpeaker(
 		}
 
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-			Type:        "message.stream.end",
-			RoomID:      rc.RoomID,
-			MessageID:   completed.ID,
-			SenderType:  completed.SenderType,
-			SenderID:    completed.SenderID,
-			SenderName:  turn.SenderName,
-			Content:     completed.Content,
-			Scene:       &sceneCopy,
-			LLM:         d.LLMStatus(),
-			LLMProvider: turnMeta.Provider,
-			LLMModel:    turnMeta.Model,
-			LLMFallback: turnMeta.FallbackUsed,
-			CreatedAt:   completed.CreatedAt,
+			Type:             "message.stream.end",
+			RoomID:           rc.RoomID,
+			MessageID:        completed.ID,
+			SenderType:       completed.SenderType,
+			SenderID:         completed.SenderID,
+			SenderName:       turn.SenderName,
+			SourceLocale:     domain.DefaultLocale,
+			Content:          completed.Content,
+			CanonicalContent: completed.Content,
+			Translations:     finalTranslations,
+			Scene:            &sceneCopy,
+			LLM:              d.LLMStatus(),
+			LLMProvider:      turnMeta.Provider,
+			LLMModel:         turnMeta.Model,
+			LLMFallback:      turnMeta.FallbackUsed,
+			CreatedAt:        completed.CreatedAt,
 		})
 
 		history = append(history, completed)
@@ -1235,4 +1487,273 @@ func reverseMessages(in []domain.Message) []domain.Message {
 		out[len(in)-1-i] = in[i]
 	}
 	return out
+}
+
+func filterNonEnglishLocales(locales []string) []string {
+	seen := make(map[string]struct{}, len(locales))
+	var out []string
+	for _, raw := range locales {
+		loc := domain.NormalizeLocale(raw)
+		if loc == domain.DefaultLocale {
+			continue
+		}
+		if _, ok := seen[loc]; ok {
+			continue
+		}
+		seen[loc] = struct{}{}
+		out = append(out, loc)
+	}
+	return out
+}
+
+func (d *SceneDirector) translateWithFallback(ctx context.Context, text, srcLocale, dstLocale string) string {
+	t := d.getTranslator()
+	if t == nil || strings.TrimSpace(text) == "" {
+		return text
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	translated, err := t.Translate(tCtx, text, srcLocale, dstLocale)
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("director.translate_failed", "src", srcLocale, "dst", dstLocale, "error", err.Error())
+		}
+		return text
+	}
+	if strings.TrimSpace(translated) == "" {
+		return text
+	}
+	return translated
+}
+
+func (d *SceneDirector) translateToLocales(
+	ctx context.Context,
+	t Translator,
+	text, srcLocale string,
+	targets []string,
+) map[string]string {
+	if t == nil || strings.TrimSpace(text) == "" || len(targets) == 0 {
+		return nil
+	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out = make(map[string]string, len(targets))
+	)
+	for _, loc := range targets {
+		norm := domain.NormalizeLocale(loc)
+		if norm == srcLocale || norm == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			tr, err := t.Translate(tCtx, text, srcLocale, target)
+			if err != nil {
+				if d.logger != nil {
+					d.logger.Warn("director.translate_target_failed", "dst", target, "error", err.Error())
+				}
+				return
+			}
+			if strings.TrimSpace(tr) != "" {
+				mu.Lock()
+				out[target] = strings.TrimSpace(tr)
+				mu.Unlock()
+			}
+		}(norm)
+	}
+	wg.Wait()
+	return out
+}
+
+func (d *SceneDirector) translateAndPersistForActiveLocales(
+	ctx context.Context,
+	roomID, messageID, canonicalText, srcLocale, originalText string,
+) map[string]string {
+	t := d.getTranslator()
+	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, roomID))
+	if len(activeNonEn) == 0 && srcLocale == domain.DefaultLocale {
+		return nil
+	}
+
+	out := make(map[string]string, len(activeNonEn))
+	var targets []string
+	for _, loc := range activeNonEn {
+		if loc == srcLocale {
+			if originalText != "" {
+				out[loc] = originalText
+			}
+			continue
+		}
+		targets = append(targets, loc)
+	}
+
+	if t != nil && len(targets) > 0 {
+		sourceForTrans := canonicalText
+		transSrcLocale := domain.DefaultLocale
+		if strings.TrimSpace(sourceForTrans) == "" {
+			sourceForTrans = originalText
+			transSrcLocale = srcLocale
+		}
+		translated := d.translateToLocales(ctx, t, sourceForTrans, transSrcLocale, targets)
+		for loc, tr := range translated {
+			out[loc] = tr
+			if d.transRepo != nil {
+				_ = d.transRepo.SaveTranslation(ctx, messageID, loc, tr)
+			}
+		}
+	}
+	return out
+}
+
+func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *domain.SceneSnapshot, activeLocales []string) {
+	if scene == nil || strings.TrimSpace(scene.Location) == "" {
+		return
+	}
+	t := d.getTranslator()
+	targets := filterNonEnglishLocales(activeLocales)
+	if len(targets) == 0 {
+		return
+	}
+	if scene.LocationTranslations == nil {
+		scene.LocationTranslations = make(map[string]string)
+	}
+	var toTranslate []string
+	for _, loc := range targets {
+		if scene.LocationTranslations[loc] != "" {
+			continue
+		}
+		if d.localeCache != nil {
+			if cached, hit, err := d.localeCache.GetTermTranslation(ctx, scene.Location, loc); err == nil && hit && cached != "" {
+				scene.LocationTranslations[loc] = cached
+				continue
+			}
+		}
+		toTranslate = append(toTranslate, loc)
+	}
+	if t == nil || len(toTranslate) == 0 {
+		return
+	}
+	translated := d.translateToLocales(ctx, t, scene.Location, "", toTranslate)
+	for loc, tr := range translated {
+		scene.LocationTranslations[loc] = tr
+		if d.localeCache != nil {
+			_ = d.localeCache.PutTermTranslation(ctx, scene.Location, loc, tr, 7*24*time.Hour)
+		}
+	}
+}
+
+// EnsureTranslationsAsync backfills missing translations for historical messages in the background
+// and pushes message.translation.ready WebSocket events once ready.
+func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Message, targetLocale string) {
+	locale := domain.NormalizeLocale(targetLocale)
+	if locale == domain.DefaultLocale || d.getTranslator() == nil || len(msgs) == 0 {
+		return
+	}
+	var pending []domain.Message
+	for _, m := range msgs {
+		if m.TranslationPending && m.ID != "" {
+			pending = append(pending, m)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	if len(pending) > 50 {
+		pending = pending[:50]
+	}
+
+	d.bgWg.Add(1)
+	go func() {
+		defer d.bgWg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		d.backfillTranslations(ctx, roomID, pending, locale)
+	}()
+}
+
+// EnsureTranslationsByIDsAsync fetches messages by ID (e.g. requested via WS after switching locale
+// while viewing Laravel Swoole hot-path results) and translates missing entries asynchronously.
+func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []string, targetLocale string) {
+	locale := domain.NormalizeLocale(targetLocale)
+	if locale == domain.DefaultLocale || d.getTranslator() == nil || d.transRepo == nil || len(msgIDs) == 0 {
+		return
+	}
+	if len(msgIDs) > 50 {
+		msgIDs = msgIDs[:50]
+	}
+	d.bgWg.Add(1)
+	go func() {
+		defer d.bgWg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		msgs, err := d.transRepo.GetMessagesByIDs(ctx, msgIDs)
+		if err != nil || len(msgs) == 0 {
+			return
+		}
+		existing, _ := d.transRepo.GetTranslations(ctx, msgIDs, locale)
+		var missing []domain.Message
+		for _, m := range msgs {
+			resolved := domain.ResolveMessageForLocale(m, locale, existing[m.ID])
+			if resolved.TranslationPending {
+				missing = append(missing, resolved)
+			}
+		}
+		if len(missing) > 0 {
+			d.backfillTranslations(ctx, roomID, missing, locale)
+		}
+	}()
+}
+
+func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string, msgs []domain.Message, locale string) {
+	t := d.getTranslator()
+	if t == nil {
+		return
+	}
+	updatedAny := false
+	for _, m := range msgs {
+		canonical := m.CanonicalContent
+		if canonical == "" {
+			canonical = m.Content
+		}
+		if strings.TrimSpace(canonical) == "" {
+			continue
+		}
+		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		tr, err := t.Translate(tCtx, canonical, domain.DefaultLocale, locale)
+		cancel()
+		if err != nil || strings.TrimSpace(tr) == "" {
+			continue
+		}
+		tr = strings.TrimSpace(tr)
+		if d.transRepo != nil {
+			_ = d.transRepo.SaveTranslation(ctx, m.ID, locale, tr)
+		}
+		updatedAny = true
+		orig := ""
+		if m.OriginalContent != nil {
+			orig = *m.OriginalContent
+		}
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:             "message.translation.ready",
+			RoomID:           roomID,
+			MessageID:        m.ID,
+			Locale:           locale,
+			SourceLocale:     m.SourceLocale,
+			Content:          tr,
+			CanonicalContent: canonical,
+			OriginalContent:  orig,
+			IsTranslated:     true,
+			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	if updatedAny {
+		if d.localeCache != nil {
+			_ = d.localeCache.InvalidateRoomLocale(ctx, roomID, locale)
+		} else if d.cache != nil {
+			_ = d.cache.InvalidateRoom(ctx, roomID)
+		}
+	}
 }

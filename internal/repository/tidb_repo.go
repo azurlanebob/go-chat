@@ -53,8 +53,8 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 	}
 
 	const q = `
-		INSERT INTO chat_messages (id, room_id, sender_type, sender_id, sender_name, character_id, content, attachment_url, scene_snapshot, star_timestamp, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chat_messages (id, room_id, sender_type, sender_id, sender_name, character_id, source_locale, content, original_content, attachment_url, scene_snapshot, star_timestamp, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	createdAt, err := time.Parse(time.RFC3339Nano, msg.CreatedAt)
 	if err != nil {
@@ -65,6 +65,10 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 	if msg.CharacterID != "" {
 		charID = msg.CharacterID
 	}
+	sourceLocale := domain.NormalizeLocale(msg.SourceLocale)
+	if msg.SourceLocale == "" {
+		sourceLocale = domain.DefaultLocale
+	}
 
 	_, err = r.db.ExecContext(ctx, q,
 		msg.ID,
@@ -73,7 +77,9 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 		msg.SenderID,
 		msg.SenderName,
 		charID,
+		sourceLocale,
 		msg.Content,
+		msg.OriginalContent,
 		msg.AttachmentURL,
 		nullableBytes(sceneJSON),
 		msg.StarTimestamp,
@@ -91,7 +97,7 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 	// Fetch limit + 1 rows using composite index (room_id, id) — strictly NO OFFSET.
 	if beforeID != "" {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ? AND id < ?
 			ORDER BY id DESC
@@ -99,7 +105,7 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 		`, roomID, beforeID, limit+1)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ?
 			ORDER BY id DESC
@@ -121,7 +127,7 @@ func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, ro
 	)
 	if maxStarTimestamp > 0 {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ? AND (star_timestamp = 0 OR star_timestamp <= ?)
 			ORDER BY id DESC
@@ -129,7 +135,7 @@ func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, ro
 		`, roomID, maxStarTimestamp, limit)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ?
 			ORDER BY id DESC
@@ -144,16 +150,101 @@ func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, ro
 	return scanMessages(rows)
 }
 
+func (r *TiDBMessageRepository) GetMessagesByIDs(ctx context.Context, messageIDs []string) ([]domain.Message, error) {
+	if len(messageIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, 0, len(messageIDs))
+	args := make([]any, 0, len(messageIDs))
+	for _, id := range messageIDs {
+		if id == "" {
+			continue
+		}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(placeholders) == 0 {
+		return nil, nil
+	}
+	q := fmt.Sprintf(`
+		SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+		FROM chat_messages
+		WHERE id IN (%s)
+	`, strings.Join(placeholders, ","))
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func (r *TiDBMessageRepository) GetTranslations(ctx context.Context, messageIDs []string, locale string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(messageIDs) == 0 {
+		return out, nil
+	}
+	normLocale := domain.NormalizeLocale(locale)
+	placeholders := make([]string, 0, len(messageIDs))
+	args := make([]any, 0, len(messageIDs)+1)
+	for _, id := range messageIDs {
+		if id == "" {
+			continue
+		}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(placeholders) == 0 {
+		return out, nil
+	}
+	args = append(args, normLocale)
+
+	q := fmt.Sprintf(`
+		SELECT message_id, translated_content
+		FROM chat_message_translations
+		WHERE message_id IN (%s) AND locale = ?
+	`, strings.Join(placeholders, ","))
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var msgID, text string
+		if err := rows.Scan(&msgID, &text); err != nil {
+			return nil, err
+		}
+		out[msgID] = text
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) SaveTranslation(ctx context.Context, messageID, locale, translatedContent string) error {
+	if messageID == "" || translatedContent == "" {
+		return nil
+	}
+	normLocale := domain.NormalizeLocale(locale)
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO chat_message_translations (message_id, locale, translated_content, created_at)
+		VALUES (?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			translated_content = VALUES(translated_content)
+	`, messageID, normLocale, translatedContent, time.Now().UTC())
+	return err
+}
+
 func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 	var result []domain.Message
 	for rows.Next() {
 		var (
-			msg        domain.Message
-			senderType string
-			senderName sql.NullString
-			attachURL  sql.NullString
-			sceneRaw   []byte
-			createdAt  time.Time
+			msg             domain.Message
+			senderType      string
+			senderName      sql.NullString
+			originalContent sql.NullString
+			attachURL       sql.NullString
+			sceneRaw        []byte
+			createdAt       time.Time
 		)
 		if err := rows.Scan(
 			&msg.ID,
@@ -162,7 +253,9 @@ func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 			&msg.SenderID,
 			&senderName,
 			&msg.CharacterID,
+			&msg.SourceLocale,
 			&msg.Content,
+			&originalContent,
 			&attachURL,
 			&sceneRaw,
 			&msg.StarTimestamp,
@@ -174,9 +267,16 @@ func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 			senderType = string(domain.SenderUser)
 		}
 		msg.SenderType = domain.SenderType(senderType)
+		if msg.SourceLocale == "" {
+			msg.SourceLocale = domain.DefaultLocale
+		}
 		if senderName.Valid {
 			v := senderName.String
 			msg.SenderName = &v
+		}
+		if originalContent.Valid && originalContent.String != "" {
+			v := originalContent.String
+			msg.OriginalContent = &v
 		}
 		if attachURL.Valid {
 			v := attachURL.String

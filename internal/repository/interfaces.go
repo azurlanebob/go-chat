@@ -13,6 +13,13 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
+// MessageTranslationRepository persists and queries per-message translations in chat_message_translations.
+type MessageTranslationRepository interface {
+	GetTranslations(ctx context.Context, messageIDs []string, locale string) (map[string]string, error)
+	SaveTranslation(ctx context.Context, messageID, locale, translatedContent string) error
+	GetMessagesByIDs(ctx context.Context, messageIDs []string) ([]domain.Message, error)
+}
+
 // CharacterKnowledgeRepository retrieves and persists a character's public appearance, identity card,
 // timeline state, per-NPC isolated knowledge, and causality-filtered room traces.
 type CharacterKnowledgeRepository interface {
@@ -39,6 +46,18 @@ type HotCache interface {
 	GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error)
 	PutLatest(ctx context.Context, roomID string, limit int, messages []domain.Message, ttl time.Duration) error
 	InvalidateRoom(ctx context.Context, roomID string) error
+}
+
+// LocaleHotCache extends HotCache with per-locale message caching, term translation cache, and active room locales.
+type LocaleHotCache interface {
+	GetLatestForLocale(ctx context.Context, roomID string, limit int, locale string) ([]domain.Message, bool, error)
+	PutLatestForLocale(ctx context.Context, roomID string, limit int, locale string, messages []domain.Message, ttl time.Duration) error
+	InvalidateRoomLocale(ctx context.Context, roomID, locale string) error
+	GetTermTranslation(ctx context.Context, term, targetLocale string) (string, bool, error)
+	PutTermTranslation(ctx context.Context, term, targetLocale, translated string, ttl time.Duration) error
+	TrackRoomLocale(ctx context.Context, roomID, connID, locale string) error
+	UntrackRoomLocale(ctx context.Context, roomID, connID string) error
+	ActiveRoomLocales(ctx context.Context, roomID string) ([]string, error)
 }
 
 // RoomStateCache caches live room scene & NPC roster snapshots in Redis Sentinel across Pods.
