@@ -237,7 +237,7 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	rc, ok := d.rooms[roomID]
 	d.mu.RUnlock()
 	if ok {
-		return rc
+		return rc.Clone()
 	}
 
 	if d.roomStateCache != nil {
@@ -245,10 +245,11 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 		cached, hit, err := d.roomStateCache.GetRoomState(ctx, roomID)
 		cancel()
 		if err == nil && hit && cached != nil {
+			cloned := cached.Clone()
 			d.mu.Lock()
-			d.rooms[roomID] = *cached
+			d.rooms[roomID] = cloned.Clone()
 			d.mu.Unlock()
-			return *cached
+			return cloned
 		}
 	}
 
@@ -340,20 +341,20 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 	}
 
 	d.mu.Lock()
-	d.rooms[roomID] = defaultRoom
+	d.rooms[roomID] = defaultRoom.Clone()
 	d.mu.Unlock()
 	if d.roomStateCache != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		_ = d.roomStateCache.PutRoomState(ctx, roomID, defaultRoom, 6*time.Hour)
+		_ = d.roomStateCache.PutRoomState(ctx, roomID, defaultRoom.Clone(), 6*time.Hour)
 		cancel()
 	}
-	return defaultRoom
+	return defaultRoom.Clone()
 }
 
 // SetRoomContext updates a room's NPCs and scene (useful for rooms with custom NPC personalities).
 func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
 	d.mu.Lock()
-	d.rooms[rc.RoomID] = rc
+	d.rooms[rc.RoomID] = rc.Clone()
 	d.mu.Unlock()
 }
 
@@ -434,7 +435,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 
 	d.mu.Lock()
-	d.rooms[roomID] = rc
+	d.rooms[roomID] = rc.Clone()
 	d.mu.Unlock()
 
 	var speaker *domain.PlayerCharacterContext
@@ -444,7 +445,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		}
 	}
 	d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
-	d.persistRoomContext(ctx, rc, nil)
+	d.persistRoomContext(ctx, rc.Clone(), nil)
 
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
@@ -617,7 +618,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if !ShouldEvaluateSceneTransition(transInput, false) && canonicalContent != content {
 		transInput = canonicalContent
 	}
-	sceneChanged, npcChanged, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated)
+	sceneChanged, npcChanged, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated)
 	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
 		if transReason != "" {
@@ -634,9 +635,9 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if timeUpdated || sceneChanged || npcChanged {
 		d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
 		d.mu.Lock()
-		d.rooms[roomID] = rc
+		d.rooms[roomID] = rc.Clone()
 		d.mu.Unlock()
-		d.persistRoomContext(ctx, rc, newlySpawned)
+		d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
 
 		updatedScene := rc.Scene
 		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
@@ -678,6 +679,8 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 		return nil, err
 	}
+	speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, timeUpdated)
+
 	userTranslations := d.translateAndPersistForActiveLocales(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
@@ -701,7 +704,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 
 	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
 
-	return d.runRoundWithSpeakerPriority(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged)
+	return d.runRoundWithSpeakerSelective(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames)
 }
 
 func (d *SceneDirector) scheduleBackgroundExtraction(
@@ -761,7 +764,12 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, chosen, cal)
-	sceneChanged, _, transReason, newlySpawned := d.evaluateNarrativeSceneTransition(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false)
+	sceneChanged, _, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransition(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false)
+	if chosenID != "keep_current" {
+		rc.MessageCountSinceTick = 0
+	} else {
+		rc.MessageCountSinceTick++
+	}
 	if sceneChanged {
 		includeNarrator = true
 		if transReason != "" {
@@ -770,7 +778,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	d.mu.Lock()
-	d.rooms[roomID] = rc
+	d.rooms[roomID] = rc.Clone()
 	d.mu.Unlock()
 
 	speaker := pending.Speaker
@@ -779,7 +787,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 			speaker = updated
 		}
 	}
-	d.persistRoomContext(ctx, rc, newlySpawned)
+	d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
 
 	if d.completer == nil {
 		d.recordSelfDisclosures(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen)
@@ -799,7 +807,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 	})
 
-	return d.runRoundWithSpeaker(ctx, rc, includeNarrator, reason, speaker)
+	return d.runRoundWithSpeakerSelective(ctx, rc, includeNarrator, reason, speaker, nil, pending.OriginalText, pending.UserMsg.Content, respondingNames)
 }
 
 func buildFuzzyTimeConfirmation(characterID, senderID, senderName, originalText, reason string, current domain.StarTime) domain.TimeAdvanceConfirmation {
@@ -1070,6 +1078,20 @@ func (d *SceneDirector) runRoundWithSpeakerPriority(
 	speaker *domain.PlayerCharacterContext,
 	priorityNPCIDs map[string]bool,
 ) ([]domain.Message, error) {
+	return d.runRoundWithSpeakerSelective(ctx, rc, includeNarrator, reason, speaker, priorityNPCIDs, "", "", nil)
+}
+
+func (d *SceneDirector) runRoundWithSpeakerSelective(
+	ctx context.Context,
+	rc domain.RoomContext,
+	includeNarrator bool,
+	reason string,
+	speaker *domain.PlayerCharacterContext,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+) ([]domain.Message, error) {
 	var asOfStarTs int64
 	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
 		asOfStarTs = speaker.CurrentStarTimestamp
@@ -1077,7 +1099,22 @@ func (d *SceneDirector) runRoundWithSpeakerPriority(
 		asOfStarTs = rc.Scene.StarTimestamp
 	}
 
-	turns := d.planTurnsWithPriority(rc, includeNarrator, priorityNPCIDs)
+	// Load short-term context filtered strictly by causality (star_timestamp <= character's current timeline)
+	var (
+		recentDesc []domain.Message
+		err        error
+	)
+	if d.knowledgeRepo != nil && asOfStarTs > 0 {
+		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 20)
+	} else {
+		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+	}
+	if err != nil {
+		return nil, err
+	}
+	history := reverseMessages(recentDesc)
+
+	turns := d.planTurnsSelective(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history)
 	for i := range turns {
 		if turns[i].SenderType == domain.SenderNarrator && speaker != nil {
 			turns[i].Speaker = speaker
@@ -1097,22 +1134,8 @@ func (d *SceneDirector) runRoundWithSpeakerPriority(
 		}
 	}
 
-	// Load short-term context filtered strictly by causality (star_timestamp <= character's current timeline)
-	var (
-		recentDesc []domain.Message
-		err        error
-	)
-	if d.knowledgeRepo != nil && asOfStarTs > 0 {
-		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 20)
-	} else {
-		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
-	}
-	if err != nil {
-		return nil, err
-	}
-	history := reverseMessages(recentDesc)
-
 	generated := make([]domain.Message, 0, len(turns))
+	cal := calendarForScene(rc.Scene)
 	translator := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
 
@@ -1340,6 +1363,9 @@ func (d *SceneDirector) runRoundWithSpeakerPriority(
 
 		history = append(history, completed)
 		generated = append(generated, completed)
+		if completed.SenderType == domain.SenderNPC {
+			speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, false)
+		}
 	}
 
 	return generated, nil
@@ -1350,7 +1376,18 @@ func (d *SceneDirector) planTurns(rc domain.RoomContext, includeNarrator bool) [
 }
 
 func (d *SceneDirector) planTurnsWithPriority(rc domain.RoomContext, includeNarrator bool, priorityNPCIDs map[string]bool) []TurnSpec {
-	prioritized := make([]domain.NPC, 0, len(rc.NPCs))
+	return d.planTurnsSelective(rc, includeNarrator, priorityNPCIDs, "", "", nil, nil)
+}
+
+func (d *SceneDirector) planTurnsSelective(
+	rc domain.RoomContext,
+	includeNarrator bool,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+	history []domain.Message,
+) []TurnSpec {
 	engaged := make([]domain.NPC, 0, len(rc.NPCs))
 	passive := make([]domain.NPC, 0, len(rc.NPCs))
 	for _, npc := range rc.NPCs {
@@ -1358,18 +1395,15 @@ func (d *SceneDirector) planTurnsWithPriority(rc domain.RoomContext, includeNarr
 			continue
 		}
 		if npc.CanRespondInRound() {
-			if priorityNPCIDs[npc.ID] {
-				prioritized = append(prioritized, npc)
-			} else {
-				engaged = append(engaged, npc)
-			}
+			engaged = append(engaged, npc)
 		} else {
 			passive = append(passive, npc)
 		}
 	}
-	orderedEngaged := append(prioritized, engaged...)
 
-	if !includeNarrator && len(orderedEngaged) == 0 {
+	selectedNPCs := d.selectEngagedNPCsForRound(engaged, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history)
+
+	if !includeNarrator && len(selectedNPCs) == 0 {
 		includeNarrator = true
 	}
 
@@ -1382,11 +1416,11 @@ func (d *SceneDirector) planTurnsWithPriority(rc domain.RoomContext, includeNarr
 			PassiveNPCs: passive,
 		})
 	}
-	for i := range orderedEngaged {
+	for i := range selectedNPCs {
 		if len(turns) >= d.maxTurnsPerRound {
 			break
 		}
-		npc := orderedEngaged[i]
+		npc := selectedNPCs[i]
 		turns = append(turns, TurnSpec{
 			SenderType: domain.SenderNPC,
 			SenderID:   npc.ID,
@@ -1395,6 +1429,233 @@ func (d *SceneDirector) planTurnsWithPriority(rc domain.RoomContext, includeNarr
 		})
 	}
 	return turns
+}
+
+func (d *SceneDirector) selectEngagedNPCsForRound(
+	engaged []domain.NPC,
+	includeNarrator bool,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+	history []domain.Message,
+) []domain.NPC {
+	if len(engaged) == 0 {
+		return nil
+	}
+
+	isGroupAddress := hasGroupAddressCue(userContent) || hasGroupAddressCue(canonicalContent)
+	targeted := make([]domain.NPC, 0, len(engaged))
+	seen := make(map[string]bool, len(engaged))
+
+	// 1. Newly spawned or newly engaged NPCs in this round always get priority
+	for _, npc := range engaged {
+		if priorityNPCIDs[npc.ID] {
+			targeted = append(targeted, npc)
+			seen[npc.ID] = true
+		}
+	}
+
+	// 2. Directly addressed NPCs in user message
+	for _, npc := range engaged {
+		if seen[npc.ID] {
+			continue
+		}
+		if isNPCAddressedInMessage(npc, userContent) || (canonicalContent != "" && canonicalContent != userContent && isNPCAddressedInMessage(npc, canonicalContent)) {
+			targeted = append(targeted, npc)
+			seen[npc.ID] = true
+		}
+	}
+
+	if len(targeted) > 0 && !isGroupAddress {
+		return targeted
+	}
+
+	// 3. Group address ("各位", "大家", "everyone"): allow up to 2 NPCs
+	if isGroupAddress {
+		out := append([]domain.NPC(nil), targeted...)
+		capCount := d.maxTurnsPerRound
+		if capCount > 2 {
+			capCount = 2
+		}
+		if capCount < len(out) {
+			capCount = len(out)
+		}
+		for _, npc := range engaged {
+			if len(out) >= capCount {
+				break
+			}
+			if seen[npc.ID] {
+				continue
+			}
+			out = append(out, npc)
+			seen[npc.ID] = true
+		}
+		return out
+	}
+
+	// 4. LLM-selected speakers (0 to 2) when no specific target was matched
+	if len(llmRespondingNames) > 0 {
+		var out []domain.NPC
+		for _, npc := range engaged {
+			if isNPCNameInList(npc.Name, llmRespondingNames) {
+				out = append(out, npc)
+				if len(out) >= 2 {
+					return out
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	// 5. Major scene/time transition with no single target: allow up to 2 NPCs to react
+	if includeNarrator && len(llmRespondingNames) == 0 {
+		capCount := d.maxTurnsPerRound
+		if capCount > 2 {
+			capCount = 2
+		}
+		if len(engaged) <= capCount {
+			return engaged
+		}
+		return engaged[:capCount]
+	}
+
+	// 6. General unaddressed remark: don't force all NPCs to reply; pick 1 rotating NPC
+	lastNPCID := ""
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].SenderType == domain.SenderNPC && history[i].SenderID != "" {
+			lastNPCID = history[i].SenderID
+			break
+		}
+	}
+	if lastNPCID != "" {
+		for _, npc := range engaged {
+			if npc.ID != lastNPCID {
+				return []domain.NPC{npc}
+			}
+		}
+	}
+	return []domain.NPC{engaged[0]}
+}
+
+func hasGroupAddressCue(content string) bool {
+	lower := strings.ToLower(strings.TrimSpace(content))
+	if lower == "" {
+		return false
+	}
+	for _, cue := range []string{"各位", "大家", "你們", "諸位", "所有人", "everyone", "everybody", "all of you", "皆さん", "みなさん"} {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNPCAddressedInMessage(npc domain.NPC, content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, strings.ToLower(npc.Name)) {
+		return true
+	}
+	if short := shortNPCAlias(npc.Name); short != "" && strings.Contains(lower, strings.ToLower(short)) {
+		return true
+	}
+	if idx := strings.Index(npc.Name, "・"); idx > 0 {
+		prefix := strings.TrimSpace(npc.Name[:idx])
+		if prefix != "" && strings.Contains(lower, strings.ToLower(prefix)) {
+			return true
+		}
+	}
+	if npc.RPGClass != "" && strings.Contains(lower, strings.ToLower(npc.RPGClass)) {
+		return true
+	}
+	if npc.ID == "npc-innkeeper" && (strings.Contains(lower, "老闆娘") || strings.Contains(lower, "innkeeper") || strings.Contains(lower, "女将")) {
+		return true
+	}
+	if npc.ID == "npc-knight" && (strings.Contains(lower, "劍士") || strings.Contains(lower, "swordsman") || strings.Contains(lower, "knight")) &&
+		!strings.Contains(lower, "女精靈") && !strings.Contains(lower, "精靈") {
+		return true
+	}
+	return false
+}
+
+const autoTickMessageInterval = 6
+
+func (d *SceneDirector) incrementConversationTick(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	cal domain.CalendarConfig,
+	skipAdvance bool,
+) (*domain.PlayerCharacterContext, bool) {
+	if rc == nil {
+		return speaker, false
+	}
+	if skipAdvance {
+		rc.MessageCountSinceTick = 0
+		snapshot := rc.Clone()
+		d.mu.Lock()
+		d.rooms[rc.RoomID] = snapshot
+		d.mu.Unlock()
+		if d.roomStateCache != nil {
+			_ = d.roomStateCache.PutRoomState(ctx, rc.RoomID, snapshot.Clone(), 6*time.Hour)
+		}
+		return speaker, false
+	}
+
+	rc.MessageCountSinceTick++
+	if rc.MessageCountSinceTick < autoTickMessageInterval {
+		snapshot := rc.Clone()
+		d.mu.Lock()
+		d.rooms[rc.RoomID] = snapshot
+		d.mu.Unlock()
+		if d.roomStateCache != nil {
+			_ = d.roomStateCache.PutRoomState(ctx, rc.RoomID, snapshot.Clone(), 6*time.Hour)
+		}
+		return speaker, false
+	}
+
+	rc.MessageCountSinceTick -= autoTickMessageInterval
+	base := domain.DefaultStarTime()
+	if rc.Scene.StarTime != nil {
+		base = rc.Scene.StarTime.Normalize()
+	}
+	nextST := base.Advance(0, 0, 0, 1)
+	domain.SyncSceneCalendar(&rc.Scene, nextST, cal)
+
+	charID := ""
+	if speaker != nil && speaker.ID != "" {
+		charID = speaker.ID
+		if d.knowledgeRepo != nil {
+			if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, speaker.ID, nextST); err == nil && updated != nil {
+				speaker = updated
+			}
+		}
+	}
+
+	snapshot := rc.Clone()
+	d.mu.Lock()
+	d.rooms[rc.RoomID] = snapshot
+	d.mu.Unlock()
+	d.persistRoomContext(ctx, snapshot.Clone(), nil)
+
+	sceneCopy := rc.Scene
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:             "scene.updated",
+		RoomID:           rc.RoomID,
+		CharacterID:      charID,
+		Scene:            &sceneCopy,
+		NPCs:             rc.ActiveNPCs(),
+		LocationHistory:  append([]string(nil), rc.LocationHistory...),
+		TransitionReason: "對話自然推進 1 分鐘",
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+	})
+	return speaker, true
 }
 
 func engagedNPCIDSet(rc domain.RoomContext) map[string]bool {
@@ -1424,9 +1685,9 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 	canonicalContent string,
 	cal domain.CalendarConfig,
 	advanceClock bool,
-) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC) {
+) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
 	if rc == nil {
-		return false, false, "", nil
+		return false, false, "", nil, nil
 	}
 
 	hasPassive := false
@@ -1437,29 +1698,31 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		}
 	}
 
-	if !ShouldEvaluateSceneTransition(content, hasPassive) {
-		return false, false, "", nil
-	}
-
-	// Room-level debounce cooldown protects free LLM quotas from rapid back-to-back transitions
-	d.mu.RLock()
-	lastAt := d.lastAutoTransition[rc.RoomID]
-	cooldown := d.transitionCooldown
-	timeout := d.transitionTimeout
-	d.mu.RUnlock()
-
-	inCooldown := cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown
-	if inCooldown {
-		if markEngagedNPCs(rc, content, nil) {
-			return false, true, "", nil
-		}
-		return false, false, "", nil
-	}
-
 	heuristicNPCFallback := func() *SceneTransitionDelta {
 		h := DetectSceneTransitionHeuristic(content, *rc)
 		if len(h.SpawnedNPCs) == 0 && canonicalContent != "" && canonicalContent != content {
 			h = DetectSceneTransitionHeuristic(canonicalContent, *rc)
+		}
+		if len(h.SpawnedNPCs) == 0 && isWaitingForReplyMessage(content) {
+			if recent, err := d.repo.FetchCursorPage(ctx, rc.RoomID, "", 6); err == nil {
+				for _, m := range recent {
+					if m.SenderType != domain.SenderUser {
+						continue
+					}
+					probeText := m.Content
+					if m.OriginalContent != nil && *m.OriginalContent != "" {
+						probeText = *m.OriginalContent
+					}
+					prev := DetectSceneTransitionHeuristic(probeText, *rc)
+					if len(prev.SpawnedNPCs) > 0 {
+						h.SpawnedNPCs = prev.SpawnedNPCs
+						for _, sp := range prev.SpawnedNPCs {
+							h.EngagedNPCNames = append(h.EngagedNPCNames, sp.Name)
+						}
+						break
+					}
+				}
+			}
 		}
 		if len(h.SpawnedNPCs) == 0 && len(h.EngagedNPCNames) == 0 {
 			return nil
@@ -1472,6 +1735,35 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		h.Atmosphere = ""
 		h.Reason = ""
 		return h
+	}
+
+	if !ShouldEvaluateSceneTransition(content, hasPassive) {
+		if isWaitingForReplyMessage(content) {
+			if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
+				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock)
+				return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
+			}
+		}
+		return false, false, "", nil, nil
+	}
+
+	// Room-level debounce cooldown protects free LLM quotas from rapid back-to-back transitions
+	d.mu.RLock()
+	lastAt := d.lastAutoTransition[rc.RoomID]
+	cooldown := d.transitionCooldown
+	timeout := d.transitionTimeout
+	d.mu.RUnlock()
+
+	inCooldown := cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown
+	if inCooldown {
+		if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
+			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock)
+			return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
+		}
+		if markEngagedNPCs(rc, content, nil) {
+			return false, true, "", nil, nil
+		}
+		return false, false, "", nil, nil
 	}
 
 	var delta *SceneTransitionDelta
@@ -1505,9 +1797,9 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 				delta = fb
 			} else {
 				if markEngagedNPCs(rc, content, nil) {
-					return false, true, "", nil
+					return false, true, "", nil, nil
 				}
-				return false, false, "", nil
+				return false, false, "", nil, nil
 			}
 		} else {
 			parsed, err := ParseSceneTransitionDelta(rawJSON)
@@ -1519,12 +1811,19 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 					delta = fb
 				} else {
 					if markEngagedNPCs(rc, content, nil) {
-						return false, true, "", nil
+						return false, true, "", nil, nil
 					}
-					return false, false, "", nil
+					return false, false, "", nil, nil
 				}
 			} else {
 				delta = parsed
+				// Safety net: if LLM omitted spawned_npcs despite explicit player address to a new NPC, recover via heuristic.
+				if len(delta.SpawnedNPCs) == 0 {
+					if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
+						delta.SpawnedNPCs = fb.SpawnedNPCs
+						delta.EngagedNPCNames = append(delta.EngagedNPCNames, fb.EngagedNPCNames...)
+					}
+				}
 			}
 		}
 	}
@@ -1536,7 +1835,20 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		d.mu.Unlock()
 		reason = fallbackStr(delta.Reason, "場景環境隨劇情變化")
 	}
-	return sceneChanged, npcChanged, reason, newlySpawned
+	return sceneChanged, npcChanged, reason, newlySpawned, delta.RespondingNPCNames
+}
+
+func isWaitingForReplyMessage(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	for _, kw := range []string{"等待", "等等", "等她", "等他", "回復", "回覆", "回應", "不放棄"} {
+		if strings.Contains(trimmed, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomContext, newlySpawned []domain.NPC) {

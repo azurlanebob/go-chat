@@ -287,19 +287,14 @@ func (m *MemoryCacheAndBroker) GetRoomState(_ context.Context, roomID string) (*
 	if !ok {
 		return nil, false, nil
 	}
-	copied := rc
-	copied.NPCs = append([]domain.NPC(nil), rc.NPCs...)
-	copied.LocationHistory = append([]string(nil), rc.LocationHistory...)
+	copied := rc.Clone()
 	return &copied, true, nil
 }
 
 func (m *MemoryCacheAndBroker) PutRoomState(_ context.Context, roomID string, rc domain.RoomContext, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	copied := rc
-	copied.NPCs = append([]domain.NPC(nil), rc.NPCs...)
-	copied.LocationHistory = append([]string(nil), rc.LocationHistory...)
-	m.roomStates[roomID] = copied
+	m.roomStates[roomID] = rc.Clone()
 	return nil
 }
 

@@ -23,14 +23,15 @@ type SpawnedNPCSpec struct {
 }
 
 type SceneTransitionDelta struct {
-	IsTransition    bool             `json:"is_transition"`
-	Reason          string           `json:"reason"`
-	Location        string           `json:"location"`
-	Weather         string           `json:"weather"`
-	TimeOfDay       string           `json:"time_of_day"`
-	Atmosphere      string           `json:"atmosphere"`
-	EngagedNPCNames []string         `json:"engaged_npc_names"`
-	SpawnedNPCs     []SpawnedNPCSpec `json:"spawned_npcs"`
+	IsTransition       bool             `json:"is_transition"`
+	Reason             string           `json:"reason"`
+	Location           string           `json:"location"`
+	Weather            string           `json:"weather"`
+	TimeOfDay          string           `json:"time_of_day"`
+	Atmosphere         string           `json:"atmosphere"`
+	EngagedNPCNames    []string         `json:"engaged_npc_names"`
+	RespondingNPCNames []string         `json:"responding_npc_names"`
+	SpawnedNPCs        []SpawnedNPCSpec `json:"spawned_npcs"`
 }
 
 var (
@@ -44,7 +45,8 @@ var (
 		"營火", "火光", "氣氛", "氛圍", "寂靜", "陰森", "騷動",
 		"注意到", "看見", "看到", "看了看", "周圍", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
 		"角落", "有一桌", "有一個", "有一位", "有一名", "女精靈", "男精靈", "精靈", "矮人",
-		"打招呼", "打聲招呼", "搭話", "等待回應", "吟遊詩人", "鐵匠", "商人", "守衛", "衛兵", "法師", "牧師", "盜賊",
+		"打招呼", "打聲招呼", "搭話", "等待回應", "哈囉", "嗨", "你好", "您好", "說話", "聊聊", "談談",
+		"吟遊詩人", "鐵匠", "商人", "守衛", "衛兵", "法師", "牧師", "盜賊",
 		"leave", "walk into", "step into", "enter", "head to", "arrive", "return to",
 		"walked over", "went to", "approached", "looked around", "spotted", "noticed", "saw",
 		"there is", "there are", "corner", "table", "sitting", "drinking", "dining",
@@ -66,6 +68,7 @@ var (
 		"走吧", "出發吧", "動身吧", "推開", "起身離開", "走進", "踏入", "踏進", "抵達", "來到", "回到",
 		"看了看", "注意到", "看見", "看到", "遇見", "遇到", "發現", "有一桌", "有一個", "有一位", "有一名",
 		"去了", "走過去", "走向", "打招呼", "打聲招呼", "搭話",
+		"哈囉", "嗨", "你好", "您好", "說話", "聊聊", "談談", "女精靈", "男精靈",
 		"looked around", "spotted", "noticed", "walked over", "approached", "greet", "say hello",
 	}
 
@@ -78,8 +81,8 @@ var (
 	reMoveToLocation = regexp.MustCompile(`(?:走進|踏入|踏進|進入|進到|來到|抵達|到達|回到|返回|前往|走上|走到)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,18})[」』"']?`)
 	reLeaveLocation  = regexp.MustCompile(`(?:離開|走出)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,14})[」』"']?`)
 	reNoticeNPC      = regexp.MustCompile(`(?:注意到|看見|看到|遇見|遇到|發現)(?:了)?(?:有)?(?:幾位|一群|一位|一名|一個|兩位)?([\p{Han}]{2,12})`)
-	reAddressNPC     = regexp.MustCompile(`(?:對|向|跟|與|和|朝|請|問|給|去了)(?:那位|那個|角落的|吧台旁的|一位|一名)?(女精靈|男精靈|年輕的?農夫|精靈|矮人|獸人|龍裔|吟遊詩人|神秘旅人|鐵匠|商人|守衛|衛兵)`)
-	reAddressNPCEng  = regexp.MustCompile(`(?i)\b(?:greet|hello|talk to|speak to|approach(?:ed)?|noticed|saw|spotted)\s+(?:the\s+|a\s+)?(female elf|male elf|elf|dwarf|orc|dragonborn|bard|blacksmith|merchant|guard|stranger)\b`)
+	reAddressNPC     = regexp.MustCompile(`(?:對|向|跟|與|和|朝|請|問|給|去了|哈囉[,，\s]*|嗨[,，\s]*|嘿[,，\s]*|你好[,，\s]*|您好[,，\s]*|喂[,，\s]*|找)(?:那位|那個|角落的|吧台旁的|一位|一名)?(女精靈|男精靈|年輕的?農夫|精靈|矮人|獸人|龍裔|吟遊詩人|神秘旅人|鐵匠|商人|守衛|衛兵)`)
+	reAddressNPCEng  = regexp.MustCompile(`(?i)\b(?:greet|hello|hi|hey|talk to|speak to|approach(?:ed)?|noticed|saw|spotted)\s+(?:the\s+|a\s+)?(female elf|male elf|elf|dwarf|orc|dragonborn|bard|blacksmith|merchant|guard|stranger)\b`)
 )
 
 // IsSpeculativeOrHearsay reports whether text is purely hypothetical, hearsay, or an unconfirmed proposal.
@@ -166,8 +169,9 @@ func BuildSceneTransitionPrompts(
    - **複數群體描述預設建立 1 位代表性 NPC**（例如「幾位年輕的農夫」或「一群矮人」➔ 只建 1 位代表 NPC，並在 persona_prompt 註記其與同伴一同活動），唯有玩家明確分別描寫不同個體（例如同時單獨描寫「角落的女精靈」與「那桌矮人」）時才各自建檔。
    - 必須嚴格遵守中世紀劍與魔法世界觀（拒絕現代科技、科幻詞彙），且不可預先填入玩家秘密姓名、年齡或隱藏能力。
    - 若名單中已有相同或可對應的既有 NPC，不可重複建立。
-5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動（例如「去了女精靈。小姐一個人嗎？這杯熱紅茶請你喝」或「我對女精靈打聲招呼並等待他的回應」），請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人（如向老闆娘）打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
-6. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
+5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動（例如「去了女精靈。小姐一個人嗎？這杯熱紅茶請你喝」或「我對女精靈打聲招呼並等待他的回應」或「哈囉女精靈，妳能跟我說話嗎？」），請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人（如向老闆娘）打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
+6. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！若玩家只對特定對象說話（例如只跟女精靈或只跟老闆娘說話），只需填入該對象；若玩家一般發言，依語境挑 0 到 1 位最合適的 NPC 回應即可；若純屬旁白觀察且無 NPC 須插話，可留空 []。
+7. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
 {
   "is_transition": false,
   "reason": "簡短敘事轉場說明（繁體中文，不含工程術語）",
@@ -176,6 +180,7 @@ func BuildSceneTransitionPrompts(
   "time_of_day": "",
   "atmosphere": "",
   "engaged_npc_names": [],
+  "responding_npc_names": [],
   "spawned_npcs": [
     {
       "name": "稱呼（例：年輕的農夫）",
@@ -252,6 +257,12 @@ func ParseSceneTransitionDelta(raw string) (*SceneTransitionDelta, error) {
 	delta.TimeOfDay = normalizeTransitionTimeOfDay(delta.TimeOfDay)
 	delta.Atmosphere = strings.TrimSpace(delta.Atmosphere)
 	delta.Reason = strings.TrimSpace(delta.Reason)
+	for i := range delta.EngagedNPCNames {
+		delta.EngagedNPCNames[i] = strings.TrimSpace(delta.EngagedNPCNames[i])
+	}
+	for i := range delta.RespondingNPCNames {
+		delta.RespondingNPCNames[i] = strings.TrimSpace(delta.RespondingNPCNames[i])
+	}
 	return &delta, nil
 }
 
@@ -718,9 +729,9 @@ func isMereObservationOnly(content string) bool {
 func hasDialogueAddressCue(content string) bool {
 	lower := strings.ToLower(content)
 	for _, cue := range []string{
-		"你好", "請問", "向", "對", "問", "搭話", "打招呼", "打聲招呼", "交談", "說話",
+		"你好", "您好", "哈囉", "嗨", "嘿", "喂", "請問", "向", "對", "問", "搭話", "打招呼", "打聲招呼", "交談", "說話", "聊聊", "談談",
 		"請你", "請喝", "去了", "走過去", "走向", "遞", "小姐", "先生", "閣下",
-		"「", "『", "？", "?", "hello", "greet", "excuse me", "ask", "offer", "approached", "walked over", "talk to", "speak to",
+		"「", "『", "？", "?", "hello", "hi", "hey", "greet", "excuse me", "ask", "offer", "approached", "walked over", "talk to", "speak to",
 	} {
 		if strings.Contains(lower, cue) {
 			return true
@@ -807,9 +818,20 @@ func normalizeEnglishNPCRole(raw string) string {
 	}
 }
 
+func npcGenderMismatch(a, b string) bool {
+	aFemale := strings.Contains(a, "女")
+	aMale := strings.Contains(a, "男")
+	bFemale := strings.Contains(b, "女")
+	bMale := strings.Contains(b, "男")
+	return (aFemale && bMale) || (aMale && bFemale)
+}
+
 func hasMatchingRoleInNPCs(npcs []domain.NPC, spec SpawnedNPCSpec) bool {
 	for _, n := range npcs {
 		if !n.IsPresentInScene() {
+			continue
+		}
+		if npcGenderMismatch(n.Name, spec.Name) {
 			continue
 		}
 		if strings.Contains(n.Name, spec.Name) || strings.Contains(spec.Name, shortNPCAlias(n.Name)) {
@@ -846,7 +868,7 @@ func isDirectlyAddressingNPC(content, name string, spec SpawnedNPCSpec) bool {
 		if t == "" {
 			continue
 		}
-		for _, prefix := range []string{"對", "向", "跟", "與", "和", "朝", "去了", "走過去", "走向", "請"} {
+		for _, prefix := range []string{"對", "向", "跟", "與", "和", "朝", "去了", "走過去", "走向", "請", "哈囉", "嗨", "嘿", "你好", "您好", "喂"} {
 			if strings.Contains(trimmed, prefix+t) ||
 				strings.Contains(trimmed, prefix+"那位"+t) ||
 				strings.Contains(trimmed, prefix+"那個"+t) ||
