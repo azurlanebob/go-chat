@@ -1320,6 +1320,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		translateStreaming := translator != nil && len(activeNonEn) > 0
 		var splitter *SentenceSplitter
 		translatedBuf := make(map[string]*strings.Builder, len(activeNonEn))
+		droppedSentence := make(map[string]bool, len(activeNonEn))
 		if translateStreaming {
 			splitter = &SentenceSplitter{}
 			for _, loc := range activeNonEn {
@@ -1355,6 +1356,11 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			if translateStreaming && splitter != nil {
 				for _, sentence := range splitter.Push(chunk) {
 					sentMap := d.translateToLocales(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn)
+					for _, loc := range activeNonEn {
+						if strings.TrimSpace(sentMap[loc]) == "" {
+							droppedSentence[loc] = true
+						}
+					}
 					if len(sentMap) > 0 {
 						for loc, tr := range sentMap {
 							if b := translatedBuf[loc]; b != nil && tr != "" {
@@ -1402,6 +1408,11 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		if translateStreaming && splitter != nil {
 			for _, sentence := range splitter.Flush() {
 				sentMap := d.translateToLocales(ctx, translator, sentence, domain.DefaultLocale, activeNonEn)
+				for _, loc := range activeNonEn {
+					if strings.TrimSpace(sentMap[loc]) == "" {
+						droppedSentence[loc] = true
+					}
+				}
 				if len(sentMap) > 0 {
 					for loc, tr := range sentMap {
 						if b := translatedBuf[loc]; b != nil && tr != "" {
@@ -1431,7 +1442,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		if translateStreaming {
 			var missing []string
 			for _, loc := range activeNonEn {
-				if b := translatedBuf[loc]; b != nil && strings.TrimSpace(b.String()) != "" {
+				if b := translatedBuf[loc]; b != nil && !droppedSentence[loc] && strings.TrimSpace(b.String()) != "" {
 					finalTranslations[loc] = strings.TrimSpace(b.String())
 				} else {
 					missing = append(missing, loc)
@@ -1660,6 +1671,13 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 		}
 	}
 
+	if len(targeted) > 1 && !isGroupAddress {
+		filtered := filterOutNegatedNPCs(targeted, userContent, canonicalContent)
+		if len(filtered) > 0 {
+			targeted = filtered
+		}
+	}
+
 	if len(targeted) > 0 && !isGroupAddress {
 		return targeted
 	}
@@ -1715,7 +1733,8 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 		return engaged[:capCount]
 	}
 
-	// 6. General unaddressed remark: don't force all NPCs to reply; pick 1 rotating NPC
+	// 6. General unaddressed follow-up: stay with the NPC currently conversing with the player
+	// so multi-turn 1-on-1 dialogue flows naturally instead of forcing random bystanders to interrupt.
 	lastNPCID := ""
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].SenderType == domain.SenderNPC && history[i].SenderID != "" {
@@ -1725,12 +1744,61 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 	}
 	if lastNPCID != "" {
 		for _, npc := range engaged {
-			if npc.ID != lastNPCID {
+			if npc.ID == lastNPCID {
 				return []domain.NPC{npc}
 			}
 		}
 	}
 	return []domain.NPC{engaged[0]}
+}
+
+func filterOutNegatedNPCs(targeted []domain.NPC, userContent, canonicalContent string) []domain.NPC {
+	var kept []domain.NPC
+	for _, npc := range targeted {
+		if isNPCNegatedInMessage(npc, userContent) || (canonicalContent != "" && isNPCNegatedInMessage(npc, canonicalContent)) {
+			continue
+		}
+		kept = append(kept, npc)
+	}
+	return kept
+}
+
+func isNPCNegatedInMessage(npc domain.NPC, content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	// Split on clause boundaries so "不是問你，流浪劍士，我在問精靈" only negates the clause containing 流浪劍士
+	clauses := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '。' || r == '！' || r == '？' || r == '!' || r == '?' || r == ';' || r == '；' || r == '\n'
+	})
+	negMarkers := []string{
+		"不是問你", "不是在問你", "沒問你", "不是跟你說", "不是叫你", "別插嘴", "不要插嘴",
+		"not asking you", "wasn't asking you", "didn't ask you", "not talking to you",
+	}
+	for _, clause := range clauses {
+		// Further split around positive redirection ("我在問" / "I am asking" / "I'm asking")
+		posSplit := clause
+		lowerClause := strings.ToLower(clause)
+		for _, redir := range []string{"我在問", "我問的是", "i am asking", "i'm asking", "i was asking"} {
+			if idx := strings.Index(lowerClause, redir); idx > 0 {
+				posSplit = clause[:idx]
+				break
+			}
+		}
+		lowerNeg := strings.ToLower(posSplit)
+		hasNeg := false
+		for _, m := range negMarkers {
+			if strings.Contains(lowerNeg, m) {
+				hasNeg = true
+				break
+			}
+		}
+		if hasNeg && isNPCAddressedInMessage(npc, posSplit) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasGroupAddressCue(content string) bool {

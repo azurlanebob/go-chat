@@ -2,7 +2,9 @@ package director_test
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,13 +140,13 @@ func TestSelectiveNPCTurnsAvoidForcedChorus(t *testing.T) {
 		t.Fatalf("expected only npc-innkeeper to reply when directly addressed, got %+v", msgs1)
 	}
 
-	// Unaddressed general chat -> only 1 NPC replies (rotates away from npc-innkeeper to npc-knight)
+	// Unaddressed follow-up -> stays with npc-innkeeper (continues 1-on-1 conversation instead of interrupting)
 	msgs2, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "今天的天氣真冷啊。")
 	if err != nil {
 		t.Fatalf("round 2 failed: %v", err)
 	}
-	if len(msgs2) != 1 || msgs2[0].SenderID != "npc-knight" {
-		t.Fatalf("expected single rotating npc-knight reply on general remark, got %+v", msgs2)
+	if len(msgs2) != 1 || msgs2[0].SenderID != "npc-innkeeper" {
+		t.Fatalf("expected follow-up to continue with npc-innkeeper, got %+v", msgs2)
 	}
 }
 
@@ -238,16 +240,37 @@ func TestAddressingElfByChineseAndEnglishRoutesToElfNotHalfElfOrInnkeeper(t *tes
 		t.Fatalf("expected both npc-innkeeper and npc-dyn-elf, got %+v", seen)
 	}
 
-	// Case 4: Word-boundary guard — "myself" must NOT falsely match "elf"
+	// Case 4: Word-boundary guard — after talking to innkeeper, "myself" must NOT falsely switch to elf
+	if _, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "老闆娘，給我一杯水。"); err != nil {
+		t.Fatalf("setup innkeeper round failed: %v", err)
+	}
 	msgs4, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "I will handle this myself tonight.")
 	if err != nil {
 		t.Fatalf("round 4 failed: %v", err)
 	}
-	if len(msgs4) != 1 {
-		t.Fatalf("expected 1 rotating reply, got %d", len(msgs4))
+	if len(msgs4) != 1 || msgs4[0].SenderID != "npc-innkeeper" {
+		t.Fatalf("word 'myself' must not falsely address elf; expected continuation with npc-innkeeper, got %+v", msgs4)
 	}
-	if msgs4[0].SenderID == "npc-dyn-elf" {
-		t.Fatalf("word 'myself' should not falsely address elf; last speaker was elf/innkeeper, got %s", msgs4[0].SenderID)
+
+	// Case 5: Unaddressed follow-up after talking to elf stays with elf ("所以是魔法了？")
+	if _, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "精靈，你的武器是什麼？"); err != nil {
+		t.Fatalf("setup elf round failed: %v", err)
+	}
+	msgs5, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "所以是魔法了？")
+	if err != nil {
+		t.Fatalf("round 5 failed: %v", err)
+	}
+	if len(msgs5) != 1 || msgs5[0].SenderID != "npc-dyn-elf" {
+		t.Fatalf("expected follow-up '所以是魔法了？' to continue with npc-dyn-elf, got %+v", msgs5)
+	}
+
+	// Case 6: Negated addressing ("不是問你，流浪劍士，我在問精靈") excludes 流浪劍士 and routes strictly to 精靈
+	msgs6, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "不是問你，流浪劍士，我在問精靈")
+	if err != nil {
+		t.Fatalf("round 6 failed: %v", err)
+	}
+	if len(msgs6) != 1 || msgs6[0].SenderID != "npc-dyn-elf" {
+		t.Fatalf("expected negated addressing to exclude knight and route strictly to npc-dyn-elf, got %+v", msgs6)
 	}
 }
 
@@ -322,5 +345,75 @@ func TestBuildSystemPromptIncludesFocusedStoryPacingRules(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "Directly answer the latest question or invitation") {
 		t.Fatalf("expected English direct-answer pacing constraint in system prompt")
+	}
+}
+
+type flakyFirstSentenceTranslator struct {
+	mu          sync.Mutex
+	failedFirst bool
+}
+
+func (f *flakyFirstSentenceTranslator) Translate(_ context.Context, text, _, dst string) (string, error) {
+	if dst == "en" {
+		return "Innkeeper, what do you think?", nil
+	}
+	f.mu.Lock()
+	if !f.failedFirst && strings.Contains(text, "focus lies with the elf") && !strings.Contains(text, "true worth") {
+		f.failedFirst = true
+		f.mu.Unlock()
+		return "", errors.New("simulated sentence timeout")
+	}
+	f.mu.Unlock()
+	if strings.Contains(text, "focus lies with the elf") && strings.Contains(text, "true worth") {
+		return "我看得出你的注意力在精靈身上，但要小心。評估一個人的真正價值不僅僅是看其能力。", nil
+	}
+	return "評估一個人的真正價值不僅僅是看其能力。", nil
+}
+
+func TestPartialStreamingTranslationDropReTranslatesFullMessage(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	roomID := "tavern-partial-trans"
+
+	d := director.NewSceneDirector(repo, mem, mem, &scriptedTurnStreamer{
+		replies: map[string]string{
+			"npc-innkeeper": "I see your focus lies with the elf, but be cautious. Assessing one's true worth goes beyond abilities alone.",
+		},
+	}, 3, nil)
+	d.SetTranslator(&flakyFirstSentenceTranslator{})
+	d.RegisterConnectionLocale(context.Background(), roomID, "client-1", "zh-TW")
+
+	ch, unsub, err := mem.Subscribe(context.Background(), roomID)
+	if err != nil {
+		t.Fatalf("subscribe failed: %v", err)
+	}
+	defer unsub()
+
+	msgs, err := d.HandleUserMessage(context.Background(), roomID, "u1", "Meg", "老闆娘，你覺得呢？")
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+
+	var endTranslation string
+	for len(ch) > 0 {
+		evt := <-ch
+		if evt.Type == "message.stream.end" && evt.MessageID == msgs[0].ID {
+			endTranslation = evt.Translations["zh-TW"]
+		}
+	}
+	expectedFull := "我看得出你的注意力在精靈身上，但要小心。評估一個人的真正價值不僅僅是看其能力。"
+	if endTranslation != expectedFull {
+		t.Fatalf("expected full re-translated zh-TW on stream.end, got %q", endTranslation)
+	}
+
+	saved, err := repo.GetTranslations(context.Background(), []string{msgs[0].ID}, "zh-TW")
+	if err != nil {
+		t.Fatalf("GetTranslations failed: %v", err)
+	}
+	if saved[msgs[0].ID] != expectedFull {
+		t.Fatalf("expected persisted full zh-TW translation (no dropped first sentence), got %q", saved[msgs[0].ID])
 	}
 }
