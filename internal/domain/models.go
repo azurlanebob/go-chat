@@ -27,10 +27,19 @@ const (
 )
 
 type SceneSnapshot struct {
-	Location   string `json:"location,omitempty"`
-	Weather    string `json:"weather,omitempty"`
-	TimeOfDay  string `json:"time_of_day,omitempty"`
-	Atmosphere string `json:"atmosphere,omitempty"`
+	Location           string    `json:"location,omitempty"`
+	Weather            string    `json:"weather,omitempty"`
+	TimeOfDay          string    `json:"time_of_day,omitempty"`
+	Atmosphere         string    `json:"atmosphere,omitempty"`
+	StarTime           *StarTime `json:"star_time,omitempty"`
+	StarTimestamp      int64     `json:"star_timestamp,omitempty"`
+	Season             string    `json:"season,omitempty"`
+	RegionID           string    `json:"region_id,omitempty"`
+	RegionName         string    `json:"region_name,omitempty"`
+	CalendarID         string    `json:"calendar_id,omitempty"`
+	CalendarName       string    `json:"calendar_name,omitempty"`
+	CalendarYearOffset int       `json:"calendar_year_offset,omitempty"`
+	LocalYear          int       `json:"local_year,omitempty"`
 }
 
 type Message struct {
@@ -39,9 +48,11 @@ type Message struct {
 	SenderType    SenderType     `json:"sender_type"`
 	SenderID      string         `json:"sender_id"`
 	SenderName    *string        `json:"sender_name"`
+	CharacterID   string         `json:"character_id,omitempty"`
 	Content       string         `json:"content"`
 	AttachmentURL *string        `json:"attachment_url"`
 	SceneSnapshot *SceneSnapshot `json:"scene_snapshot"`
+	StarTimestamp int64          `json:"star_timestamp,omitempty"`
 	CreatedAt     string         `json:"created_at"`
 }
 
@@ -98,13 +109,14 @@ type NPC struct {
 
 // CardEntry represents an append-only, timestamped identity or equipment entry.
 type CardEntry struct {
-	Value      string `json:"value"`
-	Status     string `json:"status"`
-	RecordedAt string `json:"recorded_at,omitempty"`
-	Note       string `json:"note,omitempty"`
+	Value            string    `json:"value"`
+	Status           string    `json:"status"`
+	RecordedAt       string    `json:"recorded_at,omitempty"`
+	RecordedStarTime *StarTime `json:"recorded_star_time,omitempty"`
+	Note             string    `json:"note,omitempty"`
 }
 
-// UnmarshalJSON supports both legacy BOB-5 plain string tags and structured BOB-6 CardEntry objects.
+// UnmarshalJSON supports both legacy BOB-5 plain string tags and structured BOB-6/BOB-9 CardEntry objects.
 func (e *CardEntry) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) > 0 && trimmed[0] == '"' {
@@ -118,10 +130,11 @@ func (e *CardEntry) UnmarshalJSON(data []byte) error {
 	}
 
 	type rawEntry struct {
-		Value      string `json:"value"`
-		Status     string `json:"status"`
-		RecordedAt string `json:"recorded_at"`
-		Note       string `json:"note"`
+		Value            string    `json:"value"`
+		Status           string    `json:"status"`
+		RecordedAt       string    `json:"recorded_at"`
+		RecordedStarTime *StarTime `json:"recorded_star_time"`
+		Note             string    `json:"note"`
 	}
 	var raw rawEntry
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
@@ -130,6 +143,10 @@ func (e *CardEntry) UnmarshalJSON(data []byte) error {
 	e.Value = strings.TrimSpace(raw.Value)
 	e.Status = normalizeCardStatus(raw.Status)
 	e.RecordedAt = strings.TrimSpace(raw.RecordedAt)
+	if raw.RecordedStarTime != nil {
+		norm := raw.RecordedStarTime.Normalize()
+		e.RecordedStarTime = &norm
+	}
 	e.Note = strings.TrimSpace(raw.Note)
 	return nil
 }
@@ -179,10 +196,12 @@ func (l CardEntryList) Clone() CardEntryList {
 }
 
 type VisibilityProfile struct {
-	Race             string        `json:"race,omitempty"`
-	BodyType         string        `json:"body_type,omitempty"`
-	AppearanceNotes  string        `json:"appearance_notes,omitempty"`
-	VisibleEquipment CardEntryList `json:"visible_equipment,omitempty"`
+	Race               string        `json:"race,omitempty"`
+	Gender             string        `json:"gender,omitempty"`
+	BodyType           string        `json:"body_type,omitempty"`
+	AppearanceTemplate string        `json:"appearance_template,omitempty"`
+	AppearanceNotes    string        `json:"appearance_notes,omitempty"`
+	VisibleEquipment   CardEntryList `json:"visible_equipment,omitempty"`
 }
 
 func (v VisibilityProfile) Clone() VisibilityProfile {
@@ -211,35 +230,85 @@ func (c IdentityCard) Clone() IdentityCard {
 }
 
 type PlayerCharacterContext struct {
-	ID                string            `json:"id,omitempty"`
-	Name              string            `json:"name,omitempty"`
-	VisibilityProfile VisibilityProfile `json:"visibility_profile,omitempty"`
-	IdentityCard      IdentityCard      `json:"identity_card,omitempty"`
+	ID                   string            `json:"id,omitempty"`
+	Name                 string            `json:"name,omitempty"`
+	AppearanceTemplate   string            `json:"appearance_template,omitempty"`
+	Age                  int               `json:"age,omitempty"`
+	BirthStarYear        int               `json:"birth_star_year,omitempty"`
+	BirthStarTimestamp   int64             `json:"birth_star_timestamp,omitempty"`
+	StartingStarTime     *StarTime         `json:"starting_star_time,omitempty"`
+	CurrentStarTime      *StarTime         `json:"current_star_time,omitempty"`
+	CurrentStarTimestamp int64             `json:"current_star_timestamp,omitempty"`
+	VisibilityProfile    VisibilityProfile `json:"visibility_profile,omitempty"`
+	IdentityCard         IdentityCard      `json:"identity_card,omitempty"`
 }
 
 func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 	if p == nil {
 		return nil
 	}
+	var startCopy, currCopy *StarTime
+	if p.StartingStarTime != nil {
+		s := *p.StartingStarTime
+		startCopy = &s
+	}
+	if p.CurrentStarTime != nil {
+		c := *p.CurrentStarTime
+		currCopy = &c
+	}
 	return &PlayerCharacterContext{
-		ID:                p.ID,
-		Name:              p.Name,
-		VisibilityProfile: p.VisibilityProfile.Clone(),
-		IdentityCard:      p.IdentityCard.Clone(),
+		ID:                   p.ID,
+		Name:                 p.Name,
+		AppearanceTemplate:   p.AppearanceTemplate,
+		Age:                  p.Age,
+		BirthStarYear:        p.BirthStarYear,
+		BirthStarTimestamp:   p.BirthStarTimestamp,
+		StartingStarTime:     startCopy,
+		CurrentStarTime:      currCopy,
+		CurrentStarTimestamp: p.CurrentStarTimestamp,
+		VisibilityProfile:    p.VisibilityProfile.Clone(),
+		IdentityCard:         p.IdentityCard.Clone(),
 	}
 }
 
 type NPCKnowledgeFact struct {
-	ID              string `json:"id"`
-	NPCID           string `json:"npc_id"`
-	TargetCharID    string `json:"target_character_id"`
-	FactCategory    string `json:"fact_category"`
-	FactContent     string `json:"fact_content"`
-	SourceType      string `json:"source_type"`
-	SourceActorID   string `json:"source_actor_id,omitempty"`
-	SourceActorName string `json:"source_actor_name"`
-	RoomID          string `json:"room_id,omitempty"`
-	LearnedAt       string `json:"learned_at"`
+	ID                   string    `json:"id"`
+	NPCID                string    `json:"npc_id"`
+	TargetCharID         string    `json:"target_character_id"`
+	FactCategory         string    `json:"fact_category"`
+	FactContent          string    `json:"fact_content"`
+	SourceType           string    `json:"source_type"`
+	SourceActorID        string    `json:"source_actor_id,omitempty"`
+	SourceActorName      string    `json:"source_actor_name"`
+	RoomID               string    `json:"room_id,omitempty"`
+	LearnedAt            string    `json:"learned_at"`
+	LearnedStarTime      *StarTime `json:"learned_star_time,omitempty"`
+	LearnedStarTimestamp int64     `json:"learned_star_timestamp,omitempty"`
+	IsSuspected          bool      `json:"is_suspected,omitempty"`
+}
+
+type TimeAdvanceOption struct {
+	ID          string   `json:"id"`
+	Label       string   `json:"label"`
+	StarTime    StarTime `json:"star_time"`
+	Months      int      `json:"months,omitempty"`
+	Days        int      `json:"days,omitempty"`
+	Hours       int      `json:"hours,omitempty"`
+	NextMorning bool     `json:"next_morning,omitempty"`
+	KeepCurrent bool     `json:"keep_current,omitempty"`
+}
+
+type TimeAdvanceConfirmation struct {
+	PendingID      string              `json:"pending_id"`
+	CharacterID    string              `json:"character_id,omitempty"`
+	SenderID       string              `json:"sender_id,omitempty"`
+	SenderName     string              `json:"sender_name,omitempty"`
+	OriginalText   string              `json:"original_text"`
+	Reason         string              `json:"reason"`
+	CurrentTime    StarTime            `json:"current_time"`
+	SuggestedTime  StarTime            `json:"suggested_time"`
+	Options        []TimeAdvanceOption `json:"options"`
+	ChosenOptionID string              `json:"chosen_option_id,omitempty"`
 }
 
 type CharacterCardChange struct {
@@ -256,27 +325,29 @@ type RoomContext struct {
 }
 
 type WSEvent struct {
-	Type              string                `json:"type"`
-	RoomID            string                `json:"room_id,omitempty"`
-	MessageID         string                `json:"message_id,omitempty"`
-	SenderType        SenderType            `json:"sender_type,omitempty"`
-	SenderID          string                `json:"sender_id,omitempty"`
-	SenderName        string                `json:"sender_name,omitempty"`
-	CharacterID       string                `json:"character_id,omitempty"`
-	CharacterName     string                `json:"character_name,omitempty"`
-	VisibilityProfile *VisibilityProfile    `json:"visibility_profile,omitempty"`
-	IdentityCard      *IdentityCard         `json:"identity_card,omitempty"`
-	Changes           []CharacterCardChange `json:"changes,omitempty"`
-	NPCKnowledgeAdded []NPCKnowledgeFact    `json:"npc_knowledge_added,omitempty"`
-	Content           string                `json:"content,omitempty"`
-	Chunk             string                `json:"chunk,omitempty"`
-	Scene             *SceneSnapshot        `json:"scene,omitempty"`
-	LLM               *LLMStatusSnapshot    `json:"llm,omitempty"`
-	LLMProvider       string                `json:"llm_provider,omitempty"`
-	LLMModel          string                `json:"llm_model,omitempty"`
-	LLMFallback       bool                  `json:"llm_fallback,omitempty"`
-	CreatedAt         string                `json:"created_at,omitempty"`
-	Error             string                `json:"error,omitempty"`
+	Type              string                   `json:"type"`
+	RoomID            string                   `json:"room_id,omitempty"`
+	MessageID         string                   `json:"message_id,omitempty"`
+	SenderType        SenderType               `json:"sender_type,omitempty"`
+	SenderID          string                   `json:"sender_id,omitempty"`
+	SenderName        string                   `json:"sender_name,omitempty"`
+	CharacterID       string                   `json:"character_id,omitempty"`
+	CharacterName     string                   `json:"character_name,omitempty"`
+	VisibilityProfile *VisibilityProfile       `json:"visibility_profile,omitempty"`
+	IdentityCard      *IdentityCard            `json:"identity_card,omitempty"`
+	Changes           []CharacterCardChange    `json:"changes,omitempty"`
+	NPCKnowledgeAdded []NPCKnowledgeFact       `json:"npc_knowledge_added,omitempty"`
+	Content           string                   `json:"content,omitempty"`
+	Chunk             string                   `json:"chunk,omitempty"`
+	Scene             *SceneSnapshot           `json:"scene,omitempty"`
+	TimeConfirmation  *TimeAdvanceConfirmation `json:"time_confirmation,omitempty"`
+	CalendarID        string                   `json:"calendar_id,omitempty"`
+	LLM               *LLMStatusSnapshot       `json:"llm,omitempty"`
+	LLMProvider       string                   `json:"llm_provider,omitempty"`
+	LLMModel          string                   `json:"llm_model,omitempty"`
+	LLMFallback       bool                     `json:"llm_fallback,omitempty"`
+	CreatedAt         string                   `json:"created_at,omitempty"`
+	Error             string                   `json:"error,omitempty"`
 }
 
 func NewULID() string {

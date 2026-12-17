@@ -231,8 +231,17 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if evt.Scene == nil {
 					return
 				}
-				if _, err := h.director.UpdateScene(ctx, roomID, *evt.Scene); err != nil && h.logger != nil {
+				if _, err := h.director.UpdateScene(ctx, roomID, *evt.Scene, evt.CharacterID); err != nil && h.logger != nil {
 					h.logger.Error("ws.update_scene_failed", "room_id", roomID, "error", err.Error())
+				}
+			case "character.sync":
+				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
+			case "time.advance.confirm":
+				if evt.TimeConfirmation == nil {
+					return
+				}
+				if _, err := h.director.ConfirmTimeAdvance(ctx, roomID, *evt.TimeConfirmation); err != nil && h.logger != nil {
+					h.logger.Error("ws.confirm_time_advance_failed", "room_id", roomID, "error", err.Error())
 				}
 			}
 		}(incoming)

@@ -204,12 +204,24 @@ func ApplyExtractionDelta(
 	var facts []domain.NPCKnowledgeFact
 	cardChanged := false
 
+	var starTimePtr *domain.StarTime
+	var starTs int64
+	if room.Scene.StarTime != nil {
+		norm := room.Scene.StarTime.Normalize()
+		starTimePtr = &norm
+		starTs = norm.ToTimestamp()
+	} else if updated.CurrentStarTime != nil {
+		norm := updated.CurrentStarTime.Normalize()
+		starTimePtr = &norm
+		starTs = norm.ToTimestamp()
+	}
+
 	actorDisplayForKnowledge := resolveKnownActorLabel(updated, delta.ClaimedName)
 
 	// 1. Handle claimed name (append-only; conflicting names become suspected)
 	claimedName := strings.TrimSpace(delta.ClaimedName)
 	if claimedName != "" && claimedName != defaultNamelessActor {
-		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, room, senderID, nowRFC3339)
+		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, room, senderID, nowRFC3339, starTimePtr, starTs)
 		if changed {
 			cardChanged = true
 		}
@@ -228,10 +240,11 @@ func ApplyExtractionDelta(
 			status = domain.CardStatusSuspected
 		}
 		entry := domain.CardEntry{
-			Value:      val,
-			Status:     status,
-			RecordedAt: nowRFC3339,
-			Note:       strings.TrimSpace(add.Note),
+			Value:            val,
+			Status:           status,
+			RecordedAt:       nowRFC3339,
+			RecordedStarTime: starTimePtr,
+			Note:             strings.TrimSpace(add.Note),
 		}
 
 		addedToCard, secName := appendToSection(updated, add.Target, entry)
@@ -252,6 +265,9 @@ func ApplyExtractionDelta(
 				senderID,
 				actorDisplayForKnowledge,
 				nowRFC3339,
+				starTimePtr,
+				starTs,
+				status == domain.CardStatusSuspected,
 			)...)
 		}
 	}
@@ -273,10 +289,11 @@ func ApplyExtractionDelta(
 			})
 			if tr.Action == "replace" && newVal != "" {
 				entry := domain.CardEntry{
-					Value:      newVal,
-					Status:     domain.CardStatusConfirmed,
-					RecordedAt: nowRFC3339,
-					Note:       fallbackStr(strings.TrimSpace(tr.Note), "由「"+oldVal+"」轉變"),
+					Value:            newVal,
+					Status:           domain.CardStatusConfirmed,
+					RecordedAt:       nowRFC3339,
+					RecordedStarTime: starTimePtr,
+					Note:             fallbackStr(strings.TrimSpace(tr.Note), "由「"+oldVal+"」轉變"),
 				}
 				if appended, secName := appendToSection(updated, tr.Section, entry); appended {
 					changes = append(changes, domain.CharacterCardChange{
@@ -295,6 +312,9 @@ func ApplyExtractionDelta(
 					senderID,
 					actorDisplayForKnowledge,
 					nowRFC3339,
+					starTimePtr,
+					starTs,
+					false,
 				)...)
 			} else {
 				facts = append(facts, buildRoomNPCFacts(
@@ -306,6 +326,9 @@ func ApplyExtractionDelta(
 					senderID,
 					actorDisplayForKnowledge,
 					nowRFC3339,
+					starTimePtr,
+					starTs,
+					false,
 				)...)
 			}
 		}
@@ -316,7 +339,7 @@ func ApplyExtractionDelta(
 		factText := strings.TrimSpace(susp.FactContent)
 		targetVal := strings.TrimSpace(susp.CardValue)
 		if targetVal != "" {
-			if markOrAddSuspected(updated, susp.CardTarget, targetVal, nowRFC3339, susp.Note) {
+			if markOrAddSuspected(updated, susp.CardTarget, targetVal, nowRFC3339, starTimePtr, susp.Note) {
 				cardChanged = true
 				changes = append(changes, domain.CharacterCardChange{
 					Section: fallbackStr(susp.CardTarget, "titles"),
@@ -337,16 +360,19 @@ func ApplyExtractionDelta(
 					continue
 				}
 				facts = append(facts, domain.NPCKnowledgeFact{
-					ID:              domain.NewULID(),
-					NPCID:           npc.ID,
-					TargetCharID:    updated.ID,
-					FactCategory:    "suspicion",
-					FactContent:     truncateRunes(factText, 240),
-					SourceType:      "observed",
-					SourceActorID:   npc.ID,
-					SourceActorName: npc.Name,
-					RoomID:          room.RoomID,
-					LearnedAt:       nowRFC3339,
+					ID:                   domain.NewULID(),
+					NPCID:                npc.ID,
+					TargetCharID:         updated.ID,
+					FactCategory:         "suspicion",
+					FactContent:          truncateRunes(factText, 240),
+					SourceType:           "observed",
+					SourceActorID:        npc.ID,
+					SourceActorName:      npc.Name,
+					RoomID:               room.RoomID,
+					LearnedAt:            nowRFC3339,
+					LearnedStarTime:      starTimePtr,
+					LearnedStarTimestamp: starTs,
+					IsSuspected:          true,
 				})
 			}
 		}
@@ -377,6 +403,8 @@ func applyClaimedName(
 	claimedName string,
 	room domain.RoomContext,
 	senderID, nowRFC3339 string,
+	starTime *domain.StarTime,
+	starTs int64,
 ) (bool, []domain.CharacterCardChange, []domain.NPCKnowledgeFact) {
 	var changes []domain.CharacterCardChange
 	var facts []domain.NPCKnowledgeFact
@@ -393,6 +421,9 @@ func applyClaimedName(
 				senderID,
 				claimedName,
 				nowRFC3339,
+				starTime,
+				starTs,
+				existing.Status == domain.CardStatusSuspected,
 			)...)
 			return false, nil, facts
 		}
@@ -400,10 +431,11 @@ func applyClaimedName(
 
 	if len(char.IdentityCard.Names) == 0 {
 		char.IdentityCard.Names = append(char.IdentityCard.Names, domain.CardEntry{
-			Value:      claimedName,
-			Status:     domain.CardStatusConfirmed,
-			RecordedAt: nowRFC3339,
-			Note:       fmt.Sprintf("於%s自報姓名", fallbackStr(room.Scene.Location, "旅途中")),
+			Value:            claimedName,
+			Status:           domain.CardStatusConfirmed,
+			RecordedAt:       nowRFC3339,
+			RecordedStarTime: starTime,
+			Note:             fmt.Sprintf("於%s自報姓名", fallbackStr(room.Scene.Location, "旅途中")),
 		})
 		if char.Name == "" || char.Name == defaultNamelessActor {
 			char.Name = claimedName
@@ -423,6 +455,9 @@ func applyClaimedName(
 			senderID,
 			claimedName,
 			nowRFC3339,
+			starTime,
+			starTs,
+			false,
 		)...)
 		return true, changes, facts
 	}
@@ -440,10 +475,11 @@ func applyClaimedName(
 		}
 	}
 	char.IdentityCard.Names = append(char.IdentityCard.Names, domain.CardEntry{
-		Value:      claimedName,
-		Status:     domain.CardStatusSuspected,
-		RecordedAt: nowRFC3339,
-		Note:       fmt.Sprintf("於%s改口自稱新名字，真實姓名待確認", fallbackStr(room.Scene.Location, "旅途中")),
+		Value:            claimedName,
+		Status:           domain.CardStatusSuspected,
+		RecordedAt:       nowRFC3339,
+		RecordedStarTime: starTime,
+		Note:             fmt.Sprintf("於%s改口自稱新名字，真實姓名待確認", fallbackStr(room.Scene.Location, "旅途中")),
 	})
 	changes = append(changes, domain.CharacterCardChange{
 		Section: "names",
@@ -460,6 +496,9 @@ func applyClaimedName(
 		senderID,
 		claimedName,
 		nowRFC3339,
+		starTime,
+		starTs,
+		true,
 	)...)
 	for _, npc := range room.NPCs {
 		suspLevel := 50
@@ -468,16 +507,19 @@ func applyClaimedName(
 		}
 		if suspLevel >= 30 {
 			facts = append(facts, domain.NPCKnowledgeFact{
-				ID:              domain.NewULID(),
-				NPCID:           npc.ID,
-				TargetCharID:    char.ID,
-				FactCategory:    "suspicion",
-				FactContent:     fmt.Sprintf("旅人報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
-				SourceType:      "observed",
-				SourceActorID:   npc.ID,
-				SourceActorName: npc.Name,
-				RoomID:          room.RoomID,
-				LearnedAt:       nowRFC3339,
+				ID:                   domain.NewULID(),
+				NPCID:                npc.ID,
+				TargetCharID:         char.ID,
+				FactCategory:         "suspicion",
+				FactContent:          fmt.Sprintf("旅人報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
+				SourceType:           "observed",
+				SourceActorID:        npc.ID,
+				SourceActorName:      npc.Name,
+				RoomID:               room.RoomID,
+				LearnedAt:            nowRFC3339,
+				LearnedStarTime:      starTime,
+				LearnedStarTimestamp: starTs,
+				IsSuspected:          true,
 			})
 		}
 	}
@@ -599,7 +641,7 @@ func markSectionEntryHistorical(char *domain.PlayerCharacterContext, section, ol
 	return changed
 }
 
-func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, nowRFC3339, note string) bool {
+func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, nowRFC3339 string, starTime *domain.StarTime, note string) bool {
 	var target *domain.CardEntryList
 	switch section {
 	case "visible_equipment":
@@ -632,10 +674,11 @@ func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, now
 	}
 
 	*target = append(*target, domain.CardEntry{
-		Value:      value,
-		Status:     domain.CardStatusSuspected,
-		RecordedAt: nowRFC3339,
-		Note:       fallbackStr(note, "說詞或外觀存在疑點"),
+		Value:            value,
+		Status:           domain.CardStatusSuspected,
+		RecordedAt:       nowRFC3339,
+		RecordedStarTime: starTime,
+		Note:             fallbackStr(note, "說詞或外觀存在疑點"),
 	})
 	return true
 }
@@ -643,20 +686,26 @@ func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, now
 func buildRoomNPCFacts(
 	room domain.RoomContext,
 	charID, category, content, sourceType, sourceActorID, sourceActorName, nowRFC3339 string,
+	starTime *domain.StarTime,
+	starTs int64,
+	isSuspected bool,
 ) []domain.NPCKnowledgeFact {
 	facts := make([]domain.NPCKnowledgeFact, 0, len(room.NPCs))
 	for _, npc := range room.NPCs {
 		facts = append(facts, domain.NPCKnowledgeFact{
-			ID:              domain.NewULID(),
-			NPCID:           npc.ID,
-			TargetCharID:    charID,
-			FactCategory:    category,
-			FactContent:     truncateRunes(content, 240),
-			SourceType:      sourceType,
-			SourceActorID:   sourceActorID,
-			SourceActorName: fallbackStr(sourceActorName, defaultNamelessActor),
-			RoomID:          room.RoomID,
-			LearnedAt:       nowRFC3339,
+			ID:                   domain.NewULID(),
+			NPCID:                npc.ID,
+			TargetCharID:         charID,
+			FactCategory:         category,
+			FactContent:          truncateRunes(content, 240),
+			SourceType:           sourceType,
+			SourceActorID:        sourceActorID,
+			SourceActorName:      fallbackStr(sourceActorName, defaultNamelessActor),
+			RoomID:               room.RoomID,
+			LearnedAt:            nowRFC3339,
+			LearnedStarTime:      starTime,
+			LearnedStarTimestamp: starTs,
+			IsSuspected:          isSuspected,
 		})
 	}
 	return facts

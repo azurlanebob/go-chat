@@ -91,7 +91,6 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 	room := domain.RoomContext{RoomID: "tavern-1", Scene: domain.SceneSnapshot{Location: "港邊酒館"}}
 	turn := director.TurnSpec{SenderType: domain.SenderNarrator, SenderID: "narrator", SenderName: "場景旁白"}
 
-	// First call: primary returns 429 -> seamlessly fails over to secondary
 	meta := &director.LLMCallMeta{}
 	got1, err := router.StreamTurn(director.WithLLMCallMeta(context.Background(), meta), room, nil, turn, "測試", func(string) error { return nil })
 	if err != nil {
@@ -111,7 +110,6 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 		t.Fatalf("expected primary=1 secondary=1, got primary=%d secondary=%d", primaryHits, secondaryHits)
 	}
 
-	// Second call within cooldown: skips primary completely and hits secondary directly
 	got2, err := router.StreamTurn(context.Background(), room, nil, turn, "測試2", func(string) error { return nil })
 	if err != nil {
 		t.Fatalf("second StreamTurn failed: %v", err)
@@ -124,15 +122,21 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 	}
 }
 
-func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T) {
+func TestBuildSystemPromptIsolatesNameAgeAndUsesStarCalendar(t *testing.T) {
+	st := domain.StarTime{Year: 1100, Month: 3, Day: 15, Hour: 18, Minute: 30}
+	scene := domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", Atmosphere: "溫暖熱鬧"}
+	domain.SyncSceneCalendar(&scene, st, domain.DefaultCalendars()["orion"])
+
 	room := domain.RoomContext{
 		RoomID: "tavern-1",
-		Scene:  domain.SceneSnapshot{Location: "港邊酒館", Weather: "晴朗微風", TimeOfDay: "黃昏", Atmosphere: "溫暖熱鬧"},
+		Scene:  scene,
 	}
 
 	speaker := &domain.PlayerCharacterContext{
-		ID:   "01JCHAR0000000000000000001",
-		Name: "卡爾",
+		ID:            "01JCHAR0000000000000000001",
+		Name:          "secret-name-卡爾",
+		Age:           450,
+		BirthStarYear: 650,
 		VisibilityProfile: domain.VisibilityProfile{
 			Race:             "人類",
 			BodyType:         "高大結實",
@@ -141,6 +145,7 @@ func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T)
 		},
 	}
 
+	learnedTime := domain.StarTime{Year: 1100, Month: 2, Day: 10, Hour: 14, Minute: 0}
 	innkeeperPrompt := director.BuildSystemPrompt(room, director.TurnSpec{
 		SenderType: domain.SenderNPC,
 		SenderID:   "npc-innkeeper",
@@ -166,15 +171,27 @@ func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T)
 				FactContent:     "會用微弱聖光與打鐵",
 				SourceType:      "heard_from_player",
 				SourceActorName: "吟遊詩人・洛克",
-				LearnedAt:       "2026-12-16T10:30:00Z",
+				LearnedStarTime: &learnedTime,
 			},
 		},
 	}, "玩家發言")
 
-	for _, want := range []string{"人類", "高大結實", "略微生鏽的鐵錘", "會用微弱聖光與打鐵", "玩家轉述", "吟遊詩人・洛克", "2026-12-16 10:30", "認知隔離鐵則", "人生目標", "世故圓融"} {
+	for _, want := range []string{
+		"星歷 1100 年 3 月 15 日 18:30（春） · 奧瑞恩曆 100 年",
+		"人類", "高大結實", "略微生鏽的鐵錘", "會用微弱聖光與打鐵",
+		"玩家轉述", "吟遊詩人・洛克", "星歷 1100 年 2 月 10 日 14:00",
+		"認知與時間隔離鐵則", "人生目標", "世故圓融",
+	} {
 		if !strings.Contains(innkeeperPrompt, want) {
 			t.Fatalf("expected innkeeper prompt to contain %q, got:\n%s", want, innkeeperPrompt)
 		}
+	}
+	// Crucial cognitive isolation: speaker.Name and speaker.Age (450) MUST NOT leak into the prompt!
+	if strings.Contains(innkeeperPrompt, "secret-name-卡爾") {
+		t.Fatalf("prompt leaked character name without identity knowledge:\n%s", innkeeperPrompt)
+	}
+	if strings.Contains(innkeeperPrompt, "450") || strings.Contains(innkeeperPrompt, "650") {
+		t.Fatalf("prompt leaked character real age or birth year:\n%s", innkeeperPrompt)
 	}
 
 	knightPrompt := director.BuildSystemPrompt(room, director.TurnSpec{
@@ -194,7 +211,7 @@ func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T)
 	if !strings.Contains(knightPrompt, "略微生鏽的鐵錘") {
 		t.Fatalf("expected knight prompt to contain public visible equipment, got:\n%s", knightPrompt)
 	}
-	if strings.Contains(knightPrompt, "卡爾") {
+	if strings.Contains(knightPrompt, "secret-name-卡爾") || strings.Contains(knightPrompt, "卡爾") {
 		t.Fatalf("knight prompt leaked unrevealed character name:\n%s", knightPrompt)
 	}
 	if strings.Contains(knightPrompt, "會用微弱聖光與打鐵") {
@@ -202,5 +219,44 @@ func TestBuildSystemPromptIsolatesNPCKnowledgeAndInjectsVisibility(t *testing.T)
 	}
 	if !strings.Contains(knightPrompt, "尚未得知該角色任何姓名") {
 		t.Fatalf("expected knight prompt to state zero private knowledge, got:\n%s", knightPrompt)
+	}
+}
+
+func TestStarCalendarMathAndTimeParser(t *testing.T) {
+	start := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 18, Minute: 30}
+	if start.Season() != "冬" {
+		t.Fatalf("month 1 should be 冬, got %s", start.Season())
+	}
+
+	// Advance 3 months -> 1100-04-01 (春)
+	intent := director.ParseTimeIntent("過了三個月，我再次推開酒館的木門")
+	if intent.Kind != director.TimeIntentExplicit || intent.Months != 3 {
+		t.Fatalf("expected explicit 3 months, got %+v", intent)
+	}
+	after3M, major := director.ApplyTimeIntent(start, intent)
+	if !major || after3M.Year != 1100 || after3M.Month != 4 || after3M.Day != 1 || after3M.Season() != "春" {
+		t.Fatalf("unexpected time after 3 months: %+v", after3M)
+	}
+
+	// Hypothetical should NOT advance time
+	hyp := director.ParseTimeIntent("如果過了三個月，不知道鎮上會變成什麼樣子")
+	if hyp.Kind != director.TimeIntentNone {
+		t.Fatalf("hypothetical phrase should not advance time, got %+v", hyp)
+	}
+
+	// Fuzzy phrase should pause and trigger confirmation
+	fuzzy := director.ParseTimeIntent("過了一段時間後，我走進酒館")
+	if fuzzy.Kind != director.TimeIntentFuzzy {
+		t.Fatalf("expected fuzzy time intent, got %+v", fuzzy)
+	}
+
+	// Next morning should set to day+1 06:00
+	morningIntent := director.ParseTimeIntent("睡到隔天清晨，我走下樓梯")
+	if morningIntent.Kind != director.TimeIntentNextMorning {
+		t.Fatalf("expected next morning intent, got %+v", morningIntent)
+	}
+	afterMorning, _ := director.ApplyTimeIntent(start, morningIntent)
+	if afterMorning.Day != 2 || afterMorning.Hour != 6 || afterMorning.Minute != 0 || afterMorning.TimeOfDay() != "清晨" {
+		t.Fatalf("unexpected next morning time: %+v", afterMorning)
 	}
 }

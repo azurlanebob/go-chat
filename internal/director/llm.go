@@ -200,13 +200,13 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 }
 
 // BuildSystemPrompt constructs the prompt for narrator or NPC turns,
-// injecting only the player's public visibility profile, NPC personality/life goal, and per-NPC isolated knowledge.
+// injecting only the player's public visibility profile (strictly isolating name and exact age),
+// NPC personality/life goal, and per-NPC causality-filtered knowledge dated by the canonical Star Calendar.
 func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
-	sceneDesc := fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
-		room.Scene.Location, room.Scene.Weather, room.Scene.TimeOfDay, room.Scene.Atmosphere)
+	sceneDesc := formatSceneDesc(room.Scene)
 
 	if turn.SenderType == domain.SenderNarrator {
-		return fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境與氛圍變化（%s 觸發事件：%s）。不要替任何角色說話。", sceneDesc, triggerReason)
+		return fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的繁體中文描寫當前環境、季節感與氛圍變化（%s 觸發事件：%s）。不要替任何角色說話。", sceneDesc, triggerReason)
 	}
 
 	var sb strings.Builder
@@ -221,20 +221,22 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	}
 
 	if turn.Speaker != nil {
-		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（肉眼可見，不含未知姓名與真實年齡）】\n")
+		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（僅肉眼可見特徵，不含未知姓名與真實年齡）】\n")
 		sb.WriteString(formatVisibilityProfile(turn.Speaker))
 
-		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述）】\n", turn.SenderName))
+		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依星歷時間記錄）】\n", turn.SenderName))
 		if len(turn.KnownFacts) == 0 {
-			sb.WriteString("你目前尚未得知該角色任何姓名、秘密、出身或隱藏能力，僅能從上述肉眼可見外觀與現場對話判斷。")
+			sb.WriteString("你目前尚未得知該角色任何姓名、確切歲數、秘密、出身或隱藏能力，只能稱呼對方為「旅人／閣下」，並從上述肉眼可見外觀與現場對話判斷。")
 		} else {
 			for _, f := range turn.KnownFacts {
 				prefix := ""
 				if f.FactCategory == "suspicion" {
 					prefix = "【懷疑／矛盾】"
+				} else if f.IsSuspected {
+					prefix = "[尚未證實／懷疑] "
 				}
 				sb.WriteString(fmt.Sprintf("- [%s · %s（%s）] %s%s\n",
-					formatLearnedDate(f.LearnedAt),
+					formatLearnedDate(f),
 					translateSourceType(f.SourceType),
 					fallbackStr(f.SourceActorName, "未知來源"),
 					prefix,
@@ -242,11 +244,32 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 				))
 			}
 		}
-		sb.WriteString("\n【認知隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、隱藏技能、出身、被動特質或秘密。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
+		sb.WriteString("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「星歷」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
 	}
 
 	sb.WriteString("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句繁體中文），嚴禁跳出角色。")
 	return sb.String()
+}
+
+func formatSceneDesc(sc domain.SceneSnapshot) string {
+	timeStr := sc.TimeOfDay
+	if sc.StarTime != nil {
+		var cal *domain.CalendarConfig
+		if sc.CalendarID != "" && sc.CalendarYearOffset != 0 {
+			cal = &domain.CalendarConfig{
+				ID:         sc.CalendarID,
+				EraLabel:   sc.CalendarName,
+				YearOffset: sc.CalendarYearOffset,
+			}
+		}
+		timeStr = fmt.Sprintf("%s（%s）", domain.FormatStarTime(*sc.StarTime, cal), fallbackStr(sc.TimeOfDay, sc.StarTime.TimeOfDay()))
+	}
+	return fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
+		fallbackStr(sc.Location, "港邊酒館"),
+		fallbackStr(sc.Weather, "晴朗微風"),
+		timeStr,
+		fallbackStr(sc.Atmosphere, "溫暖熱鬧"),
+	)
 }
 
 func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
@@ -276,13 +299,14 @@ func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
 	return "你的個性設定：" + strings.Join(parts, "；") + "。"
 }
 
-// formatVisibilityProfile exposes ONLY physical appearance visible at first glance.
-// Character name and hidden attributes are intentionally excluded to enforce information asymmetry.
+// formatVisibilityProfile intentionally omits speaker.Name, speaker.Age, and speaker.BirthStarYear
+// to enforce strict cognitive isolation until learned via npc_character_knowledge.
 func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
-	var parts []string
 	v := speaker.VisibilityProfile
-	if strings.TrimSpace(v.Race) != "" {
-		parts = append(parts, "種族："+v.Race)
+	var parts []string
+	parts = append(parts, "種族："+fallbackStr(v.Race, "人類"))
+	if strings.TrimSpace(v.Gender) != "" && v.Gender != "未指定" {
+		parts = append(parts, "性別："+v.Gender)
 	}
 	if strings.TrimSpace(v.BodyType) != "" {
 		parts = append(parts, "體形："+v.BodyType)
@@ -295,6 +319,7 @@ func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
 	if equip := v.VisibleEquipment.ActiveValues(); len(equip) > 0 {
 		parts = append(parts, "外顯裝備／持物："+strings.Join(equip, "、"))
 	}
+	parts = append(parts, "真實姓名與確切年齡：未知（只能依外貌自行猜測年紀感）")
 	return strings.Join(parts, "；")
 }
 
@@ -313,14 +338,17 @@ func translateSourceType(src string) string {
 	}
 }
 
-func formatLearnedDate(raw string) string {
-	if raw == "" {
-		return "日期不詳"
+func formatLearnedDate(f domain.NPCKnowledgeFact) string {
+	if f.LearnedStarTime != nil {
+		return domain.FormatStarTimeShort(*f.LearnedStarTime)
 	}
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+	if f.LearnedAt == "" {
+		return "星歷日期不詳"
+	}
+	if t, err := time.Parse(time.RFC3339, f.LearnedAt); err == nil {
 		return t.UTC().Format("2006-01-02 15:04")
 	}
-	return raw
+	return f.LearnedAt
 }
 
 func buildHistoryPrompt(history []domain.Message) string {
@@ -334,7 +362,11 @@ func buildHistoryPrompt(history []domain.Message) string {
 		} else if m.SenderName != nil && *m.SenderName != "" {
 			name = *m.SenderName
 		}
-		sb.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, name, m.Content))
+		timePrefix := ""
+		if m.SceneSnapshot != nil && m.SceneSnapshot.StarTime != nil {
+			timePrefix = domain.FormatStarTimeShort(*m.SceneSnapshot.StarTime) + " "
+		}
+		sb.WriteString(fmt.Sprintf("[%s%s/%s]: %s\n", timePrefix, m.SenderType, name, m.Content))
 	}
 	return sb.String()
 }
@@ -514,9 +546,16 @@ func (s *StubStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 
 func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	var text string
+	season := fallbackStr(room.Scene.Season, "冬")
 	switch turn.SenderType {
 	case domain.SenderNarrator:
-		text = fmt.Sprintf("一陣微風拂過%s，%s的空氣讓周圍更顯得%s。",
+		timeLabel := fallbackStr(room.Scene.TimeOfDay, "黃昏")
+		if room.Scene.StarTime != nil {
+			timeLabel = domain.FormatStarTimeShort(*room.Scene.StarTime)
+		}
+		text = fmt.Sprintf("時值%s（%s季），一陣微風拂過%s，%s的空氣讓周圍更顯得%s。",
+			timeLabel,
+			season,
 			fallbackStr(room.Scene.Location, "港邊酒館"),
 			fallbackStr(room.Scene.Weather, "微涼"),
 			fallbackStr(room.Scene.Atmosphere, "靜謐"))
@@ -525,9 +564,9 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 		if len(history) > 0 {
 			lastLine = history[len(history)-1].Content
 		}
-		text = fmt.Sprintf("（%s看了看%s的天色）%s——剛才提到「%s」，看來今晚不會太無聊呢。",
+		text = fmt.Sprintf("（%s看了看%s季的天色）%s——剛才提到「%s」，看來接下來的故事不會無聊呢。",
 			turn.SenderName,
-			fallbackStr(room.Scene.Weather, "轉涼"),
+			season,
 			fallbackStr(turn.NPC.SpeakingStyle, "語氣從容"),
 			truncateRunes(lastLine, 24))
 	}
