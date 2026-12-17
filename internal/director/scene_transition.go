@@ -43,10 +43,12 @@ var (
 		"清晨", "黎明", "天亮", "正午", "中午", "黃昏", "傍晚", "入夜", "深夜", "夜晚", "半夜",
 		"營火", "火光", "氣氛", "氛圍", "寂靜", "陰森", "騷動",
 		"注意到", "看見", "看到", "看了看", "周圍", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
-		"角落", "有一桌", "有一個", "有一位", "有一名", "女精靈", "精靈", "矮人",
+		"角落", "有一桌", "有一個", "有一位", "有一名", "女精靈", "男精靈", "精靈", "矮人",
+		"打招呼", "打聲招呼", "搭話", "等待回應", "吟遊詩人", "鐵匠", "商人", "守衛", "衛兵", "法師", "牧師", "盜賊",
 		"leave", "walk into", "step into", "enter", "head to", "arrive", "return to",
 		"walked over", "went to", "approached", "looked around", "spotted", "noticed", "saw",
 		"there is", "there are", "corner", "table", "sitting", "drinking", "dining",
+		"greet", "say hello", "talk to", "speak to", "blacksmith", "bard",
 		"elf", "dwarf", "stranger", "someone", "woman", "man", "bartender", "merchant", "guard",
 		"rain", "drizzle", "thunderstorm", "snow", "fog", "mist", "campfire", "dawn", "dusk", "midnight",
 	}
@@ -63,7 +65,8 @@ var (
 	settledActionOverrides = []string{
 		"走吧", "出發吧", "動身吧", "推開", "起身離開", "走進", "踏入", "踏進", "抵達", "來到", "回到",
 		"看了看", "注意到", "看見", "看到", "遇見", "遇到", "發現", "有一桌", "有一個", "有一位", "有一名",
-		"去了", "走過去", "走向", "looked around", "spotted", "noticed", "walked over", "approached",
+		"去了", "走過去", "走向", "打招呼", "打聲招呼", "搭話",
+		"looked around", "spotted", "noticed", "walked over", "approached", "greet", "say hello",
 	}
 
 	outOfWorldKeywords = []string{
@@ -75,6 +78,8 @@ var (
 	reMoveToLocation = regexp.MustCompile(`(?:走進|踏入|踏進|進入|進到|來到|抵達|到達|回到|返回|前往|走上|走到)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,18})[」』"']?`)
 	reLeaveLocation  = regexp.MustCompile(`(?:離開|走出)\s*[「『"']?([\p{Han}A-Za-z0-9・]{2,14})[」』"']?`)
 	reNoticeNPC      = regexp.MustCompile(`(?:注意到|看見|看到|遇見|遇到|發現)(?:了)?(?:有)?(?:幾位|一群|一位|一名|一個|兩位)?([\p{Han}]{2,12})`)
+	reAddressNPC     = regexp.MustCompile(`(?:對|向|跟|與|和|朝|請|問|給|去了)(?:那位|那個|角落的|吧台旁的|一位|一名)?(女精靈|男精靈|年輕的?農夫|精靈|矮人|獸人|龍裔|吟遊詩人|神秘旅人|鐵匠|商人|守衛|衛兵)`)
+	reAddressNPCEng  = regexp.MustCompile(`(?i)\b(?:greet|hello|talk to|speak to|approach(?:ed)?|noticed|saw|spotted)\s+(?:the\s+|a\s+)?(female elf|male elf|elf|dwarf|orc|dragonborn|bard|blacksmith|merchant|guard|stranger)\b`)
 )
 
 // IsSpeculativeOrHearsay reports whether text is purely hypothetical, hearsay, or an unconfirmed proposal.
@@ -157,10 +162,11 @@ func BuildSceneTransitionPrompts(
 3. time_of_day 僅允許使用：「清晨」、「正午」、「黃昏」、「深夜」或 ""。
 4. 動態建立新 NPC（spawned_npcs）：
    - 無論是否切換地點，只要玩家在敘事中明確描述場景內出現或遇見尚未列於「目前在場與相關 NPC」的新人物或其外顯特徵（例如「我到了新農場，注意到有幾位年輕的農夫」、或同一酒館內「角落有一個看似女精靈在用餐」「有一桌矮人在喝酒」），都應建立新 NPC 填入 spawned_npcs！
+   - **重要補建規則**：即使某位人物（例如「女精靈」、「矮人」、「鐵匠」等）在前幾輪「最近對話」中已經被提及過、但尚未列於「目前在場與相關 NPC」名單中，只要本輪玩家對其打招呼、搭話、互動或等待回應（例如「我對女精靈打聲招呼並等待他的回應」），都**必須**立即為其建立 spawned_npcs（不可遺漏），並將其名稱填入 engaged_npc_names！
    - **複數群體描述預設建立 1 位代表性 NPC**（例如「幾位年輕的農夫」或「一群矮人」➔ 只建 1 位代表 NPC，並在 persona_prompt 註記其與同伴一同活動），唯有玩家明確分別描寫不同個體（例如同時單獨描寫「角落的女精靈」與「那桌矮人」）時才各自建檔。
    - 必須嚴格遵守中世紀劍與魔法世界觀（拒絕現代科技、科幻詞彙），且不可預先填入玩家秘密姓名、年齡或隱藏能力。
    - 若名單中已有相同或可對應的既有 NPC，不可重複建立。
-5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動（例如「去了女精靈。小姐一個人嗎？這杯熱紅茶請你喝」），請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人（如向老闆娘）打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
+5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動（例如「去了女精靈。小姐一個人嗎？這杯熱紅茶請你喝」或「我對女精靈打聲招呼並等待他的回應」），請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人（如向老闆娘）打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
 6. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
 {
   "is_transition": false,
@@ -352,16 +358,31 @@ func DetectSceneTransitionHeuristic(content string, current domain.RoomContext) 
 		role := strings.TrimRight(strings.TrimSpace(m[1]), "在旁忙碌")
 		if role != "" && utf8.RuneCountInString(role) >= 2 && !isOutOfWorldText(role) {
 			loc := fallbackStr(delta.Location, current.Scene.Location)
-			delta.SpawnedNPCs = append(delta.SpawnedNPCs, SpawnedNPCSpec{
-				Name:              role,
-				Race:              "人類",
-				RPGClass:          role,
-				AppearanceSummary: fmt.Sprintf("出現在%s的%s", loc, role),
-				PersonaPrompt:     fmt.Sprintf("在%s活動的%s，與同行夥伴一同忙碌著。", loc, role),
-				SpeakingStyle:     "樸實自然",
-				LifeGoal:          fmt.Sprintf("在%s安穩生活", loc),
-				SuspicionLevel:    40,
-			})
+			spec := buildHeuristicSpawnedNPC(role, loc)
+			if findMatchingNPCIndex(current.NPCs, spec.Name, loc, spec.RPGClass) < 0 {
+				delta.SpawnedNPCs = append(delta.SpawnedNPCs, spec)
+				if hasDialogueAddressCue(trimmed) && !isMereObservationOnly(trimmed) {
+					delta.EngagedNPCNames = append(delta.EngagedNPCNames, spec.Name)
+				}
+			}
+		}
+	}
+	if len(delta.SpawnedNPCs) == 0 {
+		role := ""
+		if m := reAddressNPC.FindStringSubmatch(trimmed); len(m) == 2 {
+			role = strings.TrimSpace(m[1])
+		} else if m := reAddressNPCEng.FindStringSubmatch(trimmed); len(m) == 2 {
+			role = normalizeEnglishNPCRole(m[1])
+		}
+		if role != "" && !isOutOfWorldText(role) {
+			loc := fallbackStr(delta.Location, current.Scene.Location)
+			spec := buildHeuristicSpawnedNPC(role, loc)
+			if findMatchingNPCIndex(current.NPCs, spec.Name, loc, spec.RPGClass) < 0 && !hasMatchingRoleInNPCs(current.NPCs, spec) {
+				delta.SpawnedNPCs = append(delta.SpawnedNPCs, spec)
+				if hasDialogueAddressCue(trimmed) {
+					delta.EngagedNPCNames = append(delta.EngagedNPCNames, spec.Name)
+				}
+			}
 		}
 	}
 
@@ -554,7 +575,7 @@ func ApplySceneTransitionToRoom(
 				SpawnedRoomID:           rc.RoomID,
 				Location:                targetLoc,
 				IsActive:                true,
-				IsEngaged:               isNPCNameInList(name, delta.EngagedNPCNames),
+				IsEngaged:               isSpawnedNPCEngaged(name, spec, delta.EngagedNPCNames, content),
 				Mood:                    "平靜",
 				DiscoveredStarTimestamp: starTs,
 				PersonalityProfile: &domain.NPCPersonalityProfile{
@@ -697,9 +718,9 @@ func isMereObservationOnly(content string) bool {
 func hasDialogueAddressCue(content string) bool {
 	lower := strings.ToLower(content)
 	for _, cue := range []string{
-		"你好", "請問", "向", "對", "問", "搭話", "打招呼", "交談", "說話",
+		"你好", "請問", "向", "對", "問", "搭話", "打招呼", "打聲招呼", "交談", "說話",
 		"請你", "請喝", "去了", "走過去", "走向", "遞", "小姐", "先生", "閣下",
-		"「", "『", "？", "?", "hello", "excuse me", "ask", "offer", "approached", "walked over",
+		"「", "『", "？", "?", "hello", "greet", "excuse me", "ask", "offer", "approached", "walked over", "talk to", "speak to",
 	} {
 		if strings.Contains(lower, cue) {
 			return true
@@ -722,4 +743,150 @@ func shortNPCAlias(name string) string {
 		}
 	}
 	return strings.TrimSpace(alias)
+}
+
+func buildHeuristicSpawnedNPC(role, loc string) SpawnedNPCSpec {
+	role = strings.TrimSpace(role)
+	race := "人類"
+	rpgClass := role
+	switch {
+	case strings.Contains(role, "半精靈"):
+		race = "半精靈"
+		rpgClass = "旅人"
+	case strings.Contains(role, "精靈"):
+		race = "精靈"
+		rpgClass = "旅人"
+	case strings.Contains(role, "矮人"):
+		race = "矮人"
+		rpgClass = "旅人"
+	case strings.Contains(role, "獸人"):
+		race = "獸人"
+		rpgClass = "旅人"
+	case strings.Contains(role, "龍裔"):
+		race = "龍裔"
+		rpgClass = "旅人"
+	}
+	return SpawnedNPCSpec{
+		Name:              role,
+		Race:              race,
+		RPGClass:          rpgClass,
+		AppearanceSummary: fmt.Sprintf("出現在%s的%s", loc, role),
+		PersonaPrompt:     fmt.Sprintf("在%s活動的%s，依中世紀奇幻世界觀與旅人互動。", loc, role),
+		SpeakingStyle:     "自然符合角色性格",
+		LifeGoal:          fmt.Sprintf("在%s完成自己的目標", loc),
+		SuspicionLevel:    50,
+	}
+}
+
+func normalizeEnglishNPCRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "female elf":
+		return "女精靈"
+	case "male elf":
+		return "男精靈"
+	case "elf":
+		return "精靈"
+	case "dwarf":
+		return "矮人"
+	case "orc":
+		return "獸人"
+	case "dragonborn":
+		return "龍裔"
+	case "bard":
+		return "吟遊詩人"
+	case "blacksmith":
+		return "鐵匠"
+	case "merchant":
+		return "商人"
+	case "guard":
+		return "守衛"
+	case "stranger":
+		return "神秘旅人"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func hasMatchingRoleInNPCs(npcs []domain.NPC, spec SpawnedNPCSpec) bool {
+	for _, n := range npcs {
+		if !n.IsPresentInScene() {
+			continue
+		}
+		if strings.Contains(n.Name, spec.Name) || strings.Contains(spec.Name, shortNPCAlias(n.Name)) {
+			return true
+		}
+		if spec.Race != "" && spec.Race != "人類" && strings.EqualFold(n.Race, spec.Race) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectlyAddressingNPC(content, name string, spec SpawnedNPCSpec) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	candidates := []string{}
+	if short := shortNPCAlias(name); short != "" {
+		candidates = append(candidates, short)
+	}
+	if name != "" && name != shortNPCAlias(name) {
+		candidates = append(candidates, name)
+	}
+	if spec.Race != "" && spec.Race != "人類" {
+		candidates = append(candidates, spec.Race, "女"+spec.Race, "男"+spec.Race)
+	}
+	if spec.RPGClass != "" && spec.RPGClass != "旅人" {
+		candidates = append(candidates, spec.RPGClass)
+	}
+	lower := strings.ToLower(trimmed)
+	for _, target := range candidates {
+		t := strings.TrimSpace(target)
+		if t == "" {
+			continue
+		}
+		for _, prefix := range []string{"對", "向", "跟", "與", "和", "朝", "去了", "走過去", "走向", "請"} {
+			if strings.Contains(trimmed, prefix+t) ||
+				strings.Contains(trimmed, prefix+"那位"+t) ||
+				strings.Contains(trimmed, prefix+"那個"+t) ||
+				strings.Contains(trimmed, prefix+"角落的"+t) ||
+				strings.Contains(trimmed, prefix+"吧台旁的"+t) {
+				return true
+			}
+		}
+		tLower := strings.ToLower(t)
+		for _, engVerb := range []string{"greet ", "hello ", "talk to ", "speak to ", "approach ", "approached "} {
+			if strings.Contains(lower, engVerb+tLower) ||
+				strings.Contains(lower, engVerb+"the "+tLower) ||
+				strings.Contains(lower, engVerb+"the female "+tLower) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(lower, "greet the female elf") || strings.Contains(lower, "talk to the female elf") || strings.Contains(lower, "speak to the female elf") {
+		return true
+	}
+	return false
+}
+
+func isSpawnedNPCEngaged(name string, spec SpawnedNPCSpec, engagedNames []string, content string) bool {
+	if isNPCNameInList(name, engagedNames) {
+		return true
+	}
+	for _, cand := range engagedNames {
+		c := strings.TrimSpace(cand)
+		if c == "" {
+			continue
+		}
+		if (spec.AppearanceSummary != "" && strings.Contains(spec.AppearanceSummary, c)) ||
+			(spec.Race != "" && strings.Contains(c, spec.Race)) ||
+			(spec.RPGClass != "" && strings.Contains(c, spec.RPGClass)) {
+			return true
+		}
+	}
+	if len(engagedNames) == 0 && !isMereObservationOnly(content) && isDirectlyAddressingNPC(content, name, spec) {
+		return true
+	}
+	return false
 }

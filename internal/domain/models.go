@@ -14,6 +14,9 @@ import (
 
 const EngineName = "go"
 
+// AppVersion holds the deployed SemVer tag injected at build time via ldflags.
+var AppVersion = "dev"
+
 type SenderType string
 
 const (
@@ -162,6 +165,7 @@ type HealthResponse struct {
 	Status    string             `json:"status"`
 	Service   string             `json:"service"`
 	Engine    string             `json:"engine"`
+	Version   string             `json:"version,omitempty"`
 	Timestamp string             `json:"timestamp"`
 	LLM       *LLMStatusSnapshot `json:"llm,omitempty"`
 }

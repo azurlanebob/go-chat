@@ -39,7 +39,7 @@ func TestHealthzMatchesOpenAPIContract(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if resp.Status != "ok" || resp.Service != "chat-hotpath" || resp.Engine != "go" || resp.Timestamp == "" {
+	if resp.Status != "ok" || resp.Service != "chat-hotpath" || resp.Engine != "go" || resp.Version == "" || resp.Timestamp == "" {
 		t.Fatalf("unexpected healthz payload: %+v", resp)
 	}
 }
