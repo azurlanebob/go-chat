@@ -757,7 +757,8 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
 		       COALESCE(n.life_goal, ''), n.personality_profile,
 		       COALESCE(n.mobility, 'anchored'), COALESCE(n.home_location, ''),
-		       COALESCE(n.appearance_summary, ''), COALESCE(n.is_dynamic, 0),
+		       COALESCE(n.appearance_summary, ''), COALESCE(n.appearance_seed_prompt, ''),
+		       COALESCE(n.visual_seed, 0), COALESCE(n.is_dynamic, 0),
 		       COALESCE(n.spawned_room_id, ''),
 		       COALESCE(rn.location, COALESCE(n.home_location, '')),
 		       COALESCE(rn.is_active, 1), COALESCE(rn.is_engaged, 0),
@@ -791,6 +792,8 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.Mobility,
 			&npc.HomeLocation,
 			&npc.AppearanceSummary,
+			&npc.AppearanceSeedPrompt,
+			&npc.VisualSeed,
 			&npc.IsDynamic,
 			&npc.SpawnedRoomID,
 			&npc.Location,
@@ -809,7 +812,23 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		}
 		npcs = append(npcs, npc)
 	}
-	return npcs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(npcs) > 0 {
+		ids := make([]string, 0, len(npcs))
+		for _, n := range npcs {
+			ids = append(ids, n.ID)
+		}
+		if avMap, aErr := r.ListNPCAvatarsBatch(ctx, ids, -1); aErr == nil {
+			for i := range npcs {
+				if list := avMap[npcs[i].ID]; len(list) > 0 {
+					npcs[i].Avatars = list
+				}
+			}
+		}
+	}
+	return npcs, nil
 }
 
 func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string, npc domain.NPC) error {
@@ -839,12 +858,18 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 		mood = "平靜"
 	}
 
+	var visualSeed any
+	if npc.VisualSeed > 0 {
+		visualSeed = npc.VisualSeed
+	}
+
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
 			id, name, race, rpg_class, persona_prompt, speaking_style, life_goal,
 			personality_profile, mobility, home_location, appearance_summary,
+			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			name = VALUES(name),
 			race = VALUES(race),
@@ -856,9 +881,12 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			mobility = VALUES(mobility),
 			home_location = VALUES(home_location),
 			appearance_summary = VALUES(appearance_summary),
+			appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), VALUES(appearance_seed_prompt)),
+			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
 	`, npc.ID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal),
 		nullableBytes(profileBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
+		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
 	if err != nil {
 		return err
@@ -885,6 +913,154 @@ func (r *TiDBMessageRepository) SaveRoomNPCStates(ctx context.Context, roomID st
 		}
 	}
 	return nil
+}
+
+func (r *TiDBMessageRepository) ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {
+	if npcID == "" {
+		return nil, nil
+	}
+	m, err := r.ListNPCAvatarsBatch(ctx, []string{npcID}, maxStarTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	return m[npcID], nil
+}
+
+func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error) {
+	out := make(map[string][]domain.NPCAvatar)
+	if len(npcIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, 0, len(npcIDs))
+	args := make([]any, 0, len(npcIDs)+1)
+	for _, id := range npcIDs {
+		if id == "" {
+			continue
+		}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(placeholders) == 0 {
+		return out, nil
+	}
+
+	whereClause := fmt.Sprintf("npc_id IN (%s)", strings.Join(placeholders, ","))
+	if maxStarTimestamp >= 0 {
+		whereClause += " AND effective_star_timestamp <= ?"
+		args = append(args, maxStarTimestamp)
+	}
+
+	q := fmt.Sprintf(`
+		SELECT id, npc_id, effective_star_time, COALESCE(effective_star_timestamp, 0),
+		       image_url, COALESCE(visual_prompt, ''), COALESCE(appearance_delta, ''),
+		       COALESCE(trigger_reason, 'initial_spawn'), COALESCE(source_message_id, ''), created_at
+		FROM npc_avatars
+		WHERE %s
+		ORDER BY effective_star_timestamp ASC, created_at ASC, id ASC
+	`, whereClause)
+
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			av        domain.NPCAvatar
+			starRaw   []byte
+			createdAt time.Time
+		)
+		if err := rows.Scan(
+			&av.ID,
+			&av.NPCID,
+			&starRaw,
+			&av.EffectiveStarTimestamp,
+			&av.ImageURL,
+			&av.VisualPrompt,
+			&av.AppearanceDelta,
+			&av.TriggerReason,
+			&av.SourceMessageID,
+			&createdAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(starRaw) > 0 {
+			var st domain.StarTime
+			if json.Unmarshal(starRaw, &st) == nil {
+				norm := st.Normalize()
+				av.EffectiveStarTime = &norm
+			}
+		}
+		av.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		out[av.NPCID] = append(out[av.NPCID], av)
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar domain.NPCAvatar) error {
+	if avatar.NPCID == "" || avatar.ImageURL == "" {
+		return nil
+	}
+	if avatar.ID == "" {
+		avatar.ID = domain.NewULID()
+	}
+	var starJSON []byte
+	starTs := avatar.EffectiveStarTimestamp
+	if avatar.EffectiveStarTime != nil {
+		norm := avatar.EffectiveStarTime.Normalize()
+		starJSON, _ = json.Marshal(norm)
+		if starTs == 0 {
+			starTs = norm.ToTimestamp()
+		}
+	}
+	reason := avatar.TriggerReason
+	if reason == "" {
+		reason = domain.AvatarTriggerInitialSpawn
+	}
+	createdAt := time.Now().UTC()
+	if avatar.CreatedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, avatar.CreatedAt); err == nil {
+			createdAt = parsed
+		}
+	}
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO npc_avatars (
+			id, npc_id, effective_star_time, effective_star_timestamp,
+			image_url, visual_prompt, appearance_delta, trigger_reason, source_message_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			image_url = VALUES(image_url)
+	`, avatar.ID, avatar.NPCID, nullableBytes(starJSON), starTs,
+		avatar.ImageURL, nullableStr(avatar.VisualPrompt), nullableStr(avatar.AppearanceDelta),
+		reason, nullableStr(avatar.SourceMessageID), createdAt)
+	if err != nil {
+		return err
+	}
+
+	_, _ = r.db.ExecContext(ctx, `
+		UPDATE npcs SET avatar_url = ?, updated_at = ? WHERE id = ? AND (avatar_url IS NULL OR avatar_url = '')
+	`, avatar.ImageURL, createdAt, avatar.NPCID)
+	return nil
+}
+
+func (r *TiDBMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
+	if npcID == "" {
+		return nil
+	}
+	var seedParam any
+	if visualSeed > 0 {
+		seedParam = visualSeed
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE npcs
+		SET appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), ?),
+		    visual_seed = COALESCE(visual_seed, ?),
+		    updated_at = ?
+		WHERE id = ?
+	`, nullableStr(appearanceSeedPrompt), seedParam, time.Now().UTC(), npcID)
+	return err
 }
 
 func nullableStr(s string) any {

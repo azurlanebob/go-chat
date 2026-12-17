@@ -125,6 +125,21 @@ func main() {
 	// 4. Dependency Injection & HTTP/WS Server
 	hotPathSvc := service.NewHotPathService(repo, cache, logger)
 	sceneDirector := director.NewSceneDirector(repo, cache, broker, streamer, cfg.MaxTurnsPerRound, logger)
+
+	avatarGen := director.NewCloudflareWorkersAIGenerator(cfg.CloudflareAccountID, cfg.CloudflareAIToken, cfg.CloudflareAIModel)
+	r2Uploader := repository.NewCloudflareR2Uploader(cfg.CloudflareAccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2BucketName, cfg.R2PublicURL)
+	if avatarGen.Configured() && r2Uploader.Configured() {
+		sceneDirector.SetAvatarPipeline(avatarGen, r2Uploader, cfg.AvatarDailyLimit, time.Duration(cfg.AvatarCooldownSec)*time.Second)
+		logger.Info("avatar.workers_ai_pipeline_enabled",
+			"model", cfg.CloudflareAIModel,
+			"bucket", cfg.R2BucketName,
+			"daily_limit", cfg.AvatarDailyLimit,
+			"cooldown_sec", cfg.AvatarCooldownSec,
+		)
+	} else {
+		logger.Info("avatar.workers_ai_pipeline_disabled_missing_credentials")
+	}
+
 	handler := httpapi.NewHandler(hotPathSvc, sceneDirector, broker, logger)
 
 	srv := &http.Server{

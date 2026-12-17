@@ -15,6 +15,7 @@ type SpawnedNPCSpec struct {
 	Race              string   `json:"race"`
 	RPGClass          string   `json:"rpg_class"`
 	AppearanceSummary string   `json:"appearance_summary"`
+	AppearanceSeedEN  string   `json:"appearance_seed_en"`
 	PersonaPrompt     string   `json:"persona_prompt"`
 	SpeakingStyle     string   `json:"speaking_style"`
 	LifeGoal          string   `json:"life_goal"`
@@ -187,6 +188,7 @@ func BuildSceneTransitionPrompts(
       "race": "人類",
       "rpg_class": "農夫",
       "appearance_summary": "肉眼可見外觀簡述",
+      "appearance_seed_en": "Strictly visible English physical traits for portrait consistency (e.g. youthful human male farmer, weathered tan skin, short brown hair, woven straw hat, simple linen tunic; NO hidden class, age number, or secret)",
       "persona_prompt": "角色背景與當下情境",
       "speaking_style": "說話語氣",
       "life_goal": "短期或人生目標",
@@ -571,8 +573,9 @@ func ApplySceneTransitionToRoom(
 			if susp <= 0 || susp > 100 {
 				susp = 40
 			}
+			npcID := "npc-dyn-" + strings.ToLower(domain.NewULID())
 			newNPC := domain.NPC{
-				ID:                      "npc-dyn-" + strings.ToLower(domain.NewULID()),
+				ID:                      npcID,
 				Name:                    name,
 				Race:                    fallbackStr(spec.Race, "人類"),
 				RPGClass:                fallbackStr(spec.RPGClass, "旅人"),
@@ -582,6 +585,8 @@ func ApplySceneTransitionToRoom(
 				Mobility:                domain.NPCMobilityAnchored,
 				HomeLocation:            targetLoc,
 				AppearanceSummary:       fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
+				AppearanceSeedPrompt:    strings.TrimSpace(spec.AppearanceSeedEN),
+				VisualSeed:              DeriveVisualSeed(npcID),
 				IsDynamic:               true,
 				SpawnedRoomID:           rc.RoomID,
 				Location:                targetLoc,
@@ -596,6 +601,9 @@ func ApplySceneTransitionToRoom(
 					Curiosity:      65,
 					Traits:         spec.Traits,
 				},
+			}
+			if newNPC.AppearanceSeedPrompt == "" {
+				newNPC.AppearanceSeedPrompt = BuildDefaultAppearanceSeedPrompt(newNPC)
 			}
 			rc.NPCs = append(rc.NPCs, newNPC)
 			newlySpawned = append(newlySpawned, newNPC)

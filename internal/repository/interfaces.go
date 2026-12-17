@@ -41,6 +41,20 @@ type RoomNPCRepository interface {
 	SaveRoomNPCStates(ctx context.Context, roomID string, npcs []domain.NPC) error
 }
 
+// NPCAvatarRepository persists and queries append-only NPC avatar timelines ordered by Star Calendar.
+type NPCAvatarRepository interface {
+	// ListNPCAvatars returns avatars for npcID. When maxStarTimestamp >= 0, enforces effective_star_timestamp <= maxStarTimestamp.
+	ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error)
+	ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error)
+	AppendNPCAvatar(ctx context.Context, avatar domain.NPCAvatar) error
+	UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error
+}
+
+// ObjectUploader uploads generated binary assets to S3-compatible object storage (e.g. Cloudflare R2).
+type ObjectUploader interface {
+	PutObject(ctx context.Context, objectKey, contentType string, body []byte) (publicURL string, err error)
+}
+
 // HotCache caches the newest messages per room to absorb frequent room-open reads.
 type HotCache interface {
 	GetLatest(ctx context.Context, roomID string, limit int) ([]domain.Message, bool, error)

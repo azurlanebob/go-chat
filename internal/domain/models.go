@@ -63,6 +63,7 @@ type Message struct {
 	IsTranslated       bool           `json:"is_translated,omitempty"`
 	TranslationPending bool           `json:"translation_pending,omitempty"`
 	AttachmentURL      *string        `json:"attachment_url"`
+	SenderAvatarURL    *string        `json:"sender_avatar_url,omitempty"`
 	SceneSnapshot      *SceneSnapshot `json:"scene_snapshot"`
 	StarTimestamp      int64          `json:"star_timestamp,omitempty"`
 	CreatedAt          string         `json:"created_at"`
@@ -178,19 +179,41 @@ type NPCPersonalityProfile struct {
 	Traits         []string `json:"traits,omitempty"`
 }
 
+const (
+	AvatarTriggerInitialSpawn      = "initial_spawn"
+	AvatarTriggerEquipmentChanged  = "equipment_changed"
+	AvatarTriggerAppearanceChanged = "appearance_changed"
+)
+
+type NPCAvatar struct {
+	ID                     string    `json:"id"`
+	NPCID                  string    `json:"npc_id"`
+	EffectiveStarTime      *StarTime `json:"effective_star_time,omitempty"`
+	EffectiveStarTimestamp int64     `json:"effective_star_timestamp"`
+	ImageURL               string    `json:"image_url"`
+	VisualPrompt           string    `json:"visual_prompt,omitempty"`
+	AppearanceDelta        string    `json:"appearance_delta,omitempty"`
+	TriggerReason          string    `json:"trigger_reason"`
+	SourceMessageID        string    `json:"source_message_id,omitempty"`
+	CreatedAt              string    `json:"created_at,omitempty"`
+}
+
 type NPC struct {
 	ID                      string                 `json:"id"`
 	Name                    string                 `json:"name"`
 	Race                    string                 `json:"race,omitempty"`
 	RPGClass                string                 `json:"rpg_class,omitempty"`
 	AvatarURL               string                 `json:"avatar_url,omitempty"`
-	PersonaPrompt           string                 `json:"persona_prompt"`
-	SpeakingStyle           string                 `json:"speaking_style"`
+	Avatars                 []NPCAvatar            `json:"avatars,omitempty"`
+	PersonaPrompt           string                 `json:"persona_prompt,omitempty"`
+	SpeakingStyle           string                 `json:"speaking_style,omitempty"`
 	LifeGoal                string                 `json:"life_goal,omitempty"`
 	PersonalityProfile      *NPCPersonalityProfile `json:"personality_profile,omitempty"`
 	Mobility                string                 `json:"mobility,omitempty"` // "anchored" | "companion"
 	HomeLocation            string                 `json:"home_location,omitempty"`
 	AppearanceSummary       string                 `json:"appearance_summary,omitempty"`
+	AppearanceSeedPrompt    string                 `json:"appearance_seed_prompt,omitempty"`
+	VisualSeed              int64                  `json:"visual_seed,omitempty"`
 	IsDynamic               bool                   `json:"is_dynamic,omitempty"`
 	SpawnedRoomID           string                 `json:"spawned_room_id,omitempty"`
 	Location                string                 `json:"location,omitempty"`
@@ -198,6 +221,63 @@ type NPC struct {
 	IsEngaged               bool                   `json:"is_engaged"`
 	Mood                    string                 `json:"mood,omitempty"`
 	DiscoveredStarTimestamp int64                  `json:"discovered_star_timestamp,omitempty"`
+}
+
+// ResolveNPCAvatarAt filters an NPC's append-only avatar timeline strictly to
+// effective_star_timestamp <= asOfStarTimestamp (when asOfStarTimestamp >= 0) and
+// returns the active URL plus the causally safe slice.
+func ResolveNPCAvatarAt(avatars []NPCAvatar, asOfStarTimestamp int64) (string, []NPCAvatar) {
+	if len(avatars) == 0 {
+		return "", nil
+	}
+	filtered := make([]NPCAvatar, 0, len(avatars))
+	for _, av := range avatars {
+		if asOfStarTimestamp >= 0 && av.EffectiveStarTimestamp > asOfStarTimestamp {
+			continue
+		}
+		// Strip internal prompt engineering before sending to client payloads
+		clean := av
+		clean.VisualPrompt = ""
+		filtered = append(filtered, clean)
+	}
+	if len(filtered) == 0 {
+		return "", nil
+	}
+	best := filtered[0]
+	for _, av := range filtered[1:] {
+		if av.EffectiveStarTimestamp > best.EffectiveStarTimestamp ||
+			(av.EffectiveStarTimestamp == best.EffectiveStarTimestamp && av.ID > best.ID) {
+			best = av
+		}
+	}
+	return best.ImageURL, filtered
+}
+
+// SanitizeNPCForViewer strips unrevealed internal attributes (rpg_class, persona_prompt,
+// life_goal, suspicion scores, visual_seed) and enforces Star Calendar causality on avatars.
+func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64) NPC {
+	out := npc
+	out.RPGClass = ""
+	out.PersonaPrompt = ""
+	out.SpeakingStyle = ""
+	out.LifeGoal = ""
+	out.PersonalityProfile = nil
+	out.AppearanceSeedPrompt = ""
+	out.VisualSeed = 0
+
+	source := timeline
+	if len(source) == 0 {
+		source = npc.Avatars
+	}
+	if len(source) > 0 {
+		resolvedURL, filtered := ResolveNPCAvatarAt(source, asOfStarTimestamp)
+		out.AvatarURL = resolvedURL
+		out.Avatars = filtered
+	} else {
+		out.AvatarURL = ""
+		out.Avatars = nil
+	}
+	return out
 }
 
 const (
@@ -457,7 +537,14 @@ func (rc RoomContext) Clone() RoomContext {
 		}
 		out.Scene.LocationTranslations = locTr
 	}
-	out.NPCs = append([]NPC(nil), rc.NPCs...)
+	out.NPCs = make([]NPC, len(rc.NPCs))
+	for i, npc := range rc.NPCs {
+		copied := npc
+		if len(npc.Avatars) > 0 {
+			copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
+		}
+		out.NPCs[i] = copied
+	}
 	out.LocationHistory = append([]string(nil), rc.LocationHistory...)
 	return out
 }
@@ -474,14 +561,20 @@ func (rc RoomContext) ActiveNPCs() []NPC {
 }
 
 type WSEvent struct {
-	Type              string                   `json:"type"`
-	RoomID            string                   `json:"room_id,omitempty"`
-	MessageID         string                   `json:"message_id,omitempty"`
-	MessageIDs        []string                 `json:"message_ids,omitempty"`
-	SenderType        SenderType               `json:"sender_type,omitempty"`
-	SenderID          string                   `json:"sender_id,omitempty"`
-	SenderName        string                   `json:"sender_name,omitempty"`
-	CharacterID       string                   `json:"character_id,omitempty"`
+	Type                   string                   `json:"type"`
+	RoomID                 string                   `json:"room_id,omitempty"`
+	MessageID              string                   `json:"message_id,omitempty"`
+	MessageIDs             []string                 `json:"message_ids,omitempty"`
+	SenderType             SenderType               `json:"sender_type,omitempty"`
+	SenderID               string                   `json:"sender_id,omitempty"`
+	SenderName             string                   `json:"sender_name,omitempty"`
+	SenderAvatarURL        string                   `json:"sender_avatar_url,omitempty"`
+	NPCID                  string                   `json:"npc_id,omitempty"`
+	Avatar                 *NPCAvatar               `json:"avatar,omitempty"`
+	AvatarURL              string                   `json:"avatar_url,omitempty"`
+	EffectiveStarTimestamp int64                    `json:"effective_star_timestamp,omitempty"`
+	StarTimestamp          int64                    `json:"star_timestamp,omitempty"`
+	CharacterID            string                   `json:"character_id,omitempty"`
 	CharacterName     string                   `json:"character_name,omitempty"`
 	VisibilityProfile *VisibilityProfile       `json:"visibility_profile,omitempty"`
 	IdentityCard      *IdentityCard            `json:"identity_card,omitempty"`

@@ -28,9 +28,12 @@ type MemoryMessageRepository struct {
 	knowledge    map[string][]domain.NPCKnowledgeFact
 	rooms        map[string]domain.SceneSnapshot
 	roomNPCs     map[string][]domain.NPC
+	npcAvatars   map[string][]domain.NPCAvatar
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
+	zeroST := domain.StarTime{Year: 0, Month: 1, Day: 1, Hour: 0, Minute: 0}
+	now := time.Now().UTC().Format(time.RFC3339)
 	return &MemoryMessageRepository{
 		messages:     make(map[string][]domain.Message),
 		translations: make(map[string]map[string]string),
@@ -39,6 +42,32 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		knowledge:    make(map[string][]domain.NPCKnowledgeFact),
 		rooms:        make(map[string]domain.SceneSnapshot),
 		roomNPCs:     make(map[string][]domain.NPC),
+		npcAvatars: map[string][]domain.NPCAvatar{
+			"npc-innkeeper": {
+				{
+					ID:                     "01JFAVATAR0000000000000001",
+					NPCID:                  "npc-innkeeper",
+					EffectiveStarTime:      &zeroST,
+					EffectiveStarTimestamp: 0,
+					ImageURL:               "https://cdn.azurlane.uk/npcs/npc-innkeeper/0_initial.jpg",
+					AppearanceDelta:        "Initial baseline appearance",
+					TriggerReason:          domain.AvatarTriggerInitialSpawn,
+					CreatedAt:              now,
+				},
+			},
+			"npc-knight": {
+				{
+					ID:                     "01JFAVATAR0000000000000002",
+					NPCID:                  "npc-knight",
+					EffectiveStarTime:      &zeroST,
+					EffectiveStarTimestamp: 0,
+					ImageURL:               "https://cdn.azurlane.uk/npcs/npc-knight/0_initial.jpg",
+					AppearanceDelta:        "Initial baseline appearance",
+					TriggerReason:          domain.AvatarTriggerInitialSpawn,
+					CreatedAt:              now,
+				},
+			},
+		},
 	}
 }
 
@@ -259,6 +288,106 @@ func (r *MemoryMessageRepository) SaveRoomNPCStates(_ context.Context, roomID st
 	copy(copied, npcs)
 	r.roomNPCs[roomID] = copied
 	return nil
+}
+
+func (r *MemoryMessageRepository) ListNPCAvatars(_ context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {
+	if npcID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return filterMemoryAvatars(r.npcAvatars[npcID], maxStarTimestamp), nil
+}
+
+func (r *MemoryMessageRepository) ListNPCAvatarsBatch(_ context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string][]domain.NPCAvatar, len(npcIDs))
+	for _, id := range npcIDs {
+		if id == "" {
+			continue
+		}
+		if list := filterMemoryAvatars(r.npcAvatars[id], maxStarTimestamp); len(list) > 0 {
+			out[id] = list
+		}
+	}
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) AppendNPCAvatar(_ context.Context, avatar domain.NPCAvatar) error {
+	if avatar.NPCID == "" || avatar.ImageURL == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if avatar.ID == "" {
+		avatar.ID = domain.NewULID()
+	}
+	if avatar.CreatedAt == "" {
+		avatar.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if avatar.EffectiveStarTime != nil && avatar.EffectiveStarTimestamp == 0 {
+		avatar.EffectiveStarTimestamp = avatar.EffectiveStarTime.ToTimestamp()
+	}
+	for _, existing := range r.npcAvatars[avatar.NPCID] {
+		if existing.ID == avatar.ID {
+			return nil
+		}
+	}
+	r.npcAvatars[avatar.NPCID] = append(r.npcAvatars[avatar.NPCID], avatar)
+	// Also keep in-memory roomNPCs AvatarURL synced
+	for roomID, list := range r.roomNPCs {
+		for i := range list {
+			if list[i].ID == avatar.NPCID {
+				list[i].AvatarURL = avatar.ImageURL
+				list[i].Avatars = append(list[i].Avatars, avatar)
+			}
+		}
+		r.roomNPCs[roomID] = list
+	}
+	return nil
+}
+
+func (r *MemoryMessageRepository) UpdateNPCVisualSeed(_ context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
+	if npcID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for roomID, list := range r.roomNPCs {
+		for i := range list {
+			if list[i].ID == npcID {
+				if appearanceSeedPrompt != "" && list[i].AppearanceSeedPrompt == "" {
+					list[i].AppearanceSeedPrompt = appearanceSeedPrompt
+				}
+				if visualSeed != 0 && list[i].VisualSeed == 0 {
+					list[i].VisualSeed = visualSeed
+				}
+			}
+		}
+		r.roomNPCs[roomID] = list
+	}
+	return nil
+}
+
+func filterMemoryAvatars(list []domain.NPCAvatar, maxStarTimestamp int64) []domain.NPCAvatar {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]domain.NPCAvatar, 0, len(list))
+	for _, av := range list {
+		if maxStarTimestamp >= 0 && av.EffectiveStarTimestamp > maxStarTimestamp {
+			continue
+		}
+		out = append(out, av)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
+			return out[i].EffectiveStarTimestamp < out[j].EffectiveStarTimestamp
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (r *MemoryMessageRepository) SaveMessage(_ context.Context, msg domain.Message) error {
