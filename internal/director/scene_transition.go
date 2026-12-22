@@ -691,34 +691,24 @@ func ApplySceneTransitionToRoomWithWorld(
 				continue
 			}
 
-			susp := spec.SuspicionLevel
-			if susp <= 0 || susp > 100 {
-				susp = 40
-			}
-			prof := &domain.NPCPersonalityProfile{
-				Courage:        50,
-				Suspicion:      susp,
-				Proactivity:    65,
-				Altruism:       60,
-				Extroversion:   60,
-				Directness:     60,
-				SuspicionLevel: susp,
-				Warmth:         60,
-				Curiosity:      65,
-				Traits:         spec.Traits,
-			}
-			prof.NormalizeDimensions()
-
 			npcID := "npc-dyn-" + strings.ToLower(domain.NewULID())
+			rpgClass := fallbackStr(spec.RPGClass, defaultOrigin)
+			prof, anomalies := RollNPCPersonality(wp, rpgClass+" "+name, DerivePersonalitySeed(npcID))
+			if len(spec.Traits) > 0 {
+				prof.Traits = append([]string(nil), spec.Traits...)
+			}
+
 			newNPC := domain.NPC{
 				ID:                      npcID,
 				WorldID:                 worldID,
 				Name:                    name,
 				Race:                    fallbackStr(spec.Race, defaultRace),
-				RPGClass:                fallbackStr(spec.RPGClass, defaultOrigin),
+				RPGClass:                rpgClass,
 				PersonaPrompt:           fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
 				SpeakingStyle:           fallbackStr(spec.SpeakingStyle, "自然親切"),
 				LifeGoal:                strings.TrimSpace(spec.LifeGoal),
+				SurfacePersona:          prof.SurfacePersona,
+				Anomalies:               anomalies,
 				Mobility:                domain.NPCMobilityAnchored,
 				HomeLocation:            targetLoc,
 				AppearanceSummary:       fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
@@ -732,6 +722,11 @@ func ApplySceneTransitionToRoomWithWorld(
 				Mood:                    "平靜",
 				DiscoveredStarTimestamp: starTs,
 				PersonalityProfile:      prof,
+			}
+			for i := range newNPC.Anomalies {
+				if strings.TrimSpace(newNPC.Anomalies[i].BackstoryEN) == "" {
+					newNPC.Anomalies[i].BackstoryEN = BuildFallbackAnomalyBackstoryEN(newNPC, newNPC.Anomalies[i], wp)
+				}
 			}
 			if newNPC.AppearanceSeedPrompt == "" {
 				newNPC.AppearanceSeedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(newNPC, wp)

@@ -15,15 +15,18 @@ import (
 
 // TurnSpec describes a single planned speaker turn (either scene narrator or an NPC).
 type TurnSpec struct {
-	SenderType  domain.SenderType
-	BeatType    BeatType
-	SenderID    string
-	SenderName  string
-	NPC         *domain.NPC
-	Speaker     *domain.PlayerCharacterContext
-	KnownFacts  []domain.NPCKnowledgeFact
-	PassiveNPCs []domain.NPC
-	FactNotes   []string
+	SenderType     domain.SenderType
+	BeatType       BeatType
+	SenderID       string
+	SenderName     string
+	NPC            *domain.NPC
+	Speaker        *domain.PlayerCharacterContext
+	KnownFacts     []domain.NPCKnowledgeFact
+	PassiveNPCs    []domain.NPC
+	FactNotes      []string
+	Relationship   *domain.NPCPlayerRelationship
+	MemorySummary  *domain.NPCMemorySummary
+	RecentThoughts []string
 }
 
 type worldPackContextKey struct{}
@@ -288,8 +291,37 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
 		sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
 	}
+	if strings.TrimSpace(turn.NPC.ShortTermGoal) != "" {
+		sb.WriteString(fmt.Sprintf("\n你目前的短期目標：%s。", turn.NPC.ShortTermGoal))
+	}
 	if turn.NPC.PersonalityProfile != nil {
-		sb.WriteString("\n" + formatNPCPersonality(turn.NPC.PersonalityProfile))
+		prof := *turn.NPC.PersonalityProfile
+		if turn.NPC.SurfacePersona != "" && prof.SurfacePersona == "" {
+			prof.SurfacePersona = turn.NPC.SurfacePersona
+		}
+		sb.WriteString("\n" + formatNPCPersonality(&prof))
+	} else if strings.TrimSpace(turn.NPC.SurfacePersona) != "" {
+		sb.WriteString(fmt.Sprintf("\n外顯面具：對外維持「%s」形象，真實算計深藏心底。", turn.NPC.SurfacePersona))
+	}
+	if len(turn.NPC.Anomalies) > 0 {
+		var anchors []string
+		for _, a := range turn.NPC.Anomalies {
+			if strings.TrimSpace(a.BackstoryEN) != "" {
+				anchors = append(anchors, fmt.Sprintf("%s (%s): %s", a.Dimension, a.Direction, a.BackstoryEN))
+			}
+		}
+		if len(anchors) > 0 {
+			sb.WriteString("\n性格異常錨點與過往經歷（影響你潛意識反應，勿直接背誦）：" + strings.Join(anchors, " | "))
+		}
+	}
+	if relNote := formatNPCRelationshipPromptNote(turn.Relationship); relNote != "" {
+		sb.WriteString("\n" + relNote)
+	}
+	if memNote := formatNPCMemoryPromptNote(turn.MemorySummary); memNote != "" {
+		sb.WriteString("\n" + memNote)
+	}
+	if len(turn.RecentThoughts) > 0 {
+		sb.WriteString("\n近期私密內心獨白（僅供後端連貫心機，嚴禁直接說出口）：" + strings.Join(turn.RecentThoughts, " | "))
 	}
 
 	if turn.Speaker != nil {

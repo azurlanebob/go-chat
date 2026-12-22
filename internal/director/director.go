@@ -54,6 +54,8 @@ type SceneDirector struct {
 	roomNPCRepo        repository.RoomNPCRepository
 	avatarRepo         repository.NPCAvatarRepository
 	worldPackRepo      repository.WorldPackRepository
+	relRepo            repository.NPCRelationshipRepository
+	memRepo            repository.NPCMemoryRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -63,6 +65,7 @@ type SceneDirector struct {
 	completer          LLMCompleter
 	decisionClassifier DecisionClassifier
 	gatekeeper         Layer1Gatekeeper
+	insightChecker     domain.InsightUnlockChecker
 	translator         Translator
 	avatarGen          AvatarGenerator
 	uploader           repository.ObjectUploader
@@ -122,6 +125,14 @@ func NewSceneDirector(
 	if wr, ok := repo.(repository.WorldPackRepository); ok {
 		worldPackRepo = wr
 	}
+	var relRepo repository.NPCRelationshipRepository
+	if rr, ok := repo.(repository.NPCRelationshipRepository); ok {
+		relRepo = rr
+	}
+	var memRepo repository.NPCMemoryRepository
+	if mr, ok := repo.(repository.NPCMemoryRepository); ok {
+		memRepo = mr
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -149,6 +160,8 @@ func NewSceneDirector(
 		roomNPCRepo:        roomNPCRepo,
 		avatarRepo:         avatarRepo,
 		worldPackRepo:      worldPackRepo,
+		relRepo:            relRepo,
+		memRepo:            memRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -157,6 +170,7 @@ func NewSceneDirector(
 		streamer:           streamer,
 		completer:          completer,
 		gatekeeper:         &DefaultLayer1Gatekeeper{},
+		insightChecker:     domain.DefaultInsightUnlockChecker{},
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
@@ -310,6 +324,27 @@ func (d *SceneDirector) SetLayer1Gatekeeper(gk Layer1Gatekeeper) {
 	d.mu.Lock()
 	d.gatekeeper = gk
 	d.mu.Unlock()
+}
+
+// SetInsightUnlockChecker configures conditional unlocking of hidden NPC insights (default: always locked).
+func (d *SceneDirector) SetInsightUnlockChecker(checker domain.InsightUnlockChecker) {
+	if checker == nil {
+		return
+	}
+	d.mu.Lock()
+	d.insightChecker = checker
+	d.mu.Unlock()
+}
+
+// GetInsightUnlockChecker returns the active InsightUnlockChecker (never nil).
+func (d *SceneDirector) GetInsightUnlockChecker() domain.InsightUnlockChecker {
+	d.mu.RLock()
+	c := d.insightChecker
+	d.mu.RUnlock()
+	if c == nil {
+		return domain.DefaultInsightUnlockChecker{}
+	}
+	return c
 }
 
 func (d *SceneDirector) getDecisionClassifier() DecisionClassifier {
@@ -1009,6 +1044,9 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		d.rooms[roomID] = rc.Clone()
 		d.mu.Unlock()
 		d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
+		if len(newlySpawned) > 0 && speaker != nil && speaker.ID != "" {
+			d.scheduleAnomalyBackstoryGeneration(ctx, rc, newlySpawned, wp)
+		}
 
 		updatedScene := rc.Scene
 		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
@@ -1333,8 +1371,9 @@ func (d *SceneDirector) runBackgroundExtraction(
 	}
 
 	inRoomKnowledge := make(map[string][]domain.NPCKnowledgeFact, len(rc.NPCs))
+	worldForKnowledge := fallbackStr(rc.WorldID, speaker.WorldID)
 	for _, npc := range rc.NPCs {
-		facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, npc.ID, speaker.ID, asOfStarTs)
+		facts, err := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, worldForKnowledge, npc.ID, speaker.ID, asOfStarTs)
 		if err == nil {
 			inRoomKnowledge[npc.ID] = facts
 		}
@@ -1599,9 +1638,13 @@ func (d *SceneDirector) runRoundWithChoreography(
 		return nil, nil
 	}
 
-	// Load per-NPC causality-filtered knowledge for all participating NPCs
+	// Load per-NPC causality-filtered knowledge, relationships, and short-term memory summaries
 	npcFacts := make(map[string][]domain.NPCKnowledgeFact)
-	if speaker != nil && speaker.ID != "" && d.knowledgeRepo != nil {
+	npcRels := make(map[string]*domain.NPCPlayerRelationship)
+	npcMems := make(map[string]*domain.NPCMemorySummary)
+	charID := ""
+	if speaker != nil && speaker.ID != "" {
+		charID = speaker.ID
 		for _, beat := range layer1.AllowedBeats {
 			if beat.BeatType == BeatTypeNarrator || beat.SpeakerID == "" {
 				continue
@@ -1609,15 +1652,41 @@ func (d *SceneDirector) runRoundWithChoreography(
 			if _, seen := npcFacts[beat.SpeakerID]; seen {
 				continue
 			}
-			facts, kErr := d.knowledgeRepo.ListNPCKnowledge(ctx, beat.SpeakerID, speaker.ID, asOfStarTs)
-			if kErr != nil {
-				if d.logger != nil {
-					d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", beat.SpeakerID, "character_id", speaker.ID, "error", kErr.Error())
+			if d.knowledgeRepo != nil {
+				facts, kErr := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, wp.ID, beat.SpeakerID, speaker.ID, asOfStarTs)
+				if kErr != nil {
+					if d.logger != nil {
+						d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", beat.SpeakerID, "character_id", speaker.ID, "error", kErr.Error())
+					}
+				} else {
+					npcFacts[beat.SpeakerID] = facts
 				}
-			} else {
-				npcFacts[beat.SpeakerID] = facts
+			}
+			rel, mem := d.loadNPCRelationshipAndMemory(ctx, wp.ID, beat.SpeakerID, speaker.ID)
+			if rel != nil {
+				npcRels[beat.SpeakerID] = rel
+			}
+			if mem != nil {
+				npcMems[beat.SpeakerID] = mem
 			}
 		}
+	}
+
+	// Trim prompt history to the active sliding window when a compressed summary already covers older turns
+	effectiveHistory := history
+	maxWindow := 0
+	hasSummary := false
+	for _, mem := range npcMems {
+		if mem != nil && strings.TrimSpace(mem.Summary) != "" {
+			hasSummary = true
+			w := domain.NormalizeRecentWindowSize(mem.RecentWindowSize)
+			if w > maxWindow {
+				maxWindow = w
+			}
+		}
+	}
+	if hasSummary && maxWindow > 0 && len(effectiveHistory) > maxWindow {
+		effectiveHistory = effectiveHistory[len(effectiveHistory)-maxWindow:]
 	}
 
 	passive := make([]domain.NPC, 0, len(rc.NPCs))
@@ -1647,21 +1716,21 @@ func (d *SceneDirector) runRoundWithChoreography(
 		var priorPublic []SceneBeatOutput
 		allOK := true
 		for _, grp := range groups {
-			beatsOut, gErr := d.generateSceneBeatsJSON(ctx, rc, history, grp.Beats, speaker, npcFacts, layer1, priorPublic, reason, wp)
+			beatsOut, gErr := d.generateSceneBeatsJSON(ctx, rc, effectiveHistory, grp.Beats, speaker, npcFacts, npcRels, npcMems, layer1, priorPublic, reason, wp)
 			if gErr != nil {
 				if d.logger != nil {
 					d.logger.Warn("director.scene_beats_json_fallback", "room_id", rc.RoomID, "group", grp.Signature, "error", gErr.Error())
 				}
 				allOK = false
 				// Degrade remaining beats safely to sequential StreamTurn
-				remTurns := turnSpecsFromBeats(grp.Beats, speaker, npcFacts, passive, layer1.FactNotes)
-				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, history, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+				remTurns := d.buildTurnSpecsWithContext(ctx, rc, grp.Beats, speaker, npcFacts, npcRels, npcMems, passive, layer1.FactNotes, wp.ID)
+				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, effectiveHistory, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
 				if seqErr != nil {
 					return append(generated, seqMsgs...), seqErr
 				}
 				generated = append(generated, seqMsgs...)
 				for _, m := range seqMsgs {
-					history = append(history, m)
+					effectiveHistory = append(effectiveHistory, m)
 					txt := m.Content
 					priorPublic = append(priorPublic, SceneBeatOutput{
 						BeatType:  BeatType(fallbackStr(m.BeatType, string(BeatTypeDialogue))),
@@ -1678,8 +1747,8 @@ func (d *SceneDirector) runRoundWithChoreography(
 			}
 
 			for _, bo := range beatsOut {
-				if bo.InternalThought != "" && bo.SpeakerID != "narrator" {
-					d.recordInternalThought(rc.RoomID, bo.SpeakerID, bo.InternalThought)
+				if bo.SpeakerID != "narrator" {
+					d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, bo.InternalThought, bo.AffinityDelta, bo.ImpressionTags, "", rc.Scene.StarTimestamp)
 				}
 				// Apply leakage sanitizer for uninformed NPCs
 				if bo.SpeakerID != "narrator" {
@@ -1702,21 +1771,23 @@ func (d *SceneDirector) runRoundWithChoreography(
 					return generated, pErr
 				}
 				generated = append(generated, msg)
-				history = append(history, msg)
+				effectiveHistory = append(effectiveHistory, msg)
 				priorPublic = append(priorPublic, bo)
 			}
 		}
 		if allOK || len(generated) > 0 {
+			d.scheduleMemoryCompressionForRound(ctx, rc, history, generated, speaker, wp)
 			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
 			return generated, nil
 		}
 	}
 
-	turns := turnSpecsFromBeats(layer1.AllowedBeats, speaker, npcFacts, passive, layer1.FactNotes)
-	generated, err = d.executeSequentialTurns(ctx, &rc, history, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+	turns := d.buildTurnSpecsWithContext(ctx, rc, layer1.AllowedBeats, speaker, npcFacts, npcRels, npcMems, passive, layer1.FactNotes, wp.ID)
+	generated, err = d.executeSequentialTurns(ctx, &rc, effectiveHistory, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
 	if err != nil {
 		return generated, err
 	}
+	d.scheduleMemoryCompressionForRound(ctx, rc, history, generated, speaker, wp)
 	d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
 	return generated, nil
 }
@@ -1781,6 +1852,56 @@ func choreographyPlanFromTurnSpecs(turns []TurnSpec, includeNarrator bool) Chore
 		}
 	}
 	return plan
+}
+
+func (d *SceneDirector) buildTurnSpecsWithContext(
+	ctx context.Context,
+	rc domain.RoomContext,
+	beats []BeatPlan,
+	speaker *domain.PlayerCharacterContext,
+	npcFacts map[string][]domain.NPCKnowledgeFact,
+	npcRels map[string]*domain.NPCPlayerRelationship,
+	npcMems map[string]*domain.NPCMemorySummary,
+	passive []domain.NPC,
+	factNotes []string,
+	worldID string,
+) []TurnSpec {
+	specs := turnSpecsFromBeats(beats, speaker, npcFacts, passive, factNotes)
+	charID := ""
+	if speaker != nil {
+		charID = speaker.ID
+	}
+	for i := range specs {
+		if specs[i].SenderType != domain.SenderNPC {
+			continue
+		}
+		specs[i].Relationship = npcRels[specs[i].SenderID]
+		specs[i].MemorySummary = npcMems[specs[i].SenderID]
+		specs[i].RecentThoughts = d.recentInternalThoughtsScoped(ctx, worldID, rc.RoomID, specs[i].SenderID, charID)
+	}
+	return specs
+}
+
+func (d *SceneDirector) scheduleMemoryCompressionForRound(
+	ctx context.Context,
+	rc domain.RoomContext,
+	history []domain.Message,
+	generated []domain.Message,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+) {
+	if d.memRepo == nil || speaker == nil || speaker.ID == "" || len(generated) == 0 {
+		return
+	}
+	var roundMsgs []domain.Message
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].SenderType == domain.SenderUser {
+			roundMsgs = append(roundMsgs, history[i])
+			break
+		}
+	}
+	roundMsgs = append(roundMsgs, generated...)
+	d.scheduleMemoryCompression(ctx, rc, roundMsgs, speaker, wp)
 }
 
 func turnSpecsFromBeats(
@@ -2263,6 +2384,16 @@ func (d *SceneDirector) executeSequentialTurns(
 
 		history = append(history, completed)
 		generated = append(generated, completed)
+		if completed.SenderType == domain.SenderNPC && speaker != nil && speaker.ID != "" {
+			latestUserText := ""
+			for i := len(history) - 1; i >= 0; i-- {
+				if history[i].SenderType == domain.SenderUser {
+					latestUserText = history[i].Content
+					break
+				}
+			}
+			d.scheduleTurnSettlement(ctx, *rc, turn, latestUserText, fullContent, speaker, wp)
+		}
 		if !skipAutoTick {
 			speaker, _ = d.incrementConversationTickWithWorld(ctx, rc, speaker, cal, false, wp)
 		}
@@ -2291,9 +2422,13 @@ func (d *SceneDirector) executeSequentialTurns(
 						Speaker:    speaker,
 					}
 					if speaker != nil && speaker.ID != "" && d.knowledgeRepo != nil {
-						if facts, kErr := d.knowledgeRepo.ListNPCKnowledge(ctx, handoffTurn.SenderID, speaker.ID, asOfStarTs); kErr == nil {
+						if facts, kErr := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, wp.ID, handoffTurn.SenderID, speaker.ID, asOfStarTs); kErr == nil {
 							handoffTurn.KnownFacts = facts
 						}
+						rel, mem := d.loadNPCRelationshipAndMemory(ctx, wp.ID, handoffTurn.SenderID, speaker.ID)
+						handoffTurn.Relationship = rel
+						handoffTurn.MemorySummary = mem
+						handoffTurn.RecentThoughts = d.recentInternalThoughtsScoped(ctx, wp.ID, rc.RoomID, handoffTurn.SenderID, speaker.ID)
 					}
 					turns = append(turns, handoffTurn)
 					npcHandoffs++

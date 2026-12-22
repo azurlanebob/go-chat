@@ -20,16 +20,18 @@ type memoryStoryFact struct {
 // MemoryMessageRepository is a thread-safe in-memory repository used for unit tests
 // and local bootstrap before TiDB credentials are attached.
 type MemoryMessageRepository struct {
-	mu           sync.RWMutex
-	messages     map[string][]domain.Message
-	translations map[string]map[string]string // messageID -> locale -> translatedText
-	characters   map[string]domain.PlayerCharacterContext
-	storyFacts   map[string][]memoryStoryFact
-	knowledge    map[string][]domain.NPCKnowledgeFact
-	rooms        map[string]domain.SceneSnapshot
-	roomNPCs     map[string][]domain.NPC
-	npcAvatars   map[string][]domain.NPCAvatar
-	worldPacks   map[string]domain.WorldPack
+	mu            sync.RWMutex
+	messages      map[string][]domain.Message
+	translations  map[string]map[string]string // messageID -> locale -> translatedText
+	characters    map[string]domain.PlayerCharacterContext
+	storyFacts    map[string][]memoryStoryFact
+	knowledge     map[string][]domain.NPCKnowledgeFact // worldID|npcID -> facts
+	relationships map[string]domain.NPCPlayerRelationship
+	memories      map[string]domain.NPCMemorySummary
+	rooms         map[string]domain.SceneSnapshot
+	roomNPCs      map[string][]domain.NPC
+	npcAvatars    map[string][]domain.NPCAvatar
+	worldPacks    map[string]domain.WorldPack
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
@@ -37,13 +39,15 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 	now := time.Now().UTC().Format(time.RFC3339)
 	defaultWP := domain.DefaultMedievalWorldPack()
 	return &MemoryMessageRepository{
-		messages:     make(map[string][]domain.Message),
-		translations: make(map[string]map[string]string),
-		characters:   make(map[string]domain.PlayerCharacterContext),
-		storyFacts:   make(map[string][]memoryStoryFact),
-		knowledge:    make(map[string][]domain.NPCKnowledgeFact),
-		rooms:        make(map[string]domain.SceneSnapshot),
-		roomNPCs:     make(map[string][]domain.NPC),
+		messages:      make(map[string][]domain.Message),
+		translations:  make(map[string]map[string]string),
+		characters:    make(map[string]domain.PlayerCharacterContext),
+		storyFacts:    make(map[string][]memoryStoryFact),
+		knowledge:     make(map[string][]domain.NPCKnowledgeFact),
+		relationships: make(map[string]domain.NPCPlayerRelationship),
+		memories:      make(map[string]domain.NPCMemorySummary),
+		rooms:         make(map[string]domain.SceneSnapshot),
+		roomNPCs:      make(map[string][]domain.NPC),
 		worldPacks: map[string]domain.WorldPack{
 			defaultWP.ID: defaultWP,
 		},
@@ -251,24 +255,40 @@ func hasMemEntry(list domain.CardEntryList, val string) bool {
 func (r *MemoryMessageRepository) SaveNPCKnowledge(_ context.Context, fact domain.NPCKnowledgeFact) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if fact.WorldID == "" {
+		fact.WorldID = domain.DefaultWorldID
+	}
+	if fact.Visibility == "" {
+		fact.Visibility = domain.KnowledgeVisibilityCharacter
+	}
 	if fact.LearnedStarTime != nil && fact.LearnedStarTimestamp == 0 {
 		fact.LearnedStarTimestamp = fact.LearnedStarTime.ToTimestamp()
 	}
-	key := fact.NPCID + "|" + fact.TargetCharID
+	key := fact.WorldID + "|" + fact.NPCID
 	r.knowledge[key] = append(r.knowledge[key], fact)
 	return nil
 }
 
-func (r *MemoryMessageRepository) ListNPCKnowledge(_ context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error) {
+func (r *MemoryMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error) {
+	return r.ListNPCKnowledgeInWorld(ctx, domain.DefaultWorldID, npcID, targetCharacterID, asOfStarTimestamp)
+}
+
+func (r *MemoryMessageRepository) ListNPCKnowledgeInWorld(_ context.Context, worldID, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error) {
 	if npcID == "" || targetCharacterID == "" {
 		return nil, nil
 	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	key := npcID + "|" + targetCharacterID
+	key := worldID + "|" + npcID
 	list := r.knowledge[key]
 	out := make([]domain.NPCKnowledgeFact, 0, len(list))
 	for _, f := range list {
+		if f.TargetCharID != targetCharacterID && f.Visibility != domain.KnowledgeVisibilityWorld {
+			continue
+		}
 		// Causality isolation: ignore facts learned in the future relative to the character's timeline
 		if asOfStarTimestamp > 0 && f.LearnedStarTimestamp > 0 && f.LearnedStarTimestamp > asOfStarTimestamp {
 			continue
@@ -336,6 +356,171 @@ func (r *MemoryMessageRepository) SaveRoomNPCStates(_ context.Context, roomID st
 	copy(copied, npcs)
 	r.roomNPCs[roomID] = copied
 	return nil
+}
+
+func (r *MemoryMessageRepository) UpdateNPCAnomalies(_ context.Context, npcID string, anomalies []domain.NPCAnomaly) error {
+	if npcID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for roomID, list := range r.roomNPCs {
+		for i := range list {
+			if list[i].ID == npcID {
+				list[i].Anomalies = append([]domain.NPCAnomaly(nil), anomalies...)
+			}
+		}
+		r.roomNPCs[roomID] = list
+	}
+	return nil
+}
+
+func relCompositeKey(worldID, npcID, targetCharacterID string) string {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	return worldID + "|" + npcID + "|" + targetCharacterID
+}
+
+func cloneRel(rel domain.NPCPlayerRelationship) domain.NPCPlayerRelationship {
+	cp := rel
+	cp.ImpressionTags = append([]string(nil), rel.ImpressionTags...)
+	cp.RecentThoughts = append([]string(nil), rel.RecentThoughts...)
+	return cp
+}
+
+func (r *MemoryMessageRepository) GetRelationship(_ context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rel, ok := r.relationships[relCompositeKey(worldID, npcID, targetCharacterID)]
+	if !ok {
+		return nil, nil
+	}
+	cp := cloneRel(rel)
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) UpsertRelationship(_ context.Context, rel domain.NPCPlayerRelationship) error {
+	if rel.NPCID == "" || rel.TargetCharacterID == "" {
+		return nil
+	}
+	if rel.WorldID == "" {
+		rel.WorldID = domain.DefaultWorldID
+	}
+	if rel.ID == "" {
+		rel.ID = domain.NewULID()
+	}
+	if rel.AcquaintanceStatus == "" {
+		rel.AcquaintanceStatus = domain.AcquaintanceStranger
+	}
+	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	if len(rel.RecentThoughts) > domain.MaxRecentThoughts {
+		rel.RecentThoughts = append([]string(nil), rel.RecentThoughts[len(rel.RecentThoughts)-domain.MaxRecentThoughts:]...)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.relationships[relCompositeKey(rel.WorldID, rel.NPCID, rel.TargetCharacterID)] = cloneRel(rel)
+	return nil
+}
+
+func (r *MemoryMessageRepository) UpdateRelationshipDelta(_ context.Context, worldID, npcID, targetCharacterID string, affinityDelta int, impressionTags []string, thought string, acquaintanceStatus string, starTs int64) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	key := relCompositeKey(worldID, npcID, targetCharacterID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	rel, ok := r.relationships[key]
+	if !ok {
+		rel = domain.NPCPlayerRelationship{
+			ID:                 domain.NewULID(),
+			WorldID:            worldID,
+			NPCID:              npcID,
+			TargetCharacterID:  targetCharacterID,
+			AcquaintanceStatus: domain.AcquaintanceStranger,
+		}
+	}
+	delta := domain.ClampAffinityDelta(affinityDelta)
+	rel.Affinity = domain.ClampAffinity(rel.Affinity + delta)
+	if acquaintanceStatus != "" {
+		rel.AcquaintanceStatus = acquaintanceStatus
+	} else {
+		rel.AcquaintanceStatus = domain.DeriveAcquaintanceStatus(rel.AcquaintanceStatus, rel.Affinity)
+	}
+	rel.ImpressionTags = mergeUniqueTags(rel.ImpressionTags, impressionTags, 8)
+	rel.RecentThoughts = domain.AppendRecentThought(rel.RecentThoughts, thought)
+	if starTs > 0 {
+		rel.LastInteractionStarTimestamp = starTs
+	}
+	r.relationships[key] = cloneRel(rel)
+	cp := cloneRel(rel)
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) GetMemorySummary(_ context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCMemorySummary, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	mem, ok := r.memories[relCompositeKey(worldID, npcID, targetCharacterID)]
+	if !ok {
+		return nil, nil
+	}
+	cp := mem
+	cp.RecentEvents = append([]domain.NPCMemoryEvent(nil), mem.RecentEvents...)
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) SaveMemorySummary(_ context.Context, mem domain.NPCMemorySummary) error {
+	if mem.NPCID == "" || mem.TargetCharacterID == "" {
+		return nil
+	}
+	if mem.WorldID == "" {
+		mem.WorldID = domain.DefaultWorldID
+	}
+	if mem.ID == "" {
+		mem.ID = domain.NewULID()
+	}
+	mem.RecentWindowSize = domain.NormalizeRecentWindowSize(mem.RecentWindowSize)
+	cp := mem
+	cp.RecentEvents = append([]domain.NPCMemoryEvent(nil), mem.RecentEvents...)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.memories[relCompositeKey(mem.WorldID, mem.NPCID, mem.TargetCharacterID)] = cp
+	return nil
+}
+
+func mergeUniqueTags(existing, incoming []string, capCount int) []string {
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	out := make([]string, 0, len(existing)+len(incoming))
+	for _, t := range existing {
+		clean := strings.TrimSpace(t)
+		if clean == "" || seen[strings.ToLower(clean)] {
+			continue
+		}
+		seen[strings.ToLower(clean)] = true
+		out = append(out, clean)
+	}
+	for _, t := range incoming {
+		clean := strings.TrimSpace(t)
+		if clean == "" || seen[strings.ToLower(clean)] {
+			continue
+		}
+		seen[strings.ToLower(clean)] = true
+		out = append(out, clean)
+	}
+	if capCount > 0 && len(out) > capCount {
+		out = out[len(out)-capCount:]
+	}
+	return out
 }
 
 func (r *MemoryMessageRepository) ListNPCAvatars(_ context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {

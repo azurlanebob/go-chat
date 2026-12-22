@@ -182,6 +182,21 @@ type HealthResponse struct {
 	LLM       *LLMStatusSnapshot `json:"llm,omitempty"`
 }
 
+const (
+	KnowledgeVisibilityCharacter = "character"
+	KnowledgeVisibilityWorld     = "world"
+)
+
+type NPCAnomaly struct {
+	Dimension      string `json:"dimension"`
+	Direction      string `json:"direction"`
+	Offset         int    `json:"offset"`
+	BaselineRange  [2]int `json:"baseline_range"`
+	Value          int    `json:"value"`
+	BackstoryEN    string `json:"backstory_en"`
+	BackstoryLocal string `json:"backstory_local,omitempty"`
+}
+
 type NPCPersonalityProfile struct {
 	Courage        int      `json:"courage,omitempty"`
 	Suspicion      int      `json:"suspicion,omitempty"`
@@ -233,7 +248,8 @@ func (p *NPCPersonalityProfile) NormalizeDimensions() {
 	if p.Courage == 0 {
 		p.Courage = 50
 	}
-	if p.Directness > 0 && p.Directness < 40 && strings.TrimSpace(p.SurfacePersona) == "" {
+	if p.Directness < 40 && strings.TrimSpace(p.SurfacePersona) == "" &&
+		(p.Directness > 0 || p.Courage > 0 || p.Suspicion > 0 || p.Altruism > 0 || p.Extroversion > 0 || p.Proactivity > 0) {
 		p.SurfacePersona = "面具圓滑、言詞保留"
 	}
 }
@@ -269,6 +285,9 @@ type NPC struct {
 	PersonaPrompt           string                 `json:"persona_prompt,omitempty"`
 	SpeakingStyle           string                 `json:"speaking_style,omitempty"`
 	LifeGoal                string                 `json:"life_goal,omitempty"`
+	ShortTermGoal           string                 `json:"short_term_goal,omitempty"`
+	SurfacePersona          string                 `json:"surface_persona,omitempty"`
+	Anomalies               []NPCAnomaly           `json:"anomalies,omitempty"`
 	PersonalityProfile      *NPCPersonalityProfile `json:"personality_profile,omitempty"`
 	Mobility                string                 `json:"mobility,omitempty"` // "anchored" | "companion"
 	HomeLocation            string                 `json:"home_location,omitempty"`
@@ -315,13 +334,17 @@ func ResolveNPCAvatarAt(avatars []NPCAvatar, asOfStarTimestamp int64) (string, [
 }
 
 // SanitizeNPCForViewer strips unrevealed internal attributes (rpg_class, persona_prompt,
-// life_goal, suspicion scores, visual_seed) and enforces Star Calendar causality on avatars.
+// life_goal, short_term_goal, surface_persona, anomalies, 6D personality scores, visual_seed)
+// and enforces Star Calendar causality on avatars.
 func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64) NPC {
 	out := npc
 	out.RPGClass = ""
 	out.PersonaPrompt = ""
 	out.SpeakingStyle = ""
 	out.LifeGoal = ""
+	out.ShortTermGoal = ""
+	out.SurfacePersona = ""
+	out.Anomalies = nil
 	out.PersonalityProfile = nil
 	out.AppearanceSeedPrompt = ""
 	out.VisualSeed = 0
@@ -339,6 +362,167 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 		out.Avatars = nil
 	}
 	return out
+}
+
+// InsightUnlockChecker reserves future RPG skill hooks (such as "Insight" / 洞察)
+// to conditionally reveal hidden NPC attributes while keeping them strictly hidden by default.
+type InsightUnlockChecker interface {
+	CanRevealNPCInsights(characterID, npcID string) bool
+}
+
+// DefaultInsightUnlockChecker always hides internal NPC attributes (default behavior before skill system).
+type DefaultInsightUnlockChecker struct{}
+
+func (DefaultInsightUnlockChecker) CanRevealNPCInsights(_, _ string) bool {
+	return false
+}
+
+// NPCInsightProjection represents the optional conditional insight view returned when
+// InsightUnlockChecker authorizes revealing selected hidden traits to a specific character.
+type NPCInsightProjection struct {
+	Unlocked       bool         `json:"unlocked"`
+	SurfacePersona string       `json:"surface_persona,omitempty"`
+	ShortTermGoal  string       `json:"short_term_goal,omitempty"`
+	Anomalies      []NPCAnomaly `json:"anomalies,omitempty"`
+	Affinity       *int         `json:"affinity,omitempty"`
+	ImpressionTags []string     `json:"impression_tags,omitempty"`
+}
+
+// BuildNPCInsightProjection returns an empty locked projection unless checker returns true.
+func BuildNPCInsightProjection(npc NPC, rel *NPCPlayerRelationship, characterID string, checker InsightUnlockChecker) NPCInsightProjection {
+	if checker == nil || !checker.CanRevealNPCInsights(characterID, npc.ID) {
+		return NPCInsightProjection{Unlocked: false}
+	}
+	proj := NPCInsightProjection{
+		Unlocked:       true,
+		SurfacePersona: npc.SurfacePersona,
+		ShortTermGoal:  npc.ShortTermGoal,
+		Anomalies:      append([]NPCAnomaly(nil), npc.Anomalies...),
+	}
+	if rel != nil {
+		aff := rel.Affinity
+		proj.Affinity = &aff
+		proj.ImpressionTags = append([]string(nil), rel.ImpressionTags...)
+	}
+	return proj
+}
+
+const (
+	AcquaintanceStranger   = "stranger"
+	AcquaintanceAcquainted = "acquainted"
+	AcquaintanceFamiliar   = "familiar"
+	AcquaintanceTrusted    = "trusted"
+	AcquaintanceHostile    = "hostile"
+
+	MinAffinity         = -100
+	MaxAffinity         = 100
+	MaxAffinityDelta    = 20
+	MaxRecentThoughts   = 3
+	MinRecentEvents     = 5
+	MaxRecentEvents     = 10
+	DefaultRecentEvents = 8
+)
+
+// NPCPlayerRelationship tracks isolated per-(world, npc, character) familiarity, clamped affinity,
+// impression tags, and backend-only 1-3 round internal_thought continuity.
+type NPCPlayerRelationship struct {
+	ID                           string   `json:"id"`
+	WorldID                      string   `json:"world_id"`
+	NPCID                        string   `json:"npc_id"`
+	TargetCharacterID            string   `json:"target_character_id"`
+	AcquaintanceStatus           string   `json:"acquaintance_status"`
+	Affinity                     int      `json:"affinity"`
+	ImpressionTags               []string `json:"impression_tags,omitempty"`
+	RecentThoughts               []string `json:"recent_thoughts,omitempty"`
+	LastInteractionStarTimestamp int64    `json:"last_interaction_star_timestamp,omitempty"`
+}
+
+// ClampAffinityDelta enforces the per-turn [-20, +20] affinity delta guardrail.
+func ClampAffinityDelta(delta int) int {
+	if delta > MaxAffinityDelta {
+		return MaxAffinityDelta
+	}
+	if delta < -MaxAffinityDelta {
+		return -MaxAffinityDelta
+	}
+	return delta
+}
+
+// ClampAffinity enforces the [-100, +100] total affinity bounds.
+func ClampAffinity(val int) int {
+	if val > MaxAffinity {
+		return MaxAffinity
+	}
+	if val < MinAffinity {
+		return MinAffinity
+	}
+	return val
+}
+
+// AppendRecentThought appends a non-empty thought and retains only the latest 1-3 rounds.
+func AppendRecentThought(existing []string, thought string) []string {
+	t := strings.TrimSpace(thought)
+	if t == "" {
+		return append([]string(nil), existing...)
+	}
+	out := append(append([]string(nil), existing...), t)
+	if len(out) > MaxRecentThoughts {
+		out = out[len(out)-MaxRecentThoughts:]
+	}
+	return out
+}
+
+// DeriveAcquaintanceStatus computes a natural status label from affinity and existing state.
+func DeriveAcquaintanceStatus(current string, affinity int) string {
+	if affinity <= -40 {
+		return AcquaintanceHostile
+	}
+	if affinity >= 60 {
+		return AcquaintanceTrusted
+	}
+	if affinity >= 25 {
+		return AcquaintanceFamiliar
+	}
+	if current == "" || current == AcquaintanceStranger {
+		return AcquaintanceAcquainted
+	}
+	return current
+}
+
+// NPCMemoryEvent represents a compact message event inside the rolling short-term window.
+type NPCMemoryEvent struct {
+	MessageID     string `json:"message_id"`
+	SenderType    string `json:"sender_type"`
+	SenderName    string `json:"sender_name,omitempty"`
+	Content       string `json:"content"`
+	StarTimestamp int64  `json:"star_timestamp,omitempty"`
+}
+
+// NPCMemorySummary stores per-(world, npc, character) compressed short-term dialogue history.
+type NPCMemorySummary struct {
+	ID                          string           `json:"id"`
+	WorldID                     string           `json:"world_id"`
+	NPCID                       string           `json:"npc_id"`
+	TargetCharacterID           string           `json:"target_character_id"`
+	Summary                     string           `json:"summary"`
+	RecentEvents                []NPCMemoryEvent `json:"recent_events,omitempty"`
+	RecentWindowSize            int              `json:"recent_window_size"`
+	SummarizedUpToMessageID     string           `json:"summarized_up_to_message_id,omitempty"`
+	SummarizedUpToStarTimestamp int64            `json:"summarized_up_to_star_timestamp,omitempty"`
+}
+
+// NormalizeRecentWindowSize clamps the sliding window size between 5 and 10 (default 8).
+func NormalizeRecentWindowSize(size int) int {
+	if size <= 0 {
+		return DefaultRecentEvents
+	}
+	if size < MinRecentEvents {
+		return MinRecentEvents
+	}
+	if size > MaxRecentEvents {
+		return MaxRecentEvents
+	}
+	return size
 }
 
 const (
@@ -535,6 +719,7 @@ type NPCKnowledgeFact struct {
 	WorldID              string    `json:"world_id,omitempty"`
 	NPCID                string    `json:"npc_id"`
 	TargetCharID         string    `json:"target_character_id"`
+	Visibility           string    `json:"visibility,omitempty"`
 	FactCategory         string    `json:"fact_category"`
 	FactContent          string    `json:"fact_content"`
 	SourceType           string    `json:"source_type"`
@@ -606,6 +791,16 @@ func (rc RoomContext) Clone() RoomContext {
 		copied := npc
 		if len(npc.Avatars) > 0 {
 			copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
+		}
+		if len(npc.Anomalies) > 0 {
+			copied.Anomalies = append([]NPCAnomaly(nil), npc.Anomalies...)
+		}
+		if npc.PersonalityProfile != nil {
+			profCopy := *npc.PersonalityProfile
+			if len(npc.PersonalityProfile.Traits) > 0 {
+				profCopy.Traits = append([]string(nil), npc.PersonalityProfile.Traits...)
+			}
+			copied.PersonalityProfile = &profCopy
 		}
 		out.NPCs[i] = copied
 	}

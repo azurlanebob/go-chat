@@ -208,11 +208,46 @@ func DefaultMedievalWorldPack() WorldPack {
 					"altruism": {45, 80}, "extroversion": {25, 60}, "directness": {55, 85},
 				},
 			},
+			"blacksmith": {
+				Key: "blacksmith", Label: "鐵匠",
+				Dimensions: map[string][2]int{
+					"courage": {55, 85}, "suspicion": {35, 65}, "proactivity": {45, 75},
+					"altruism": {45, 75}, "extroversion": {35, 65}, "directness": {65, 95},
+				},
+			},
+			"bard": {
+				Key: "bard", Label: "吟遊詩人",
+				Dimensions: map[string][2]int{
+					"courage": {40, 70}, "suspicion": {25, 55}, "proactivity": {65, 95},
+					"altruism": {45, 80}, "extroversion": {75, 100}, "directness": {35, 75},
+				},
+			},
+			"merchant": {
+				Key: "merchant", Label: "商人",
+				Dimensions: map[string][2]int{
+					"courage": {25, 55}, "suspicion": {55, 85}, "proactivity": {55, 85},
+					"altruism": {25, 60}, "extroversion": {60, 90}, "directness": {20, 55},
+				},
+			},
+			"guard": {
+				Key: "guard", Label: "守衛",
+				Dimensions: map[string][2]int{
+					"courage": {60, 90}, "suspicion": {65, 95}, "proactivity": {50, 80},
+					"altruism": {45, 80}, "extroversion": {35, 65}, "directness": {60, 90},
+				},
+			},
 			"traveler": {
 				Key: "traveler", Label: "旅人",
 				Dimensions: map[string][2]int{
 					"courage": {40, 75}, "suspicion": {35, 70}, "proactivity": {45, 75},
 					"altruism": {40, 75}, "extroversion": {40, 75}, "directness": {40, 75},
+				},
+			},
+			"farmer": {
+				Key: "farmer", Label: "農夫",
+				Dimensions: map[string][2]int{
+					"courage": {30, 60}, "suspicion": {35, 65}, "proactivity": {40, 70},
+					"altruism": {50, 85}, "extroversion": {40, 70}, "directness": {55, 85},
 				},
 			},
 		},
