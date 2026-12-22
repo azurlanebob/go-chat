@@ -638,16 +638,25 @@ func (l CardEntryList) Clone() CardEntryList {
 }
 
 type VisibilityProfile struct {
-	Race               string        `json:"race,omitempty"`
-	Gender             string        `json:"gender,omitempty"`
-	BodyType           string        `json:"body_type,omitempty"`
-	AppearanceTemplate string        `json:"appearance_template,omitempty"`
-	AppearanceNotes    string        `json:"appearance_notes,omitempty"`
-	VisibleEquipment   CardEntryList `json:"visible_equipment,omitempty"`
+	Race                   string            `json:"race,omitempty"`
+	Gender                 string            `json:"gender,omitempty"`
+	BodyType               string            `json:"body_type,omitempty"`
+	AppearanceTemplate     string            `json:"appearance_template,omitempty"`
+	AppearanceNotes        string            `json:"appearance_notes,omitempty"`
+	AppearanceNotesEN      string            `json:"appearance_notes_en,omitempty"`
+	AppearanceTranslations map[string]string `json:"appearance_translations,omitempty"`
+	VisibleEquipment       CardEntryList     `json:"visible_equipment,omitempty"`
 }
 
 func (v VisibilityProfile) Clone() VisibilityProfile {
 	v.VisibleEquipment = v.VisibleEquipment.Clone()
+	if v.AppearanceTranslations != nil {
+		tr := make(map[string]string, len(v.AppearanceTranslations))
+		for k, val := range v.AppearanceTranslations {
+			tr[k] = val
+		}
+		v.AppearanceTranslations = tr
+	}
 	return v
 }
 

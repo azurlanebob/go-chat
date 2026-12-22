@@ -489,10 +489,19 @@ func formatVisibilityProfileWithWorld(speaker *domain.PlayerCharacterContext, wp
 		parts = append(parts, "體形："+v.BodyType)
 	}
 	appearance := strings.TrimSpace(v.AppearanceNotes)
-	if appearance == "" {
+	appearanceEN := strings.TrimSpace(v.AppearanceNotesEN)
+	if appearance == "" && appearanceEN == "" {
 		appearance = appearanceFallback
 	}
-	parts = append(parts, "外觀特徵："+appearance)
+	if appearanceEN != "" && !strings.EqualFold(appearance, appearanceEN) {
+		if appearance != "" {
+			parts = append(parts, fmt.Sprintf("外觀特徵：%s（%s）", appearance, appearanceEN))
+		} else {
+			parts = append(parts, "外觀特徵："+appearanceEN)
+		}
+	} else {
+		parts = append(parts, "外觀特徵："+appearance)
+	}
 	if equip := v.VisibleEquipment.ActiveValues(); len(equip) > 0 {
 		parts = append(parts, "外顯裝備／持物："+strings.Join(equip, "、"))
 	}

@@ -102,25 +102,67 @@ func knowledgeSignature(facts []domain.NPCKnowledgeFact, speaker *domain.PlayerC
 		return "none"
 	}
 	fallbackActor := "無名旅人"
+	defaultOrigin := "旅人"
+	defaultOriginEN := "traveler"
 	if wp != nil {
 		fallbackActor = wp.ActorFallbackLabel()
+		defaultOrigin = wp.OriginFallbackLabel()
+		if strings.TrimSpace(wp.DefaultOriginLabelEN) != "" {
+			defaultOriginEN = strings.TrimSpace(wp.DefaultOriginLabelEN)
+		}
 	}
 	var tokens []string
 	for _, f := range facts {
 		tokens = append(tokens, strings.ToLower(strings.TrimSpace(f.FactCategory))+":"+strings.ToLower(strings.TrimSpace(f.FactContent)))
 	}
 	sort.Strings(tokens)
-	// Distinguish NPCs who know the player's hidden personal name vs those who do not
-	knowsRealName := false
-	if speaker.Name != "" && speaker.Name != fallbackActor {
+
+	hasFactFor := func(val string) bool {
+		needle := strings.ToLower(strings.TrimSpace(val))
+		if needle == "" {
+			return false
+		}
 		for _, f := range facts {
-			if strings.Contains(strings.ToLower(f.FactContent), strings.ToLower(speaker.Name)) {
-				knowsRealName = true
-				break
+			if strings.Contains(strings.ToLower(f.FactContent), needle) {
+				return true
 			}
 		}
+		return false
 	}
-	return fmt.Sprintf("name=%v|%s", knowsRealName, strings.Join(tokens, ";"))
+
+	// Distinguish NPCs who know any hidden name, skill, passive, title, or non-default origin
+	var secretMatches []string
+	if speaker.Name != "" && speaker.Name != fallbackActor {
+		secretMatches = append(secretMatches, fmt.Sprintf("name=%v", hasFactFor(speaker.Name)))
+	}
+	for _, n := range speaker.IdentityCard.Names {
+		if n.Value != "" && n.Value != fallbackActor {
+			secretMatches = append(secretMatches, fmt.Sprintf("cname:%s=%v", strings.ToLower(n.Value), hasFactFor(n.Value)))
+		}
+	}
+	for _, s := range speaker.IdentityCard.Skills {
+		if s.Value != "" {
+			secretMatches = append(secretMatches, fmt.Sprintf("skill:%s=%v", strings.ToLower(s.Value), hasFactFor(s.Value)))
+		}
+	}
+	for _, p := range speaker.IdentityCard.Passives {
+		if p.Value != "" {
+			secretMatches = append(secretMatches, fmt.Sprintf("passive:%s=%v", strings.ToLower(p.Value), hasFactFor(p.Value)))
+		}
+	}
+	for _, t := range speaker.IdentityCard.Titles {
+		if t.Value != "" {
+			secretMatches = append(secretMatches, fmt.Sprintf("title:%s=%v", strings.ToLower(t.Value), hasFactFor(t.Value)))
+		}
+	}
+	for _, o := range speaker.IdentityCard.Origins {
+		val := strings.TrimSpace(o.Value)
+		if val != "" && val != defaultOrigin && !strings.EqualFold(val, defaultOriginEN) {
+			secretMatches = append(secretMatches, fmt.Sprintf("origin:%s=%v", strings.ToLower(val), hasFactFor(val)))
+		}
+	}
+	sort.Strings(secretMatches)
+	return strings.Join(secretMatches, ",") + "|" + strings.Join(tokens, ";")
 }
 
 // buildPublicBeatContext formats already-performed beats using ONLY public action/dialogue
@@ -167,7 +209,7 @@ func formatBeatCanonicalContent(b SceneBeatOutput) string {
 }
 
 // sanitizeSecretLeakage ensures an uninformed NPC never outputs the player's unrevealed
-// real name or unrevealed hidden origin/skills.
+// real name, unrevealed aliases, or unrevealed hidden origin/titles/skills/passives.
 func sanitizeSecretLeakage(
 	text string,
 	facts []domain.NPCKnowledgeFact,
@@ -179,30 +221,73 @@ func sanitizeSecretLeakage(
 	}
 	fallbackActor := "無名旅人"
 	actorLabelEN := "traveler"
+	defaultOrigin := "旅人"
+	defaultOriginEN := "traveler"
 	if wp != nil {
 		fallbackActor = wp.ActorFallbackLabel()
+		defaultOrigin = wp.OriginFallbackLabel()
 		if strings.TrimSpace(wp.DefaultOriginLabelEN) != "" {
 			actorLabelEN = strings.ToLower(wp.DefaultOriginLabelEN)
+			defaultOriginEN = strings.ToLower(wp.DefaultOriginLabelEN)
 		}
 	}
 
 	out := text
 	leaked := false
 
-	// 1. Protect hidden real name if this NPC has never learned it
-	if name := strings.TrimSpace(speaker.Name); name != "" && name != fallbackActor && len([]rune(name)) >= 2 {
-		known := false
+	isKnown := func(term string) bool {
+		needle := strings.ToLower(strings.TrimSpace(term))
+		if needle == "" {
+			return false
+		}
 		for _, f := range facts {
-			if strings.Contains(strings.ToLower(f.FactContent), strings.ToLower(name)) {
-				known = true
-				break
+			if strings.Contains(strings.ToLower(f.FactContent), needle) {
+				return true
 			}
 		}
-		if !known && containsTermSafe(strings.ToLower(out), strings.ToLower(name)) {
-			leaked = true
-			out = replaceCaseInsensitive(out, name, actorLabelEN)
+		return false
+	}
+
+	// 1. Protect hidden real name & unrevealed self-chosen names
+	nameCandidates := make([]string, 0, 1+len(speaker.IdentityCard.Names))
+	if n := strings.TrimSpace(speaker.Name); n != "" && n != fallbackActor {
+		nameCandidates = append(nameCandidates, n)
+	}
+	for _, entry := range speaker.IdentityCard.Names {
+		if v := strings.TrimSpace(entry.Value); v != "" && v != fallbackActor {
+			nameCandidates = append(nameCandidates, v)
 		}
 	}
+	for _, candidate := range nameCandidates {
+		if len([]rune(candidate)) < 2 {
+			continue
+		}
+		if !isKnown(candidate) && containsTermSafe(strings.ToLower(out), strings.ToLower(candidate)) {
+			leaked = true
+			out = replaceCaseInsensitive(out, candidate, actorLabelEN)
+		}
+	}
+
+	// 2. Protect unrevealed skills, passives, titles, and non-default origins
+	maskSecrets := func(entries domain.CardEntryList, replacement string, skipDefault bool) {
+		for _, entry := range entries {
+			val := strings.TrimSpace(entry.Value)
+			if len([]rune(val)) < 2 {
+				continue
+			}
+			if skipDefault && (val == defaultOrigin || strings.EqualFold(val, defaultOriginEN) || val == fallbackActor) {
+				continue
+			}
+			if !isKnown(val) && containsTermSafe(strings.ToLower(out), strings.ToLower(val)) {
+				leaked = true
+				out = replaceCaseInsensitive(out, val, replacement)
+			}
+		}
+	}
+	maskSecrets(speaker.IdentityCard.Skills, "a hidden craft", false)
+	maskSecrets(speaker.IdentityCard.Passives, "a quiet trait", false)
+	maskSecrets(speaker.IdentityCard.Titles, actorLabelEN, false)
+	maskSecrets(speaker.IdentityCard.Origins, actorLabelEN, true)
 
 	return out, leaked
 }

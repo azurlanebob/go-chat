@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -24,11 +26,16 @@ import (
 var httpTracer = otel.Tracer("azurlanebob/go-chat/http")
 
 type Handler struct {
-	hotPath  *service.HotPathService
-	director *director.SceneDirector
-	broker   repository.PubSubBroker
-	logger   *slog.Logger
-	upgrader websocket.Upgrader
+	hotPath       *service.HotPathService
+	director      *director.SceneDirector
+	broker        repository.PubSubBroker
+	logger        *slog.Logger
+	internalToken string
+	upgrader      websocket.Upgrader
+}
+
+func (h *Handler) SetInternalToken(token string) {
+	h.internalToken = strings.TrimSpace(token)
 }
 
 func NewHandler(
@@ -57,6 +64,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /v1/rooms/{roomId}/messages", h.handleListMessages)
 	mux.HandleFunc("GET /v1/npcs/{npcId}/avatars", h.handleListNPCAvatars)
+	mux.HandleFunc("POST /v1/internal/characters/parse-creation", h.handleInternalParseCreation)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
 	return corsMiddleware(otelHTTPMiddleware(mux))
 }
@@ -227,6 +235,73 @@ func (h *Handler) handleListNPCAvatars(w http.ResponseWriter, r *http.Request) {
 			"as_of_star_timestamp": asOfTs,
 			"active_avatar_url":    activeURL,
 		},
+	})
+}
+
+func (h *Handler) authorizeInternal(r *http.Request) bool {
+	if h.internalToken == "" {
+		return false
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Internal-Token"))
+	if provided == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			provided = strings.TrimSpace(auth[7:])
+		}
+	}
+	if provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(h.internalToken), []byte(provided)) == 1
+}
+
+func (h *Handler) handleInternalParseCreation(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeInternal(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"message": "Internal API authorization required.",
+			"code":    "INTERNAL_AUTH_REQUIRED",
+		})
+		return
+	}
+
+	var req director.CharacterCreationParseRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"message": "Invalid creation parse payload.",
+			"code":    "INVALID_PAYLOAD",
+		})
+		return
+	}
+
+	if strings.TrimSpace(req.Description) == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"message": "Description is required.",
+			"code":    "DESCRIPTION_REQUIRED",
+		})
+		return
+	}
+
+	res, err := h.director.ParseCharacterCreation(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, director.ErrLLMUnavailable) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"message": "吟遊詩人暫時失神，請稍後再試或改用快速白名單創角。",
+				"code":    "LLM_UNAVAILABLE",
+			})
+			return
+		}
+		if h.logger != nil {
+			h.logger.Warn("internal.parse_creation_failed", "error", err.Error())
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"message": err.Error(),
+			"code":    "PARSE_CREATION_FAILED",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": res,
 	})
 }
 
