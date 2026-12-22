@@ -780,6 +780,7 @@ type CharacterCardChange struct {
 
 type RoomContext struct {
 	RoomID                string        `json:"room_id"`
+	CharacterID           string        `json:"character_id,omitempty"`
 	WorldID               string        `json:"world_id,omitempty"`
 	Scene                 SceneSnapshot `json:"scene"`
 	NPCs                  []NPC         `json:"npcs"`

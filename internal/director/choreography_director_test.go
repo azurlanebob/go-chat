@@ -159,10 +159,15 @@ func TestGeminiDecision2ClassifierAndElapsedTimeBucket(t *testing.T) {
 		t.Fatalf("expected both action_only and dialogue beats, got %+v", msgs)
 	}
 
-	// Verify Star Calendar advanced +15 minutes from Decision 2 "extended" bucket
-	rc := d.GetOrDefaultRoom("tavern-1")
+	// Verify Star Calendar advanced +15 minutes from Decision 2 "extended" bucket (isolated to charID)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", "", charID)
 	if rc.Scene.StarTime == nil || rc.Scene.StarTime.Hour != 18 || rc.Scene.StarTime.Minute != 15 {
 		t.Fatalf("expected Decision 2 extended bucket (+15m) to advance time to 18:15, got %+v", rc.Scene.StarTime)
+	}
+	// Another character in the same room keeps an isolated baseline scene
+	rcOther := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", "", "char-other")
+	if rcOther.Scene.StarTime != nil && rcOther.Scene.StarTime.Hour == 18 && rcOther.Scene.StarTime.Minute == 15 {
+		t.Fatalf("expected isolated scene for char-other, got %+v", rcOther.Scene.StarTime)
 	}
 
 	// Next call hits 429 on Decision 2 -> enters cooldown and degrades seamlessly without failing the round

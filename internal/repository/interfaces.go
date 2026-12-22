@@ -13,6 +13,11 @@ type MessageRepository interface {
 	SaveMessage(ctx context.Context, msg domain.Message) error
 }
 
+// CharacterMessageRepository extends MessageRepository with character-scoped cursor pagination and causality filtering.
+type CharacterMessageRepository interface {
+	FetchCursorPageForCharacter(ctx context.Context, roomID, characterID, beforeID string, limit int, maxStarTimestamp int64) ([]domain.Message, error)
+}
+
 // MessageTranslationRepository persists and queries per-message translations in chat_message_translations.
 type MessageTranslationRepository interface {
 	GetTranslations(ctx context.Context, messageIDs []string, locale string) (map[string]string, error)
@@ -88,6 +93,12 @@ type LocaleHotCache interface {
 	TrackRoomLocale(ctx context.Context, roomID, connID, locale string) error
 	UntrackRoomLocale(ctx context.Context, roomID, connID string) error
 	ActiveRoomLocales(ctx context.Context, roomID string) ([]string, error)
+}
+
+// CharacterHotCache caches the newest character-scoped messages per room/locale/star-timestamp.
+type CharacterHotCache interface {
+	GetLatestForCharacter(ctx context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64) ([]domain.Message, bool, error)
+	PutLatestForCharacter(ctx context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64, messages []domain.Message, ttl time.Duration) error
 }
 
 // RoomStateCache caches live room scene & NPC roster snapshots in Redis Sentinel across Pods.

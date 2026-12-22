@@ -139,6 +139,42 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 	return scanMessages(rows)
 }
 
+func (r *TiDBMessageRepository) FetchCursorPageForCharacter(ctx context.Context, roomID, characterID, beforeID string, limit int, maxStarTimestamp int64) ([]domain.Message, error) {
+	if strings.TrimSpace(characterID) == "" && maxStarTimestamp <= 0 {
+		return r.FetchCursorPage(ctx, roomID, beforeID, limit)
+	}
+	conds := []string{"room_id = ?"}
+	args := []any{roomID}
+	if cid := strings.TrimSpace(characterID); cid != "" {
+		conds = append(conds, "character_id = ?")
+		args = append(args, cid)
+	}
+	if maxStarTimestamp > 0 {
+		conds = append(conds, "(star_timestamp = 0 OR star_timestamp <= ?)")
+		args = append(args, maxStarTimestamp)
+	}
+	if beforeID != "" {
+		conds = append(conds, "id < ?")
+		args = append(args, beforeID)
+	}
+	args = append(args, limit+1)
+
+	q := fmt.Sprintf(`
+		SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+		FROM chat_messages
+		WHERE %s
+		ORDER BY id DESC
+		LIMIT ?
+	`, strings.Join(conds, " AND "))
+
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
 func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, roomID string, maxStarTimestamp int64, limit int) ([]domain.Message, error) {
 	var (
 		rows *sql.Rows

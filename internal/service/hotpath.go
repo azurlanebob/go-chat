@@ -17,15 +17,21 @@ var tracer = otel.Tracer("azurlanebob/go-chat/hotpath")
 // HotPathService implements the exact OpenAPI 3.1 contract shared with laravel-api.
 type HotPathService struct {
 	repo         repository.MessageRepository
+	charRepo     repository.CharacterMessageRepository
 	transRepo    repository.MessageTranslationRepository
 	avatarRepo   repository.NPCAvatarRepository
 	timelineRepo repository.WorldTimelineRepository
 	cache        repository.HotCache
 	locCache     repository.LocaleHotCache
+	charCache    repository.CharacterHotCache
 	logger       *slog.Logger
 }
 
 func NewHotPathService(repo repository.MessageRepository, cache repository.HotCache, logger *slog.Logger) *HotPathService {
+	var charRepo repository.CharacterMessageRepository
+	if cr, ok := repo.(repository.CharacterMessageRepository); ok {
+		charRepo = cr
+	}
 	var transRepo repository.MessageTranslationRepository
 	if tr, ok := repo.(repository.MessageTranslationRepository); ok {
 		transRepo = tr
@@ -42,13 +48,19 @@ func NewHotPathService(repo repository.MessageRepository, cache repository.HotCa
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		locCache = lc
 	}
+	var charCache repository.CharacterHotCache
+	if cc, ok := cache.(repository.CharacterHotCache); ok {
+		charCache = cc
+	}
 	return &HotPathService{
 		repo:         repo,
+		charRepo:     charRepo,
 		transRepo:    transRepo,
 		avatarRepo:   avatarRepo,
 		timelineRepo: timelineRepo,
 		cache:        cache,
 		locCache:     locCache,
+		charCache:    charCache,
 		logger:       logger,
 	}
 }
@@ -62,18 +74,23 @@ func (s *HotPathService) ListMessagesForLocale(ctx context.Context, roomID strin
 }
 
 func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID string, beforeID string, limit int, viewerLocale string, viewerStarTimestamp int64) (domain.MessagesResponse, error) {
+	return s.ListMessagesForViewerCharacter(ctx, roomID, beforeID, limit, viewerLocale, viewerStarTimestamp, "")
+}
+
+func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roomID string, beforeID string, limit int, viewerLocale string, viewerStarTimestamp int64, characterID string) (domain.MessagesResponse, error) {
 	locale := domain.NormalizeLocale(viewerLocale)
 	ctx, span := tracer.Start(ctx, "HotPathService.ListMessages")
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("chat.room_id", roomID),
+		attribute.String("chat.character_id", characterID),
 		attribute.Int("chat.limit", limit),
 		attribute.Bool("chat.has_cursor", beforeID != ""),
 		attribute.String("chat.locale", locale),
 		attribute.String("engine", domain.EngineName),
 	)
 
-	isHotLatest := beforeID == "" && viewerStarTimestamp <= 0
+	isHotLatest := beforeID == "" && (characterID != "" || viewerStarTimestamp <= 0)
 	cacheHit := false
 	var rows []domain.Message
 
@@ -84,9 +101,11 @@ func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID strin
 			hit    bool
 			err    error
 		)
-		if s.locCache != nil {
+		if characterID != "" && s.charCache != nil {
+			cached, hit, err = s.charCache.GetLatestForCharacter(cCtx, roomID, characterID, limit, locale, viewerStarTimestamp)
+		} else if characterID == "" && s.locCache != nil {
 			cached, hit, err = s.locCache.GetLatestForLocale(cCtx, roomID, limit, locale)
-		} else if locale == domain.DefaultLocale {
+		} else if characterID == "" && locale == domain.DefaultLocale {
 			cached, hit, err = s.cache.GetLatest(cCtx, roomID, limit)
 		}
 		cSpan.SetAttributes(attribute.Bool("cache.hit", hit), attribute.String("db.system", "redis"))
@@ -94,7 +113,7 @@ func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID strin
 			cSpan.RecordError(err)
 			cSpan.SetStatus(codes.Error, err.Error())
 			if s.logger != nil {
-				s.logger.Warn("chat_hotpath.cache_read_failed", "room_id", roomID, "locale", locale, "error", err.Error())
+				s.logger.Warn("chat_hotpath.cache_read_failed", "room_id", roomID, "character_id", characterID, "locale", locale, "error", err.Error())
 			}
 		} else if hit {
 			rows = cached
@@ -112,7 +131,11 @@ func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID strin
 			attribute.String("db.sql.table", "chat_messages"),
 		)
 		var err error
-		rows, err = s.repo.FetchCursorPage(dbCtx, roomID, beforeID, limit)
+		if characterID != "" && s.charRepo != nil {
+			rows, err = s.charRepo.FetchCursorPageForCharacter(dbCtx, roomID, characterID, beforeID, limit, viewerStarTimestamp)
+		} else {
+			rows, err = s.repo.FetchCursorPage(dbCtx, roomID, beforeID, limit)
+		}
 		if err != nil {
 			dbSpan.RecordError(err)
 			dbSpan.SetStatus(codes.Error, err.Error())
@@ -191,9 +214,11 @@ func (s *HotPathService) ListMessagesForViewer(ctx context.Context, roomID strin
 			pCtx, pSpan := tracer.Start(ctx, "redis.hot_cache.put")
 			pSpan.SetAttributes(attribute.String("db.system", "redis"))
 			var putErr error
-			if s.locCache != nil {
+			if characterID != "" && s.charCache != nil {
+				putErr = s.charCache.PutLatestForCharacter(pCtx, roomID, characterID, limit, locale, viewerStarTimestamp, rows, 60*time.Second)
+			} else if characterID == "" && s.locCache != nil {
 				putErr = s.locCache.PutLatestForLocale(pCtx, roomID, limit, locale, rows, 60*time.Second)
-			} else if locale == domain.DefaultLocale {
+			} else if characterID == "" && locale == domain.DefaultLocale {
 				putErr = s.cache.PutLatest(pCtx, roomID, limit, rows, 60*time.Second)
 			}
 			if putErr != nil {

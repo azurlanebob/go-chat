@@ -91,7 +91,7 @@ func TestAutoAdvanceOneMinuteEveryThreeMessagesAllTypes(t *testing.T) {
 	if _, err := d.HandleUserMessageWithCharacter(context.Background(), "tavern-1", "u1", "無名旅人", charID, nil, "今天風有點大。"); err != nil {
 		t.Fatalf("round 1 failed: %v", err)
 	}
-	rcMid := d.GetOrDefaultRoom("tavern-1")
+	rcMid := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", "", charID)
 	if rcMid.Scene.StarTime == nil || rcMid.Scene.StarTime.Minute != 30 {
 		t.Fatalf("expected minute 30 after 2 messages, got %+v", rcMid.Scene.StarTime)
 	}
@@ -105,7 +105,7 @@ func TestAutoAdvanceOneMinuteEveryThreeMessagesAllTypes(t *testing.T) {
 		t.Fatalf("round 3 failed: %v", err)
 	}
 
-	rcEnd := d.GetOrDefaultRoom("tavern-1")
+	rcEnd := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", "", charID)
 	if rcEnd.Scene.StarTime == nil || rcEnd.Scene.StarTime.Hour != 18 || rcEnd.Scene.StarTime.Minute != 32 {
 		t.Fatalf("expected StarTime to advance to 18:32 after 6 messages (1 min per 3 msgs), got %+v", rcEnd.Scene.StarTime)
 	}
