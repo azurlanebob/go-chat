@@ -125,6 +125,13 @@ func main() {
 	// 4. Dependency Injection & HTTP/WS Server
 	hotPathSvc := service.NewHotPathService(repo, cache, logger)
 	sceneDirector := director.NewSceneDirector(repo, cache, broker, streamer, cfg.MaxTurnsPerRound, logger)
+	if cfg.GeminiAPIKey != "" {
+		dc := director.NewGeminiDecision2ClassifierWithBaseURL(cfg.GeminiAPIKey, cfg.GeminiDecisionModel, cfg.GeminiDecisionsBaseURL, logger)
+		sceneDirector.SetDecisionClassifier(dc)
+		logger.Info("director.decision_classifier_enabled", "provider", "gemini-decision-2", "model", cfg.GeminiDecisionModel)
+	} else {
+		logger.Info("director.decision_classifier_disabled_using_fallback")
+	}
 
 	comfyGen := director.NewComfyUIGenerator(
 		cfg.ComfyUIBaseURL,

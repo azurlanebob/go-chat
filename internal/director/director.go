@@ -61,6 +61,8 @@ type SceneDirector struct {
 	broker             repository.PubSubBroker
 	streamer           LLMStreamer
 	completer          LLMCompleter
+	decisionClassifier DecisionClassifier
+	gatekeeper         Layer1Gatekeeper
 	translator         Translator
 	avatarGen          AvatarGenerator
 	uploader           repository.ObjectUploader
@@ -81,6 +83,7 @@ type SceneDirector struct {
 	inFlightBackfill   map[string]bool
 	inFlightAvatar     map[string]bool
 	npcAvatarCooldown  map[string]time.Time
+	internalThoughts   map[string][]string
 	avatarDailyDate    string
 	avatarDailyCount   int
 	avatarQueue        chan avatarJob
@@ -153,6 +156,7 @@ func NewSceneDirector(
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
+		gatekeeper:         &DefaultLayer1Gatekeeper{},
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
 		transitionCooldown: 30 * time.Second,
@@ -169,6 +173,7 @@ func NewSceneDirector(
 		inFlightBackfill:   make(map[string]bool),
 		inFlightAvatar:     make(map[string]bool),
 		npcAvatarCooldown:  make(map[string]time.Time),
+		internalThoughts:   make(map[string][]string),
 		avatarQueue:        make(chan avatarJob, 64),
 	}
 }
@@ -288,6 +293,40 @@ func (d *SceneDirector) SetCompleter(c LLMCompleter) {
 	if c != nil && d.getTranslator() == nil {
 		d.SetTranslator(NewLLMTranslator(c, d.logger))
 	}
+}
+
+// SetDecisionClassifier configures the fast discrete round classifier (e.g., Gemini Decision 2).
+func (d *SceneDirector) SetDecisionClassifier(dc DecisionClassifier) {
+	d.mu.Lock()
+	d.decisionClassifier = dc
+	d.mu.Unlock()
+}
+
+// SetLayer1Gatekeeper overrides the Layer 1 deterministic guardrails (primarily for tests/extensions).
+func (d *SceneDirector) SetLayer1Gatekeeper(gk Layer1Gatekeeper) {
+	if gk == nil {
+		return
+	}
+	d.mu.Lock()
+	d.gatekeeper = gk
+	d.mu.Unlock()
+}
+
+func (d *SceneDirector) getDecisionClassifier() DecisionClassifier {
+	d.mu.RLock()
+	dc := d.decisionClassifier
+	d.mu.RUnlock()
+	return dc
+}
+
+func (d *SceneDirector) getGatekeeper() Layer1Gatekeeper {
+	d.mu.RLock()
+	gk := d.gatekeeper
+	d.mu.RUnlock()
+	if gk == nil {
+		return &DefaultLayer1Gatekeeper{}
+	}
+	return gk
 }
 
 // WaitBackgroundTasks blocks until all asynchronous extraction goroutines finish (primarily for tests).
@@ -872,13 +911,61 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		}
 	}
 
-	// Same-round pre-filtered narrative scene transition & dynamic NPC spawning
-	beforeEngaged := engagedNPCIDSet(rc)
+	// Layer 2 pre-filter: zero-cost rule fast-path -> Gemini Decision 2 -> transition/spawn extraction if needed
+	hasPassive := false
+	for _, npc := range rc.NPCs {
+		if npc.IsPresentInScene() && !npc.CanRespondInRound() {
+			hasPassive = true
+			break
+		}
+	}
 	transInput := content
-	if !ShouldEvaluateSceneTransitionWithWorld(transInput, false, wp) && canonicalContent != content {
+	if !ShouldEvaluateSceneTransitionWithWorld(transInput, hasPassive, wp) && canonicalContent != content {
 		transInput = canonicalContent
 	}
-	sceneChanged, npcChanged, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransitionWithWorld(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, wp)
+	hasTransitionClue := ShouldEvaluateSceneTransitionWithWorld(transInput, hasPassive, wp)
+
+	var (
+		fastPlan *ChoreographyPlan
+		decision *DecisionResult
+	)
+	if fp, ok := tryRuleFastPath(rc, content, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok {
+		fastPlan = fp
+	} else if dc := d.getDecisionClassifier(); dc != nil {
+		recentHistory := d.loadCausalityHistory(ctx, rc.RoomID, rc.Scene.StarTimestamp, 6)
+		dCtx, dCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		res, err := dc.ClassifyRound(dCtx, DecisionRequest{
+			Room:             rc,
+			UserContent:      content,
+			CanonicalContent: canonicalContent,
+			History:          recentHistory,
+			PresentNPCs:      rc.ActiveNPCs(),
+			WorldPack:        wp,
+		})
+		dCancel()
+		if err != nil {
+			if d.logger != nil {
+				d.logger.Warn("director.decision_classifier_fallback", "room_id", rc.RoomID, "error", err.Error())
+			}
+		} else {
+			decision = res
+		}
+	}
+
+	beforeEngaged := engagedNPCIDSet(rc)
+	var (
+		sceneChanged    bool
+		npcChanged      bool
+		transReason     string
+		newlySpawned    []domain.NPC
+		respondingNames []string
+	)
+	if fastPlan == nil {
+		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
+		if hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput) {
+			sceneChanged, npcChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
+		}
+	}
 	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
 		if transReason != "" {
@@ -891,6 +978,30 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		}
 	}
 	newlyEngaged := newlyEngagedNPCIDs(rc, beforeEngaged)
+
+	// Priority 2 Star Calendar progression: Gemini Decision 2 estimated_elapsed_bucket (when no explicit jump ran)
+	decisionElapsedApplied := false
+	if !timeUpdated && decision != nil {
+		if mins := decision.ElapsedBucket.Minutes(); mins > 0 {
+			baseST := activeStarTime
+			if rc.Scene.StarTime != nil {
+				baseST = rc.Scene.StarTime.Normalize()
+			}
+			nextST := baseST.Advance(0, 0, 0, mins)
+			domain.SyncSceneCalendar(&rc.Scene, nextST, cal)
+			rc.MessageCountSinceTick = 0
+			timeUpdated = true
+			decisionElapsedApplied = true
+			if transReason == "" {
+				transReason = fmt.Sprintf("互動自然推進 %d 分鐘", mins)
+			}
+			if characterID != "" && d.knowledgeRepo != nil {
+				if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, nextST); err == nil && updated != nil {
+					speaker = updated
+				}
+			}
+		}
+	}
 
 	if timeUpdated || sceneChanged || npcChanged {
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
@@ -966,7 +1077,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 
 	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
 
-	return d.runRoundWithSpeakerSelective(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames)
+	return d.runRoundWithChoreography(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames, fastPlan, decision, decisionElapsedApplied || timeUpdated)
 }
 
 func (d *SceneDirector) scheduleBackgroundExtraction(
@@ -1073,7 +1184,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 	})
 
-	return d.runRoundWithSpeakerSelective(ctx, rc, includeNarrator, reason, speaker, nil, pending.OriginalText, pending.UserMsg.Content, respondingNames)
+	return d.runRoundWithChoreography(ctx, rc, includeNarrator, reason, speaker, nil, pending.OriginalText, pending.UserMsg.Content, respondingNames, nil, nil, chosenID != "keep_current")
 }
 
 func buildFuzzyTimeConfirmation(characterID, senderID, senderName, originalText, reason string, current domain.StarTime) domain.TimeAdvanceConfirmation {
@@ -1391,6 +1502,39 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	canonicalContent string,
 	llmRespondingNames []string,
 ) ([]domain.Message, error) {
+	return d.runRoundWithChoreography(ctx, rc, includeNarrator, reason, speaker, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, nil, nil, false)
+}
+
+func (d *SceneDirector) loadCausalityHistory(ctx context.Context, roomID string, asOfStarTs int64, limit int) []domain.Message {
+	var (
+		recentDesc []domain.Message
+		err        error
+	)
+	if d.knowledgeRepo != nil && asOfStarTs > 0 {
+		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, roomID, asOfStarTs, limit)
+	} else {
+		recentDesc, err = d.repo.FetchCursorPage(ctx, roomID, "", limit)
+	}
+	if err != nil {
+		return nil
+	}
+	return reverseMessages(recentDesc)
+}
+
+func (d *SceneDirector) runRoundWithChoreography(
+	ctx context.Context,
+	rc domain.RoomContext,
+	includeNarrator bool,
+	reason string,
+	speaker *domain.PlayerCharacterContext,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+	fastPlan *ChoreographyPlan,
+	decision *DecisionResult,
+	skipAutoTick bool,
+) ([]domain.Message, error) {
 	worldID := rc.WorldID
 	if worldID == "" && speaker != nil && speaker.WorldID != "" {
 		worldID = speaker.WorldID
@@ -1408,7 +1552,6 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		asOfStarTs = rc.Scene.StarTimestamp
 	}
 
-	// Load short-term context filtered strictly by causality (star_timestamp <= character's current timeline)
 	var (
 		recentDesc []domain.Message
 		err        error
@@ -1423,28 +1566,428 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	}
 	history := reverseMessages(recentDesc)
 
-	turns := d.planTurnsSelectiveWithWorld(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
-	for i := range turns {
-		if turns[i].SenderType == domain.SenderNarrator && speaker != nil {
-			turns[i].Speaker = speaker
+	// Resolve Layer 2 ChoreographyPlan
+	var plan ChoreographyPlan
+	switch {
+	case fastPlan != nil:
+		plan = *fastPlan
+	case decision != nil:
+		plan = d.buildChoreographyFromDecision(rc, decision, includeNarrator, priorityNPCIDs, userContent, canonicalContent, history, wp)
+	default:
+		usedLLMChoreo := false
+		if !includeNarrator && len(priorityNPCIDs) == 0 && len(llmRespondingNames) == 0 && d.completer != nil && strings.TrimSpace(userContent) != "" {
+			if fp, ok := tryRuleFastPath(rc, userContent, canonicalContent, includeNarrator, priorityNPCIDs, false, wp); ok {
+				plan = *fp
+				usedLLMChoreo = true
+			} else if d.shouldInvokeFallbackChoreographer(rc, userContent, canonicalContent, wp) {
+				if llmPlan, ok := d.choreographWithCompleter(ctx, rc, userContent, canonicalContent, includeNarrator, history, wp); ok {
+					plan = *llmPlan
+					usedLLMChoreo = true
+				}
+			}
 		}
-		if turns[i].SenderType == domain.SenderNPC && speaker != nil {
-			turns[i].Speaker = speaker
-			if speaker.ID != "" && d.knowledgeRepo != nil {
-				facts, err := d.knowledgeRepo.ListNPCKnowledge(ctx, turns[i].SenderID, speaker.ID, asOfStarTs)
-				if err != nil {
-					if d.logger != nil {
-						d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", turns[i].SenderID, "character_id", speaker.ID, "error", err.Error())
+		if !usedLLMChoreo {
+			turns := d.planTurnsSelectiveWithWorld(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
+			plan = choreographyPlanFromTurnSpecs(turns, includeNarrator)
+		}
+	}
+
+	// Run Layer 1 deterministic validation & causality/ownership guardrails
+	layer1 := d.getGatekeeper().ValidateRound(ctx, plan, decision, rc, speaker, wp, userContent, canonicalContent)
+	if len(layer1.AllowedBeats) == 0 {
+		// Valid 0-NPC / no_reply turn: skip narrator and NPC turns without blocking user input
+		return nil, nil
+	}
+
+	// Load per-NPC causality-filtered knowledge for all participating NPCs
+	npcFacts := make(map[string][]domain.NPCKnowledgeFact)
+	if speaker != nil && speaker.ID != "" && d.knowledgeRepo != nil {
+		for _, beat := range layer1.AllowedBeats {
+			if beat.BeatType == BeatTypeNarrator || beat.SpeakerID == "" {
+				continue
+			}
+			if _, seen := npcFacts[beat.SpeakerID]; seen {
+				continue
+			}
+			facts, kErr := d.knowledgeRepo.ListNPCKnowledge(ctx, beat.SpeakerID, speaker.ID, asOfStarTs)
+			if kErr != nil {
+				if d.logger != nil {
+					d.logger.Warn("director.load_npc_knowledge_failed", "npc_id", beat.SpeakerID, "character_id", speaker.ID, "error", kErr.Error())
+				}
+			} else {
+				npcFacts[beat.SpeakerID] = facts
+			}
+		}
+	}
+
+	passive := make([]domain.NPC, 0, len(rc.NPCs))
+	for _, npc := range rc.NPCs {
+		if npc.IsPresentInScene() && !npc.CanRespondInRound() {
+			passive = append(passive, npc)
+		}
+	}
+
+	groups, asymmetric := groupBeatsByKnowledgeAsymmetry(layer1.AllowedBeats, npcFacts, speaker, wp)
+	npcBeatCount := 0
+	hasChoreoBeatType := false
+	for _, b := range layer1.AllowedBeats {
+		if b.BeatType != BeatTypeNarrator {
+			npcBeatCount++
+		}
+		if b.BeatType == BeatTypeActionOnly || b.BeatType == BeatTypeInterrupt {
+			hasChoreoBeatType = true
+		}
+	}
+
+	cal := calendarForSceneWithWorld(rc.Scene, wp)
+	useSceneBeatsJSON := d.completer != nil && (asymmetric || npcBeatCount >= 2 || hasChoreoBeatType)
+
+	var generated []domain.Message
+	if useSceneBeatsJSON {
+		var priorPublic []SceneBeatOutput
+		allOK := true
+		for _, grp := range groups {
+			beatsOut, gErr := d.generateSceneBeatsJSON(ctx, rc, history, grp.Beats, speaker, npcFacts, layer1, priorPublic, reason, wp)
+			if gErr != nil {
+				if d.logger != nil {
+					d.logger.Warn("director.scene_beats_json_fallback", "room_id", rc.RoomID, "group", grp.Signature, "error", gErr.Error())
+				}
+				allOK = false
+				// Degrade remaining beats safely to sequential StreamTurn
+				remTurns := turnSpecsFromBeats(grp.Beats, speaker, npcFacts, passive, layer1.FactNotes)
+				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, history, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+				if seqErr != nil {
+					return append(generated, seqMsgs...), seqErr
+				}
+				generated = append(generated, seqMsgs...)
+				for _, m := range seqMsgs {
+					history = append(history, m)
+					txt := m.Content
+					priorPublic = append(priorPublic, SceneBeatOutput{
+						BeatType:  BeatType(fallbackStr(m.BeatType, string(BeatTypeDialogue))),
+						SpeakerID: m.SenderID,
+						Dialogue:  &txt,
+					})
+				}
+				continue
+			}
+
+			beatByID := make(map[string]BeatPlan, len(grp.Beats))
+			for _, bp := range grp.Beats {
+				beatByID[bp.SpeakerID] = bp
+			}
+
+			for _, bo := range beatsOut {
+				if bo.InternalThought != "" && bo.SpeakerID != "narrator" {
+					d.recordInternalThought(rc.RoomID, bo.SpeakerID, bo.InternalThought)
+				}
+				// Apply leakage sanitizer for uninformed NPCs
+				if bo.SpeakerID != "narrator" {
+					facts := npcFacts[bo.SpeakerID]
+					if bo.Action != "" {
+						bo.Action, _ = sanitizeSecretLeakage(bo.Action, facts, speaker, wp)
 					}
-				} else {
-					turns[i].KnownFacts = facts
+					if bo.Dialogue != nil {
+						cleaned, _ := sanitizeSecretLeakage(*bo.Dialogue, facts, speaker, wp)
+						bo.Dialogue = &cleaned
+					}
+				}
+				bp := beatByID[bo.SpeakerID]
+				if bo.BeatType == BeatTypeNarrator {
+					bp = BeatPlan{BeatType: BeatTypeNarrator, SpeakerID: "narrator", SpeakerName: "場景旁白"}
+				}
+				canonicalText := formatBeatCanonicalContent(bo)
+				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, canonicalText, speaker, cal, skipAutoTick, wp)
+				if pErr != nil {
+					return generated, pErr
+				}
+				generated = append(generated, msg)
+				history = append(history, msg)
+				priorPublic = append(priorPublic, bo)
+			}
+		}
+		if allOK || len(generated) > 0 {
+			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
+			return generated, nil
+		}
+	}
+
+	turns := turnSpecsFromBeats(layer1.AllowedBeats, speaker, npcFacts, passive, layer1.FactNotes)
+	generated, err = d.executeSequentialTurns(ctx, &rc, history, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+	if err != nil {
+		return generated, err
+	}
+	d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
+	return generated, nil
+}
+
+func (d *SceneDirector) shouldInvokeFallbackChoreographer(rc domain.RoomContext, userContent, canonicalContent string, wp *domain.WorldPack) bool {
+	present := rc.ActiveNPCs()
+	engagedCount := 0
+	for _, npc := range present {
+		if npc.CanRespondInRound() {
+			engagedCount++
+		}
+	}
+	if engagedCount < 2 {
+		return false
+	}
+	if hasCommotionOrCombatCue(userContent) || hasCommotionOrCombatCue(canonicalContent) || looksLikeAssetOrWorldAction(userContent) {
+		return true
+	}
+	pack := resolveWorldPackPtr(wp)
+	for _, npc := range present {
+		if isNPCAddressedInMessageWithWorld(npc, userContent, &pack) || (canonicalContent != "" && isNPCAddressedInMessageWithWorld(npc, canonicalContent, &pack)) {
+			return false
+		}
+	}
+	return false
+}
+
+func choreographyPlanFromTurnSpecs(turns []TurnSpec, includeNarrator bool) ChoreographyPlan {
+	plan := ChoreographyPlan{
+		IntentType:      IntentChat,
+		RoundMode:       RoundModeNPCBeats,
+		ElapsedBucket:   ElapsedInstant,
+		SpeakersDecided: true,
+		DecisionSource:  "selective_turns",
+	}
+	hasNPC := false
+	for _, t := range turns {
+		bt := t.BeatType
+		if bt == "" {
+			if t.SenderType == domain.SenderNarrator {
+				bt = BeatTypeNarrator
+			} else {
+				bt = BeatTypeDialogue
+			}
+		}
+		if t.SenderType != domain.SenderNarrator {
+			hasNPC = true
+		}
+		plan.Beats = append(plan.Beats, BeatPlan{
+			BeatType:    bt,
+			SpeakerID:   t.SenderID,
+			SpeakerName: t.SenderName,
+			NPC:         t.NPC,
+		})
+	}
+	if !hasNPC {
+		if len(plan.Beats) == 0 && !includeNarrator {
+			plan.RoundMode = RoundModeNoReply
+		} else {
+			plan.RoundMode = RoundModeNarratorOnly
+			plan.NarratorOnly = true
+		}
+	}
+	return plan
+}
+
+func turnSpecsFromBeats(
+	beats []BeatPlan,
+	speaker *domain.PlayerCharacterContext,
+	npcFacts map[string][]domain.NPCKnowledgeFact,
+	passive []domain.NPC,
+	factNotes []string,
+) []TurnSpec {
+	out := make([]TurnSpec, 0, len(beats))
+	for _, b := range beats {
+		if b.BeatType == BeatTypeNarrator {
+			out = append(out, TurnSpec{
+				SenderType:  domain.SenderNarrator,
+				BeatType:    BeatTypeNarrator,
+				SenderID:    "narrator",
+				SenderName:  fallbackStr(b.SpeakerName, "場景旁白"),
+				Speaker:     speaker,
+				PassiveNPCs: passive,
+				FactNotes:   factNotes,
+			})
+			continue
+		}
+		out = append(out, TurnSpec{
+			SenderType: domain.SenderNPC,
+			BeatType:   b.BeatType,
+			SenderID:   b.SpeakerID,
+			SenderName: b.SpeakerName,
+			NPC:        b.NPC,
+			Speaker:    speaker,
+			KnownFacts: npcFacts[b.SpeakerID],
+			FactNotes:  factNotes,
+		})
+	}
+	return out
+}
+
+func (d *SceneDirector) publishPrecomputedBeat(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	bp BeatPlan,
+	beatType BeatType,
+	canonicalText string,
+	speaker *domain.PlayerCharacterContext,
+	cal domain.CalendarConfig,
+	skipAutoTick bool,
+	wp *domain.WorldPack,
+) (domain.Message, error) {
+	msgID := domain.NewULID()
+	sceneCopy := rc.Scene
+	senderType := domain.SenderNPC
+	senderID := bp.SpeakerID
+	senderName := bp.SpeakerName
+	if beatType == BeatTypeNarrator || senderID == "narrator" {
+		senderType = domain.SenderNarrator
+		senderID = "narrator"
+		senderName = fallbackStr(senderName, "場景旁白")
+	}
+	senderAvatarURL := ""
+	if senderType == domain.SenderNPC {
+		senderAvatarURL = d.resolveNPCAvatarAt(ctx, senderID, sceneCopy.StarTimestamp)
+	}
+
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:            "message.stream.start",
+		RoomID:          rc.RoomID,
+		MessageID:       msgID,
+		SenderType:      senderType,
+		BeatType:        string(beatType),
+		SenderID:        senderID,
+		SenderName:      senderName,
+		SenderAvatarURL: senderAvatarURL,
+		StarTimestamp:   sceneCopy.StarTimestamp,
+		SourceLocale:    domain.DefaultLocale,
+		Scene:           &sceneCopy,
+	})
+
+	translator := d.getTranslator()
+	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+	var finalTranslations map[string]string
+	if translator != nil && len(activeNonEn) > 0 && strings.TrimSpace(canonicalText) != "" {
+		finalTranslations = d.translateToLocalesWithWorld(ctx, translator, canonicalText, domain.DefaultLocale, activeNonEn, wp)
+		if d.transRepo != nil {
+			for loc, tr := range finalTranslations {
+				if tr != "" {
+					_ = d.transRepo.SaveTranslation(ctx, msgID, loc, tr)
 				}
 			}
 		}
 	}
 
+	llmMeta := d.LLMStatus()
+	provider := ""
+	model := ""
+	fallbackUsed := false
+	if llmMeta != nil {
+		provider = llmMeta.ActiveProvider
+		model = llmMeta.ActiveModel
+		fallbackUsed = llmMeta.FallbackActive
+	}
+
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:        "message.stream.delta",
+		RoomID:      rc.RoomID,
+		MessageID:   msgID,
+		SenderType:  senderType,
+		BeatType:    string(beatType),
+		SenderID:    senderID,
+		SenderName:  senderName,
+		Chunk:       canonicalText,
+		Locale:      domain.DefaultLocale,
+		LLM:         llmMeta,
+		LLMProvider: provider,
+		LLMModel:    model,
+		LLMFallback: fallbackUsed,
+	})
+	if len(finalTranslations) > 0 {
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:              "message.stream.delta",
+			RoomID:            rc.RoomID,
+			MessageID:         msgID,
+			SenderType:        senderType,
+			BeatType:          string(beatType),
+			SenderID:          senderID,
+			SenderName:        senderName,
+			ChunkTranslations: finalTranslations,
+			LLMProvider:       provider,
+			LLMModel:          model,
+			LLMFallback:       fallbackUsed,
+		})
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	charID := ""
+	if speaker != nil {
+		charID = speaker.ID
+	}
+	var senderAvatarPtr *string
+	if senderAvatarURL != "" {
+		senderAvatarPtr = domain.StrPtr(senderAvatarURL)
+	}
+	completed := domain.Message{
+		ID:               msgID,
+		WorldID:          wp.ID,
+		RoomID:           rc.RoomID,
+		SenderType:       senderType,
+		BeatType:         string(beatType),
+		SenderID:         senderID,
+		SenderName:       domain.StrPtr(senderName),
+		CharacterID:      charID,
+		SourceLocale:     domain.DefaultLocale,
+		Content:          canonicalText,
+		CanonicalContent: canonicalText,
+		SenderAvatarURL:  senderAvatarPtr,
+		SceneSnapshot:    &sceneCopy,
+		StarTimestamp:    sceneCopy.StarTimestamp,
+		CreatedAt:        now,
+	}
+
+	if err := d.repo.SaveMessage(ctx, completed); err != nil {
+		return domain.Message{}, err
+	}
+	if d.cache != nil {
+		_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
+	}
+
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:             "message.stream.end",
+		RoomID:           rc.RoomID,
+		MessageID:        completed.ID,
+		SenderType:       completed.SenderType,
+		BeatType:         completed.BeatType,
+		SenderID:         completed.SenderID,
+		SenderName:       senderName,
+		SenderAvatarURL:  senderAvatarURL,
+		StarTimestamp:    sceneCopy.StarTimestamp,
+		SourceLocale:     domain.DefaultLocale,
+		Content:          completed.Content,
+		CanonicalContent: completed.Content,
+		Translations:     finalTranslations,
+		Scene:            &sceneCopy,
+		LLM:              llmMeta,
+		LLMProvider:      provider,
+		LLMModel:         model,
+		LLMFallback:      fallbackUsed,
+		CreatedAt:        completed.CreatedAt,
+	})
+
+	if !skipAutoTick {
+		_, _ = d.incrementConversationTickWithWorld(ctx, rc, speaker, cal, false, wp)
+	}
+	return completed, nil
+}
+
+func (d *SceneDirector) executeSequentialTurns(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	history []domain.Message,
+	turns []TurnSpec,
+	reason string,
+	speaker *domain.PlayerCharacterContext,
+	asOfStarTs int64,
+	cal domain.CalendarConfig,
+	skipAutoTick bool,
+	wp *domain.WorldPack,
+) ([]domain.Message, error) {
 	generated := make([]domain.Message, 0, len(turns))
-	cal := calendarForSceneWithWorld(rc.Scene, wp)
 	translator := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
 	spokenNPCIDs := make(map[string]bool, len(turns)+1)
@@ -1453,6 +1996,13 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 
 	for turnIdx := 0; turnIdx < len(turns); turnIdx++ {
 		turn := turns[turnIdx]
+		if turn.BeatType == "" {
+			if turn.SenderType == domain.SenderNarrator {
+				turn.BeatType = BeatTypeNarrator
+			} else {
+				turn.BeatType = BeatTypeDialogue
+			}
+		}
 		if turn.SenderType == domain.SenderNPC && turn.SenderID != "" {
 			spokenNPCIDs[turn.SenderID] = true
 		}
@@ -1468,6 +2018,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			RoomID:          rc.RoomID,
 			MessageID:       msgID,
 			SenderType:      turn.SenderType,
+			BeatType:        string(turn.BeatType),
 			SenderID:        turn.SenderID,
 			SenderName:      turn.SenderName,
 			SenderAvatarURL: senderAvatarURL,
@@ -1499,12 +2050,13 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		}
 
 		firstChunk := true
-		fullContent, err := d.streamer.StreamTurn(turnCtx, rc, history, turn, reason, func(chunk string) error {
+		fullContent, err := d.streamer.StreamTurn(turnCtx, *rc, history, turn, reason, func(chunk string) error {
 			evt := domain.WSEvent{
 				Type:        "message.stream.delta",
 				RoomID:      rc.RoomID,
 				MessageID:   msgID,
 				SenderType:  turn.SenderType,
+				BeatType:    string(turn.BeatType),
 				SenderID:    turn.SenderID,
 				SenderName:  turn.SenderName,
 				Chunk:       chunk,
@@ -1545,6 +2097,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 							RoomID:            rc.RoomID,
 							MessageID:         msgID,
 							SenderType:        turn.SenderType,
+							BeatType:          string(turn.BeatType),
 							SenderID:          turn.SenderID,
 							SenderName:        turn.SenderName,
 							ChunkTranslations: sentMap,
@@ -1572,6 +2125,9 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			})
 			return generated, err
 		}
+		if turn.SenderType == domain.SenderNPC {
+			fullContent, _ = sanitizeSecretLeakage(fullContent, turn.KnownFacts, speaker, wp)
+		}
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
 		turnSpan.End()
 
@@ -1597,6 +2153,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 						RoomID:            rc.RoomID,
 						MessageID:         msgID,
 						SenderType:        turn.SenderType,
+						BeatType:          string(turn.BeatType),
 						SenderID:          turn.SenderID,
 						SenderName:        turn.SenderName,
 						ChunkTranslations: sentMap,
@@ -1648,6 +2205,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			WorldID:          wp.ID,
 			RoomID:           rc.RoomID,
 			SenderType:       turn.SenderType,
+			BeatType:         string(turn.BeatType),
 			SenderID:         turn.SenderID,
 			SenderName:       domain.StrPtr(turn.SenderName),
 			CharacterID:      charID,
@@ -1686,6 +2244,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			RoomID:           rc.RoomID,
 			MessageID:        completed.ID,
 			SenderType:       completed.SenderType,
+			BeatType:         completed.BeatType,
 			SenderID:         completed.SenderID,
 			SenderName:       turn.SenderName,
 			SenderAvatarURL:  senderAvatarURL,
@@ -1704,9 +2263,10 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 
 		history = append(history, completed)
 		generated = append(generated, completed)
-		if completed.SenderType == domain.SenderNPC {
-			speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, false, wp)
-
+		if !skipAutoTick {
+			speaker, _ = d.incrementConversationTickWithWorld(ctx, rc, speaker, cal, false, wp)
+		}
+		if completed.SenderType == domain.SenderNPC && turn.BeatType != BeatTypeActionOnly {
 			// NPC-to-NPC handoff: if an NPC directly asks/addresses another present NPC,
 			// schedule that target NPC to reply immediately (capped at 1 handoff per round).
 			if npcHandoffs < maxNPCHandoffsPerRound {
@@ -1719,11 +2279,12 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 								break
 							}
 						}
-						d.persistRoomContext(ctx, rc, nil)
+						d.persistRoomContext(ctx, *rc, nil)
 					}
 					npcCopy := *nextNPC
 					handoffTurn := TurnSpec{
 						SenderType: domain.SenderNPC,
+						BeatType:   BeatTypeDialogue,
 						SenderID:   npcCopy.ID,
 						SenderName: npcCopy.Name,
 						NPC:        &npcCopy,
@@ -1740,8 +2301,6 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 			}
 		}
 	}
-
-	d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
 
 	return generated, nil
 }
@@ -2317,7 +2876,7 @@ func findNPCAddressedByNPCReplyWithWorld(
 	return nil
 }
 
-const autoTickMessageInterval = 6
+const autoTickMessageInterval = 3
 
 func (d *SceneDirector) incrementConversationTick(
 	ctx context.Context,
@@ -2446,6 +3005,19 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorld(
 	advanceClock bool,
 	wp *domain.WorldPack,
 ) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
+	return d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, rc, content, canonicalContent, cal, advanceClock, false, wp)
+}
+
+func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	content string,
+	canonicalContent string,
+	cal domain.CalendarConfig,
+	advanceClock bool,
+	forceEvaluate bool,
+	wp *domain.WorldPack,
+) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
 	if rc == nil {
 		return false, false, "", nil, nil
 	}
@@ -2501,7 +3073,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorld(
 		return h
 	}
 
-	if !ShouldEvaluateSceneTransitionWithWorld(content, hasPassive, &pack) {
+	if !forceEvaluate && !ShouldEvaluateSceneTransitionWithWorld(content, hasPassive, &pack) {
 		if isWaitingForReplyMessage(content) {
 			if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
 				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)

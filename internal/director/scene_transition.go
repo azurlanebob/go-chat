@@ -160,7 +160,7 @@ func ShouldEvaluateSceneTransitionWithWorld(content string, hasPassiveNPCs bool,
 			}
 		}
 	}
-	if hasPassiveNPCs {
+	if hasPassiveNPCs && hasDialogueAddressCue(content) {
 		return true
 	}
 	return false
