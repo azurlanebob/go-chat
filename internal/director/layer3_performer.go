@@ -17,6 +17,8 @@ type SceneBeatOutput struct {
 	Action          string   `json:"action,omitempty"`
 	Dialogue        *string  `json:"dialogue"`
 	InternalThought string   `json:"internal_thought,omitempty"`
+	AffinityDelta   int      `json:"affinity_delta,omitempty"`
+	ImpressionTags  []string `json:"impression_tags,omitempty"`
 }
 
 // SceneBeatsPayload wraps the structured Layer 3 multi-beat JSON array.
@@ -233,6 +235,8 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 	beats []BeatPlan,
 	speaker *domain.PlayerCharacterContext,
 	npcFacts map[string][]domain.NPCKnowledgeFact,
+	npcRels map[string]*domain.NPCPlayerRelationship,
+	npcMems map[string]*domain.NPCMemorySummary,
 	layer1 Layer1Outcome,
 	priorPublic []SceneBeatOutput,
 	triggerReason string,
@@ -248,7 +252,7 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 		beatNames[npc.ID] = npc.Name
 	}
 
-	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(rc, history, beats, speaker, npcFacts, layer1, priorPublic, beatNames, triggerReason, wp)
+	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(ctx, rc, history, beats, speaker, npcFacts, npcRels, npcMems, layer1, priorPublic, beatNames, triggerReason, wp)
 
 	var lastErr error
 	attemptPrompt := userPrompt
@@ -311,11 +315,14 @@ func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutp
 }
 
 func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
+	ctx context.Context,
 	rc domain.RoomContext,
 	history []domain.Message,
 	beats []BeatPlan,
 	speaker *domain.PlayerCharacterContext,
 	npcFacts map[string][]domain.NPCKnowledgeFact,
+	npcRels map[string]*domain.NPCPlayerRelationship,
+	npcMems map[string]*domain.NPCMemorySummary,
 	layer1 Layer1Outcome,
 	priorPublic []SceneBeatOutput,
 	beatNames map[string]string,
@@ -326,6 +333,10 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	sceneDesc := formatSceneDescWithWorld(rc.Scene, &pack)
 	actorLabel := pack.ActorFallbackLabel()
 	eraLabel := pack.CanonicalEraLabel()
+	charID := ""
+	if speaker != nil {
+		charID = speaker.ID
+	}
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("You are the Layer 3 Multi-Character Scene Performer for %s.\n", fallbackStr(pack.DisplayName, "Storing")))
@@ -359,10 +370,36 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		}
 		sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%q persona=%q style=%q goal=%q\n",
 			i+1, b.BeatType, npc.ID, npc.Name, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
-		if npc.PersonalityProfile != nil {
-			sb.WriteString("   Personality: " + formatNPCPersonality(npc.PersonalityProfile) + "\n")
+		if strings.TrimSpace(npc.ShortTermGoal) != "" {
+			sb.WriteString("   Short-term goal: " + npc.ShortTermGoal + "\n")
 		}
-		if thoughts := d.recentInternalThoughts(rc.RoomID, npc.ID); len(thoughts) > 0 {
+		if npc.PersonalityProfile != nil {
+			prof := *npc.PersonalityProfile
+			if npc.SurfacePersona != "" && prof.SurfacePersona == "" {
+				prof.SurfacePersona = npc.SurfacePersona
+			}
+			sb.WriteString("   Personality: " + formatNPCPersonality(&prof) + "\n")
+		} else if strings.TrimSpace(npc.SurfacePersona) != "" {
+			sb.WriteString("   Surface mask (maintain aloud, hide true motives in internal_thought): " + npc.SurfacePersona + "\n")
+		}
+		if len(npc.Anomalies) > 0 {
+			var anchors []string
+			for _, a := range npc.Anomalies {
+				if strings.TrimSpace(a.BackstoryEN) != "" {
+					anchors = append(anchors, fmt.Sprintf("%s=%d (%s)", a.Dimension, a.Value, a.BackstoryEN))
+				}
+			}
+			if len(anchors) > 0 {
+				sb.WriteString("   Backstory anchors: " + strings.Join(anchors, "; ") + "\n")
+			}
+		}
+		if rel := npcRels[npc.ID]; rel != nil {
+			sb.WriteString("   " + formatNPCRelationshipPromptNote(rel) + "\n")
+		}
+		if mem := npcMems[npc.ID]; mem != nil && strings.TrimSpace(mem.Summary) != "" {
+			sb.WriteString("   " + formatNPCMemoryPromptNote(mem) + "\n")
+		}
+		if thoughts := d.recentInternalThoughtsScoped(ctx, pack.ID, rc.RoomID, npc.ID, charID); len(thoughts) > 0 {
 			sb.WriteString("   Recent private internal thoughts (backend-only continuity, NEVER speak aloud): " + strings.Join(thoughts, " | ") + "\n")
 		}
 		if speaker != nil {
@@ -394,11 +431,13 @@ Output ONLY valid JSON:
       "speaker_id": "narrator" | "<exact npc speaker_id>",
       "action": "optional brief English physical action without asterisks",
       "dialogue": "spoken English dialogue (1-3 sentences), OR null when beat_type is action_only",
-      "internal_thought": "optional brief private inner thought (never shown to players)"
+      "internal_thought": "optional brief private inner thought (never shown to players)",
+      "affinity_delta": 0,
+      "impression_tags": ["optional concise English impression tags"]
     }
   ]
 }
-All "action" and "dialogue" text MUST be in natural, evocative Canonical English.`)
+All "action" and "dialogue" text MUST be in natural, evocative Canonical English. Keep affinity_delta in [-20, 20].`)
 
 	var ub strings.Builder
 	if len(history) > 0 {
@@ -410,33 +449,11 @@ All "action" and "dialogue" text MUST be in natural, evocative Canonical English
 	return sb.String(), ub.String()
 }
 
-// recordInternalThought stores the latest 1–3 rounds of an NPC's private internal thought
-// strictly in backend memory (never sent to WebSocket clients or storybooks).
+// Legacy wrappers preserved for compatibility; delegates to scoped (world_id, npc_id, character_id) storage.
 func (d *SceneDirector) recordInternalThought(roomID, npcID, thought string) {
-	t := strings.TrimSpace(thought)
-	if roomID == "" || npcID == "" || t == "" {
-		return
-	}
-	key := roomID + "|" + npcID
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.internalThoughts == nil {
-		d.internalThoughts = make(map[string][]string)
-	}
-	list := append(d.internalThoughts[key], t)
-	if len(list) > 3 {
-		list = list[len(list)-3:]
-	}
-	d.internalThoughts[key] = list
+	d.recordInternalThoughtScoped(context.Background(), domain.DefaultWorldID, roomID, npcID, "", thought, 0, nil, "", 0)
 }
 
 func (d *SceneDirector) recentInternalThoughts(roomID, npcID string) []string {
-	key := roomID + "|" + npcID
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	list := d.internalThoughts[key]
-	if len(list) == 0 {
-		return nil
-	}
-	return append([]string(nil), list...)
+	return d.recentInternalThoughtsScoped(context.Background(), domain.DefaultWorldID, roomID, npcID, "")
 }

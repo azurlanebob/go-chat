@@ -607,22 +607,33 @@ func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domai
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
+	visibility := fact.Visibility
+	if visibility == "" {
+		visibility = domain.KnowledgeVisibilityCharacter
+	}
 
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO npc_character_knowledge (
-			id, world_id, npc_id, target_character_id, fact_category, fact_content,
+			id, world_id, npc_id, target_character_id, visibility, fact_category, fact_content,
 			source_type, source_actor_id, source_actor_name, room_id, learned_at,
 			learned_star_time, learned_star_timestamp, is_suspected, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, fact.ID, worldID, fact.NPCID, fact.TargetCharID, fact.FactCategory, fact.FactContent,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, fact.ID, worldID, fact.NPCID, fact.TargetCharID, visibility, fact.FactCategory, fact.FactContent,
 		fact.SourceType, actorID, fact.SourceActorName, roomID, learnedAt,
 		nullableBytes(starJSON), starTs, fact.IsSuspected, now, now)
 	return err
 }
 
 func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error) {
+	return r.ListNPCKnowledgeInWorld(ctx, domain.DefaultWorldID, npcID, targetCharacterID, asOfStarTimestamp)
+}
+
+func (r *TiDBMessageRepository) ListNPCKnowledgeInWorld(ctx context.Context, worldID, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error) {
 	if npcID == "" || targetCharacterID == "" {
 		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
 	}
 
 	var (
@@ -631,20 +642,24 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 	)
 	if asOfStarTimestamp > 0 {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			SELECT id, COALESCE(world_id, 'world_medieval'), npc_id, target_character_id, COALESCE(visibility, 'character'),
+			       fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name,
+			       COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
 			FROM npc_character_knowledge
-			WHERE npc_id = ? AND target_character_id = ? AND (learned_star_timestamp = 0 OR learned_star_timestamp <= ?)
+			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world') AND (learned_star_timestamp = 0 OR learned_star_timestamp <= ?)
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
 			LIMIT 40
-		`, npcID, targetCharacterID, asOfStarTimestamp)
+		`, worldID, npcID, targetCharacterID, asOfStarTimestamp)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, npc_id, target_character_id, fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name, COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			SELECT id, COALESCE(world_id, 'world_medieval'), npc_id, target_character_id, COALESCE(visibility, 'character'),
+			       fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name,
+			       COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
 			FROM npc_character_knowledge
-			WHERE npc_id = ? AND target_character_id = ?
+			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world')
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
 			LIMIT 40
-		`, npcID, targetCharacterID)
+		`, worldID, npcID, targetCharacterID)
 	}
 	if err != nil {
 		return nil, err
@@ -660,8 +675,10 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 		)
 		if err := rows.Scan(
 			&f.ID,
+			&f.WorldID,
 			&f.NPCID,
 			&f.TargetCharID,
+			&f.Visibility,
 			&f.FactCategory,
 			&f.FactContent,
 			&f.SourceType,
@@ -786,7 +803,8 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), n.name, COALESCE(n.race, ''), COALESCE(n.rpg_class, ''),
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
-		       COALESCE(n.life_goal, ''), n.personality_profile,
+		       COALESCE(n.life_goal, ''), COALESCE(n.short_term_goal, ''), n.personality_profile,
+		       COALESCE(n.surface_persona, ''), n.anomalies,
 		       COALESCE(n.mobility, 'anchored'), COALESCE(n.home_location, ''),
 		       COALESCE(n.appearance_summary, ''), COALESCE(n.appearance_seed_prompt, ''),
 		       COALESCE(n.visual_seed, 0), COALESCE(n.is_dynamic, 0),
@@ -807,8 +825,9 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 	var npcs []domain.NPC
 	for rows.Next() {
 		var (
-			npc        domain.NPC
-			profileRaw []byte
+			npc          domain.NPC
+			profileRaw   []byte
+			anomaliesRaw []byte
 		)
 		if err := rows.Scan(
 			&npc.ID,
@@ -820,7 +839,10 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.PersonaPrompt,
 			&npc.SpeakingStyle,
 			&npc.LifeGoal,
+			&npc.ShortTermGoal,
 			&profileRaw,
+			&npc.SurfacePersona,
+			&anomaliesRaw,
 			&npc.Mobility,
 			&npc.HomeLocation,
 			&npc.AppearanceSummary,
@@ -839,8 +861,20 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		if len(profileRaw) > 0 {
 			var prof domain.NPCPersonalityProfile
 			if json.Unmarshal(profileRaw, &prof) == nil {
+				if npc.SurfacePersona != "" && prof.SurfacePersona == "" {
+					prof.SurfacePersona = npc.SurfacePersona
+				}
 				prof.NormalizeDimensions()
+				if npc.SurfacePersona == "" && prof.SurfacePersona != "" {
+					npc.SurfacePersona = prof.SurfacePersona
+				}
 				npc.PersonalityProfile = &prof
+			}
+		}
+		if len(anomaliesRaw) > 0 {
+			var anomalies []domain.NPCAnomaly
+			if json.Unmarshal(anomaliesRaw, &anomalies) == nil {
+				npc.Anomalies = anomalies
 			}
 		}
 		npcs = append(npcs, npc)
@@ -866,9 +900,25 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 
 func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string, npc domain.NPC) error {
 	now := time.Now().UTC()
+	surfacePersona := strings.TrimSpace(npc.SurfacePersona)
+	if npc.PersonalityProfile != nil {
+		prof := *npc.PersonalityProfile
+		if surfacePersona != "" && prof.SurfacePersona == "" {
+			prof.SurfacePersona = surfacePersona
+		}
+		prof.NormalizeDimensions()
+		if surfacePersona == "" {
+			surfacePersona = strings.TrimSpace(prof.SurfacePersona)
+		}
+		npc.PersonalityProfile = &prof
+	}
 	var profileBytes []byte
 	if npc.PersonalityProfile != nil {
 		profileBytes, _ = json.Marshal(npc.PersonalityProfile)
+	}
+	var anomaliesBytes []byte
+	if len(npc.Anomalies) > 0 {
+		anomaliesBytes, _ = json.Marshal(npc.Anomalies)
 	}
 	worldID := npc.WorldID
 	if worldID == "" {
@@ -896,11 +946,11 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
-			id, world_id, name, race, rpg_class, persona_prompt, speaking_style, life_goal,
-			personality_profile, mobility, home_location, appearance_summary,
+			id, world_id, name, race, rpg_class, persona_prompt, speaking_style, life_goal, short_term_goal,
+			personality_profile, surface_persona, anomalies, mobility, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			name = VALUES(name),
@@ -909,15 +959,18 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			persona_prompt = VALUES(persona_prompt),
 			speaking_style = VALUES(speaking_style),
 			life_goal = VALUES(life_goal),
+			short_term_goal = COALESCE(NULLIF(VALUES(short_term_goal), ''), short_term_goal),
 			personality_profile = VALUES(personality_profile),
+			surface_persona = COALESCE(NULLIF(VALUES(surface_persona), ''), surface_persona),
+			anomalies = COALESCE(VALUES(anomalies), anomalies),
 			mobility = VALUES(mobility),
 			home_location = VALUES(home_location),
 			appearance_summary = VALUES(appearance_summary),
 			appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), VALUES(appearance_seed_prompt)),
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
-	`, npc.ID, worldID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal),
-		nullableBytes(profileBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
+	`, npc.ID, worldID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
+		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
 	if err != nil {
@@ -946,6 +999,206 @@ func (r *TiDBMessageRepository) SaveRoomNPCStates(ctx context.Context, roomID st
 		}
 	}
 	return nil
+}
+
+func (r *TiDBMessageRepository) UpdateNPCAnomalies(ctx context.Context, npcID string, anomalies []domain.NPCAnomaly) error {
+	if npcID == "" {
+		return nil
+	}
+	var raw []byte
+	if len(anomalies) > 0 {
+		raw, _ = json.Marshal(anomalies)
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE npcs SET anomalies = ?, updated_at = ? WHERE id = ?
+	`, nullableBytes(raw), time.Now().UTC(), npcID)
+	return err
+}
+
+func (r *TiDBMessageRepository) GetRelationship(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var (
+		rel      domain.NPCPlayerRelationship
+		tagsRaw  []byte
+		thRaw    []byte
+	)
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, world_id, npc_id, target_character_id, COALESCE(acquaintance_status, 'stranger'),
+		       COALESCE(affinity, 0), impression_tags, recent_thoughts, COALESCE(last_interaction_star_timestamp, 0)
+		FROM npc_player_relationships
+		WHERE world_id = ? AND npc_id = ? AND target_character_id = ?
+		LIMIT 1
+	`, worldID, npcID, targetCharacterID).Scan(
+		&rel.ID, &rel.WorldID, &rel.NPCID, &rel.TargetCharacterID,
+		&rel.AcquaintanceStatus, &rel.Affinity, &tagsRaw, &thRaw, &rel.LastInteractionStarTimestamp,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(tagsRaw) > 0 {
+		_ = json.Unmarshal(tagsRaw, &rel.ImpressionTags)
+	}
+	if len(thRaw) > 0 {
+		_ = json.Unmarshal(thRaw, &rel.RecentThoughts)
+	}
+	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	return &rel, nil
+}
+
+func (r *TiDBMessageRepository) UpsertRelationship(ctx context.Context, rel domain.NPCPlayerRelationship) error {
+	if rel.NPCID == "" || rel.TargetCharacterID == "" {
+		return nil
+	}
+	if rel.WorldID == "" {
+		rel.WorldID = domain.DefaultWorldID
+	}
+	if rel.ID == "" {
+		rel.ID = domain.NewULID()
+	}
+	if rel.AcquaintanceStatus == "" {
+		rel.AcquaintanceStatus = domain.AcquaintanceStranger
+	}
+	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	if len(rel.RecentThoughts) > domain.MaxRecentThoughts {
+		rel.RecentThoughts = rel.RecentThoughts[len(rel.RecentThoughts)-domain.MaxRecentThoughts:]
+	}
+	tagsBytes, _ := json.Marshal(rel.ImpressionTags)
+	thBytes, _ := json.Marshal(rel.RecentThoughts)
+	now := time.Now().UTC()
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO npc_player_relationships (
+			id, world_id, npc_id, target_character_id, acquaintance_status, affinity,
+			impression_tags, recent_thoughts, last_interaction_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			acquaintance_status = VALUES(acquaintance_status),
+			affinity = VALUES(affinity),
+			impression_tags = VALUES(impression_tags),
+			recent_thoughts = VALUES(recent_thoughts),
+			last_interaction_star_timestamp = VALUES(last_interaction_star_timestamp),
+			updated_at = VALUES(updated_at)
+	`, rel.ID, rel.WorldID, rel.NPCID, rel.TargetCharacterID, rel.AcquaintanceStatus, rel.Affinity,
+		nullableBytes(tagsBytes), nullableBytes(thBytes), rel.LastInteractionStarTimestamp, now, now)
+	return err
+}
+
+func (r *TiDBMessageRepository) UpdateRelationshipDelta(
+	ctx context.Context,
+	worldID, npcID, targetCharacterID string,
+	affinityDelta int,
+	impressionTags []string,
+	thought string,
+	acquaintanceStatus string,
+	starTs int64,
+) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	existing, err := r.GetRelationship(ctx, worldID, npcID, targetCharacterID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		existing = &domain.NPCPlayerRelationship{
+			ID:                 domain.NewULID(),
+			WorldID:            worldID,
+			NPCID:              npcID,
+			TargetCharacterID:  targetCharacterID,
+			AcquaintanceStatus: domain.AcquaintanceStranger,
+		}
+	}
+	existing.Affinity = domain.ClampAffinity(existing.Affinity + domain.ClampAffinityDelta(affinityDelta))
+	if acquaintanceStatus != "" {
+		existing.AcquaintanceStatus = acquaintanceStatus
+	} else {
+		existing.AcquaintanceStatus = domain.DeriveAcquaintanceStatus(existing.AcquaintanceStatus, existing.Affinity)
+	}
+	existing.ImpressionTags = mergeUniqueTags(existing.ImpressionTags, impressionTags, 8)
+	existing.RecentThoughts = domain.AppendRecentThought(existing.RecentThoughts, thought)
+	if starTs > 0 {
+		existing.LastInteractionStarTimestamp = starTs
+	}
+	if err := r.UpsertRelationship(ctx, *existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+func (r *TiDBMessageRepository) GetMemorySummary(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCMemorySummary, error) {
+	if npcID == "" || targetCharacterID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var (
+		mem       domain.NPCMemorySummary
+		eventsRaw []byte
+	)
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, world_id, npc_id, target_character_id, COALESCE(summary, ''), recent_events,
+		       COALESCE(recent_window_size, 8), COALESCE(summarized_up_to_message_id, ''), COALESCE(summarized_up_to_star_timestamp, 0)
+		FROM npc_memory_summaries
+		WHERE world_id = ? AND npc_id = ? AND target_character_id = ?
+		LIMIT 1
+	`, worldID, npcID, targetCharacterID).Scan(
+		&mem.ID, &mem.WorldID, &mem.NPCID, &mem.TargetCharacterID,
+		&mem.Summary, &eventsRaw, &mem.RecentWindowSize, &mem.SummarizedUpToMessageID, &mem.SummarizedUpToStarTimestamp,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	mem.RecentWindowSize = domain.NormalizeRecentWindowSize(mem.RecentWindowSize)
+	if len(eventsRaw) > 0 {
+		_ = json.Unmarshal(eventsRaw, &mem.RecentEvents)
+	}
+	return &mem, nil
+}
+
+func (r *TiDBMessageRepository) SaveMemorySummary(ctx context.Context, mem domain.NPCMemorySummary) error {
+	if mem.NPCID == "" || mem.TargetCharacterID == "" {
+		return nil
+	}
+	if mem.WorldID == "" {
+		mem.WorldID = domain.DefaultWorldID
+	}
+	if mem.ID == "" {
+		mem.ID = domain.NewULID()
+	}
+	mem.RecentWindowSize = domain.NormalizeRecentWindowSize(mem.RecentWindowSize)
+	eventsBytes, _ := json.Marshal(mem.RecentEvents)
+	now := time.Now().UTC()
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO npc_memory_summaries (
+			id, world_id, npc_id, target_character_id, summary, recent_events,
+			recent_window_size, summarized_up_to_message_id, summarized_up_to_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			summary = VALUES(summary),
+			recent_events = VALUES(recent_events),
+			recent_window_size = VALUES(recent_window_size),
+			summarized_up_to_message_id = VALUES(summarized_up_to_message_id),
+			summarized_up_to_star_timestamp = VALUES(summarized_up_to_star_timestamp),
+			updated_at = VALUES(updated_at)
+	`, mem.ID, mem.WorldID, mem.NPCID, mem.TargetCharacterID, nullableStr(mem.Summary), nullableBytes(eventsBytes),
+		mem.RecentWindowSize, nullableStr(mem.SummarizedUpToMessageID), mem.SummarizedUpToStarTimestamp, now, now)
+	return err
 }
 
 func (r *TiDBMessageRepository) ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {

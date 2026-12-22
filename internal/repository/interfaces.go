@@ -26,6 +26,7 @@ type CharacterKnowledgeRepository interface {
 	GetCharacterVisibility(ctx context.Context, characterID string) (*domain.PlayerCharacterContext, error)
 	UpdateCharacterCard(ctx context.Context, characterID, name string, vis domain.VisibilityProfile, card domain.IdentityCard) error
 	ListNPCKnowledge(ctx context.Context, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error)
+	ListNPCKnowledgeInWorld(ctx context.Context, worldID, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error)
 	SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error
 	AdvanceCharacterStarTime(ctx context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error)
 	AppendCharacterStoryFact(ctx context.Context, characterID, field, value string, starTime domain.StarTime, suspected bool) error
@@ -39,6 +40,21 @@ type RoomNPCRepository interface {
 	ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error)
 	UpsertRoomNPC(ctx context.Context, roomID string, npc domain.NPC) error
 	SaveRoomNPCStates(ctx context.Context, roomID string, npcs []domain.NPC) error
+	UpdateNPCAnomalies(ctx context.Context, npcID string, anomalies []domain.NPCAnomaly) error
+}
+
+// NPCRelationshipRepository persists isolated per-(world, npc, character) affinity, impression tags,
+// and backend-only 1-3 round internal thoughts.
+type NPCRelationshipRepository interface {
+	GetRelationship(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error)
+	UpsertRelationship(ctx context.Context, rel domain.NPCPlayerRelationship) error
+	UpdateRelationshipDelta(ctx context.Context, worldID, npcID, targetCharacterID string, affinityDelta int, impressionTags []string, thought string, acquaintanceStatus string, starTs int64) (*domain.NPCPlayerRelationship, error)
+}
+
+// NPCMemoryRepository persists per-(world, npc, character) compressed short-term summaries and recent event windows.
+type NPCMemoryRepository interface {
+	GetMemorySummary(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCMemorySummary, error)
+	SaveMemorySummary(ctx context.Context, mem domain.NPCMemorySummary) error
 }
 
 // NPCAvatarRepository persists and queries append-only NPC avatar timelines ordered by Star Calendar.
