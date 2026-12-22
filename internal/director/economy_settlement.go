@@ -250,7 +250,10 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 		return nil
 	}
 
-	locID := strings.TrimSpace(req.Room.Scene.Location)
+	locID := strings.TrimSpace(req.Room.Scene.LocationID)
+	if locID == "" {
+		locID = strings.TrimSpace(req.Room.Scene.Location)
+	}
 	if locID == "" {
 		locID = req.Room.RoomID
 	}

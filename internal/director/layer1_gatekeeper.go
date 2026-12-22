@@ -20,13 +20,18 @@ const (
 // Layer1Outcome carries deterministic Layer 1 facts, deflection notes, and validated beats
 // into Layer 3 performance without letting LLMs bypass causality or ownership rules.
 type Layer1Outcome struct {
-	Status              Layer1Status
-	IntentType          IntentType
-	AllowedBeats        []BeatPlan
-	FactNotes           []string
-	AssetSettled        bool
-	AssetFailed         bool
-	NotifyAssetsUpdated bool
+	Status                Layer1Status
+	IntentType            IntentType
+	AllowedBeats          []BeatPlan
+	FactNotes             []string
+	AssetSettled          bool
+	AssetFailed           bool
+	NotifyAssetsUpdated   bool
+	WorldStateUpdated     bool
+	WorldStateRejected    bool
+	CausalityIntervention bool
+	UpdatedEntityState    *domain.WorldEntityState
+	ResolvedLocation      *domain.Location
 }
 
 // Layer1Gatekeeper validates Layer 2 choreography and player intent against deterministic
@@ -49,6 +54,8 @@ type Layer1Gatekeeper interface {
 type DefaultLayer1Gatekeeper struct {
 	economyRepo    repository.EconomyRepository
 	assetExtractor AssetActionExtractor
+	timelineRepo   repository.WorldTimelineRepository
+	worldExtractor WorldActionExtractor
 }
 
 // NewDefaultLayer1Gatekeeper creates a Layer 1 gatekeeper wired to an ACID EconomyRepository.
@@ -56,6 +63,22 @@ func NewDefaultLayer1Gatekeeper(eco repository.EconomyRepository, extractor Asse
 	return &DefaultLayer1Gatekeeper{
 		economyRepo:    eco,
 		assetExtractor: extractor,
+	}
+}
+
+// NewDefaultLayer1GatekeeperWithTimeline creates a Layer 1 gatekeeper wired to both ACID EconomyRepository
+// and WorldTimelineRepository for bidirectional entity timeline causality enforcement.
+func NewDefaultLayer1GatekeeperWithTimeline(
+	eco repository.EconomyRepository,
+	extractor AssetActionExtractor,
+	timeline repository.WorldTimelineRepository,
+	worldExtractor WorldActionExtractor,
+) *DefaultLayer1Gatekeeper {
+	return &DefaultLayer1Gatekeeper{
+		economyRepo:    eco,
+		assetExtractor: extractor,
+		timelineRepo:   timeline,
+		worldExtractor: worldExtractor,
 	}
 }
 
@@ -121,12 +144,35 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 			outcome.FactNotes = append(outcome.FactNotes,
 				"Economic ledger is in narrative transition mode: let the narrator and NPCs react naturally to the offer, payment, or item handling, but do NOT invent exact coin balances or mutate character inventory.")
 		}
-	} else if intent == IntentWorldAction {
-		if outcome.Status == Layer1Approved {
-			outcome.Status = Layer1NarrativeOnly
+	} else if outcome.Status != Layer1Deflected && (intent == IntentWorldAction || plan.WorldOp == WorldOpEntityStateChange || looksLikeWorldTimelineAction(userContent) || looksLikeWorldTimelineAction(canonicalContent)) {
+		if g.timelineRepo != nil {
+			updated, rejected, intervened, state, loc, note := settleWorldActionWithLayer1(
+				ctx, g.timelineRepo, g.worldExtractor, plan, rc, speaker, wp, userContent, canonicalContent,
+			)
+			if note != "" {
+				outcome.FactNotes = append(outcome.FactNotes, note)
+			}
+			outcome.ResolvedLocation = loc
+			if intervened {
+				outcome.Status = Layer1Deflected
+				outcome.CausalityIntervention = true
+			} else if updated {
+				outcome.Status = Layer1Approved
+				outcome.WorldStateUpdated = true
+				outcome.UpdatedEntityState = state
+			} else if rejected {
+				outcome.Status = Layer1NarrativeOnly
+				outcome.WorldStateRejected = true
+			} else if outcome.Status == Layer1Approved {
+				outcome.Status = Layer1NarrativeOnly
+			}
+		} else {
+			if outcome.Status == Layer1Approved {
+				outcome.Status = Layer1NarrativeOnly
+			}
+			outcome.FactNotes = append(outcome.FactNotes,
+				"World entity action is bounded by causality: narrate physical consequences consistently with the established scene without rewriting past events.")
 		}
-		outcome.FactNotes = append(outcome.FactNotes,
-			"World entity action is bounded by causality: narrate physical consequences consistently with the established scene without rewriting past events.")
 	}
 
 	// 4. Filter beats strictly to present in-scene NPCs (or narrator)
@@ -160,10 +206,14 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 		filtered = append(filtered, beat)
 	}
 
-	// Ensure deflected or failed asset actions never silently disappear in no_reply mode
-	if (outcome.Status == Layer1Deflected || outcome.AssetFailed) && len(filtered) == 0 {
+	// Ensure deflected, causality-blocked, rejected world claim, or failed asset actions never silently disappear in no_reply mode
+	if (outcome.Status == Layer1Deflected || outcome.AssetFailed || outcome.CausalityIntervention || outcome.WorldStateRejected) && len(filtered) == 0 {
 		cue := "世界規則自然修正或旁白輕描淡寫帶過不合常理的舉動"
-		if outcome.AssetFailed {
+		if outcome.CausalityIntervention {
+			cue = "世界規則自然阻擋（如突降傾盆大雨、衛兵及時制止等完全沉浸且無法反抗的事件，絕無系統報錯）"
+		} else if outcome.WorldStateRejected {
+			cue = "依既定世界時間軸真實狀態回應（不得與已發生的歷史事實矛盾）"
+		} else if outcome.AssetFailed {
 			cue = "餘額或物品不足的沉浸式失敗旁白（不跳系統錯誤）"
 		}
 		filtered = append(filtered, BeatPlan{

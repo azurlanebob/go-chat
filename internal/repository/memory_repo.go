@@ -32,10 +32,13 @@ type MemoryMessageRepository struct {
 	roomNPCs      map[string][]domain.NPC
 	npcAvatars    map[string][]domain.NPCAvatar
 	worldPacks    map[string]domain.WorldPack
-	currencies    map[string]domain.Currency
-	wallets       map[string]domain.Wallet
-	itemTemplates map[string]domain.ItemTemplate
-	inventories   map[string]domain.InventoryItem
+	currencies      map[string]domain.Currency
+	wallets         map[string]domain.Wallet
+	itemTemplates   map[string]domain.ItemTemplate
+	inventories     map[string]domain.InventoryItem
+	locations       map[string]domain.Location
+	entityStates    []domain.WorldEntityState
+	locationVisuals map[string][]domain.LocationVisual
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
@@ -55,10 +58,12 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		worldPacks: map[string]domain.WorldPack{
 			defaultWP.ID: defaultWP,
 		},
-		currencies:    make(map[string]domain.Currency),
-		wallets:       make(map[string]domain.Wallet),
-		itemTemplates: make(map[string]domain.ItemTemplate),
-		inventories:   make(map[string]domain.InventoryItem),
+		currencies:      make(map[string]domain.Currency),
+		wallets:         make(map[string]domain.Wallet),
+		itemTemplates:   make(map[string]domain.ItemTemplate),
+		inventories:     make(map[string]domain.InventoryItem),
+		locations:       make(map[string]domain.Location),
+		locationVisuals: make(map[string][]domain.LocationVisual),
 		npcAvatars: map[string][]domain.NPCAvatar{
 			"npc-innkeeper": {
 				{
@@ -89,6 +94,7 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		},
 	}
 	repo.seedDefaultMedievalEconomy()
+	repo.seedDefaultMedievalLocations()
 	return repo
 }
 

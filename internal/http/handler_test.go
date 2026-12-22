@@ -967,3 +967,94 @@ func TestWebSocketAndAPINPCAvatarCausalityAndSidebarSanitization(t *testing.T) {
 		t.Fatalf("expected viewer_star_timestamp=T1 to prevent future shield avatar leak, got %+v", cappedResp.Data[0])
 	}
 }
+
+func TestLocationStateAndVisualsCausalityAPI(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	cache := repository.NewMemoryCacheAndBroker()
+	hotPath := service.NewHotPathService(repo, cache, nil)
+	sceneDir := director.NewSceneDirector(repo, cache, cache, &director.StubStreamer{}, 2, nil)
+	h := httpapi.NewHandler(hotPath, sceneDir, cache, nil)
+
+	t1 := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	t2 := domain.StarTime{Year: 1100, Month: 5, Day: 10, Hour: 20, Minute: 0}
+
+	_ = repo.AppendLocationVisual(ctx, domain.LocationVisual{
+		ID:                     "vis-0",
+		WorldID:                domain.DefaultWorldID,
+		LocationID:             "loc-harbor-tavern",
+		Status:                 domain.EntityStatusIntact,
+		ImageURL:               "https://cdn.azurlane.uk/locations/loc-harbor-tavern/0_intact.jpg",
+		VisualPrompt:           "secret prompt",
+		EffectiveStarTimestamp: 0,
+	})
+	_, err := repo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+		WorldID:                domain.DefaultWorldID,
+		EntityType:             domain.EntityTypeLocation,
+		EntityID:               "loc-harbor-tavern",
+		TargetStatus:           domain.EntityStatusRuins,
+		PrerequisiteStatus:     domain.EntityStatusIntact,
+		SummaryEN:              "Harbor Tavern burned to ruins.",
+		SummaryOriginal:        "港邊酒館遭大火燒成焦黑廢墟。",
+		SummaryTranslations:    map[string]string{"en": "Harbor Tavern burned to ruins.", "zh-TW": "港邊酒館遭大火燒成焦黑廢墟。"},
+		SourceLocale:           "zh-TW",
+		IsMajorEvent:           true,
+		EffectiveStarTime:      &t2,
+		EffectiveStarTimestamp: t2.ToTimestamp(),
+	})
+	if err != nil {
+		t.Fatalf("apply entity state: %v", err)
+	}
+	_ = repo.AppendLocationVisual(ctx, domain.LocationVisual{
+		ID:                     "vis-2",
+		WorldID:                domain.DefaultWorldID,
+		LocationID:             "loc-harbor-tavern",
+		Status:                 domain.EntityStatusRuins,
+		ImageURL:               "https://cdn.azurlane.uk/locations/loc-harbor-tavern/t2_ruins.jpg",
+		VisualPrompt:           "secret ruins prompt",
+		EffectiveStarTimestamp: t2.ToTimestamp(),
+	})
+
+	// Early timeline sees intact + initial visual only (visual_prompt stripped)
+	recEarly := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recEarly, httptest.NewRequest(http.MethodGet, "/v1/locations/loc-harbor-tavern/state?locale=zh-TW&as_of_star_timestamp="+strconv.FormatInt(t1.ToTimestamp(), 10), nil))
+	if recEarly.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recEarly.Code)
+	}
+	var earlyBody struct {
+		Data struct {
+			Status    string  `json:"status"`
+			Summary   string  `json:"summary"`
+			VisualURL *string `json:"visual_url"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(recEarly.Body.Bytes(), &earlyBody)
+	if earlyBody.Data.Status != domain.EntityStatusIntact || earlyBody.Data.VisualURL == nil || *earlyBody.Data.VisualURL != "https://cdn.azurlane.uk/locations/loc-harbor-tavern/0_intact.jpg" {
+		t.Fatalf("early state leaked future state/visual: %+v", earlyBody.Data)
+	}
+
+	// Late timeline sees ruins + summary + ruins visual
+	recLate := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recLate, httptest.NewRequest(http.MethodGet, "/v1/locations/loc-harbor-tavern/state?locale=zh-TW&as_of_star_timestamp="+strconv.FormatInt(t2.ToTimestamp(), 10), nil))
+	var lateBody struct {
+		Data struct {
+			Status    string  `json:"status"`
+			Summary   string  `json:"summary"`
+			VisualURL *string `json:"visual_url"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(recLate.Body.Bytes(), &lateBody)
+	if lateBody.Data.Status != domain.EntityStatusRuins || lateBody.Data.Summary != "港邊酒館遭大火燒成焦黑廢墟。" || lateBody.Data.VisualURL == nil || *lateBody.Data.VisualURL != "https://cdn.azurlane.uk/locations/loc-harbor-tavern/t2_ruins.jpg" {
+		t.Fatalf("unexpected late state: %+v", lateBody.Data)
+	}
+
+	recVis := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recVis, httptest.NewRequest(http.MethodGet, "/v1/locations/loc-harbor-tavern/visuals?as_of_star_timestamp="+strconv.FormatInt(t1.ToTimestamp(), 10), nil))
+	var visBody struct {
+		Data []domain.LocationVisual `json:"data"`
+	}
+	_ = json.Unmarshal(recVis.Body.Bytes(), &visBody)
+	if len(visBody.Data) != 1 || visBody.Data[0].VisualPrompt != "" {
+		t.Fatalf("expected 1 causality-filtered visual without prompt, got %+v", visBody.Data)
+	}
+}
