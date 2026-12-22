@@ -30,12 +30,18 @@ type pendingTimeTurn struct {
 
 type avatarJob struct {
 	RoomID                 string
+	WorldID                string
 	NPC                    domain.NPC
 	TriggerReason          string
 	AppearanceDelta        string
 	EffectiveStarTime      domain.StarTime
 	EffectiveStarTimestamp int64
 	SourceMessageID        string
+}
+
+type cachedWorldPackEntry struct {
+	pack      domain.WorldPack
+	expiresAt time.Time
 }
 
 // SceneDirector orchestrates narrator scene descriptions, Star Calendar timeline progression,
@@ -47,9 +53,11 @@ type SceneDirector struct {
 	knowledgeRepo      repository.CharacterKnowledgeRepository
 	roomNPCRepo        repository.RoomNPCRepository
 	avatarRepo         repository.NPCAvatarRepository
+	worldPackRepo      repository.WorldPackRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
+	worldPackCache     repository.WorldPackCache
 	broker             repository.PubSubBroker
 	streamer           LLMStreamer
 	completer          LLMCompleter
@@ -65,6 +73,8 @@ type SceneDirector struct {
 
 	mu                 sync.RWMutex
 	rooms              map[string]domain.RoomContext
+	worldPacks         map[string]cachedWorldPackEntry
+	worldFlight        map[string]chan struct{}
 	roomLocales        map[string]map[string]string
 	pending            map[string]pendingTimeTurn
 	lastAutoTransition map[string]time.Time
@@ -105,6 +115,10 @@ func NewSceneDirector(
 	if ar, ok := repo.(repository.NPCAvatarRepository); ok {
 		avatarRepo = ar
 	}
+	var worldPackRepo repository.WorldPackRepository
+	if wr, ok := repo.(repository.WorldPackRepository); ok {
+		worldPackRepo = wr
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -112,6 +126,10 @@ func NewSceneDirector(
 	var roomStateCache repository.RoomStateCache
 	if rc, ok := cache.(repository.RoomStateCache); ok {
 		roomStateCache = rc
+	}
+	var worldPackCache repository.WorldPackCache
+	if wc, ok := cache.(repository.WorldPackCache); ok {
+		worldPackCache = wc
 	}
 	var completer LLMCompleter
 	if c, ok := streamer.(LLMCompleter); ok {
@@ -127,9 +145,11 @@ func NewSceneDirector(
 		knowledgeRepo:      knowledgeRepo,
 		roomNPCRepo:        roomNPCRepo,
 		avatarRepo:         avatarRepo,
+		worldPackRepo:      worldPackRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
+		worldPackCache:     worldPackCache,
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
@@ -141,6 +161,8 @@ func NewSceneDirector(
 		avatarCooldown:     60 * time.Second,
 		logger:             logger,
 		rooms:              make(map[string]domain.RoomContext),
+		worldPacks:         make(map[string]cachedWorldPackEntry),
+		worldFlight:        make(map[string]chan struct{}),
 		roomLocales:        make(map[string]map[string]string),
 		pending:            make(map[string]pendingTimeTurn),
 		lastAutoTransition: make(map[string]time.Time),
@@ -282,8 +304,117 @@ func (d *SceneDirector) LLMStatus() *domain.LLMStatusSnapshot {
 	return nil
 }
 
+// resolveWorldPack loads the active WorldPack using process cache (with singleflight dedup) -> Redis Sentinel -> TiDB.
+func (d *SceneDirector) resolveWorldPack(ctx context.Context, worldID string) *domain.WorldPack {
+	cleanID := strings.TrimSpace(worldID)
+	if cleanID == "" {
+		cleanID = domain.DefaultWorldID
+	}
+
+	now := time.Now()
+	d.mu.RLock()
+	if entry, ok := d.worldPacks[cleanID]; ok && now.Before(entry.expiresAt) {
+		cp := entry.pack
+		d.mu.RUnlock()
+		return &cp
+	}
+	d.mu.RUnlock()
+
+	// Singleflight guard per world_id to prevent cache-stampede on cold starts
+	d.mu.Lock()
+	if entry, ok := d.worldPacks[cleanID]; ok && now.Before(entry.expiresAt) {
+		cp := entry.pack
+		d.mu.Unlock()
+		return &cp
+	}
+	if ch, waiting := d.worldFlight[cleanID]; waiting {
+		d.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		d.mu.RLock()
+		if entry, ok := d.worldPacks[cleanID]; ok {
+			cp := entry.pack
+			d.mu.RUnlock()
+			return &cp
+		}
+		d.mu.RUnlock()
+		fb := domain.DefaultMedievalWorldPack()
+		return &fb
+	}
+	flightCh := make(chan struct{})
+	d.worldFlight[cleanID] = flightCh
+	d.mu.Unlock()
+
+	defer func() {
+		d.mu.Lock()
+		delete(d.worldFlight, cleanID)
+		close(flightCh)
+		d.mu.Unlock()
+	}()
+
+	var resolved *domain.WorldPack
+	if d.worldPackCache != nil {
+		cCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		cached, hit, err := d.worldPackCache.GetWorldPack(cCtx, cleanID)
+		cancel()
+		if err == nil && hit && cached != nil && cached.ID != "" {
+			resolved = cached
+		}
+	}
+
+	if resolved == nil && d.worldPackRepo != nil {
+		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		loaded, err := d.worldPackRepo.GetWorldPack(rCtx, cleanID)
+		cancel()
+		if err == nil && loaded != nil && loaded.ID != "" {
+			resolved = loaded
+			if d.worldPackCache != nil {
+				wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+				_ = d.worldPackCache.PutWorldPack(wCtx, cleanID, *loaded, 5*time.Minute)
+				wCancel()
+			}
+		}
+	}
+
+	if resolved == nil {
+		fb := domain.DefaultMedievalWorldPack()
+		resolved = &fb
+	}
+
+	d.mu.Lock()
+	d.worldPacks[cleanID] = cachedWorldPackEntry{
+		pack:      *resolved,
+		expiresAt: time.Now().Add(30 * time.Second),
+	}
+	d.mu.Unlock()
+
+	cp := *resolved
+	return &cp
+}
+
+// InvalidateWorldPackCache clears the process-local and Redis caches for worldID.
+func (d *SceneDirector) InvalidateWorldPackCache(ctx context.Context, worldID string) {
+	cleanID := strings.TrimSpace(worldID)
+	if cleanID == "" {
+		cleanID = domain.DefaultWorldID
+	}
+	d.mu.Lock()
+	delete(d.worldPacks, cleanID)
+	d.mu.Unlock()
+	if d.worldPackCache != nil {
+		_ = d.worldPackCache.InvalidateWorldPack(ctx, cleanID)
+	}
+}
+
 // GetOrDefaultRoom returns the active scene (loading Redis/TiDB state if available) and NPC roster for a room.
 func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
+	return d.GetOrDefaultRoomForWorld(roomID, "")
+}
+
+// GetOrDefaultRoomForWorld loads or initializes a room bound to a specific world_id (without hardcoded genre defaults).
+func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.RoomContext {
 	d.mu.RLock()
 	rc, ok := d.rooms[roomID]
 	d.mu.RUnlock()
@@ -297,6 +428,9 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 		cancel()
 		if err == nil && hit && cached != nil {
 			cloned := cached.Clone()
+			if cloned.WorldID == "" {
+				cloned.WorldID = fallbackStr(cloned.Scene.WorldID, domain.DefaultWorldID)
+			}
 			d.mu.Lock()
 			d.rooms[roomID] = cloned.Clone()
 			d.mu.Unlock()
@@ -304,81 +438,44 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 		}
 	}
 
-	baseline := domain.DefaultRoomBaseline(roomID)
-	snap := domain.SceneSnapshot{
-		Location:   baseline.Location,
-		Weather:    baseline.Weather,
-		TimeOfDay:  "黃昏",
-		Atmosphere: baseline.Atmosphere,
-		RegionID:   baseline.RegionID,
-		RegionName: baseline.RegionName,
-	}
-	domain.SyncSceneCalendar(&snap, domain.DefaultStarTime(), baseline.Calendar)
-
+	var dbScene *domain.SceneSnapshot
 	if d.knowledgeRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		loaded, err := d.knowledgeRepo.GetRoomScene(ctx, roomID)
 		cancel()
 		if err == nil && loaded != nil {
-			snap = *loaded
+			dbScene = loaded
 		}
 	}
 
-	npcs := []domain.NPC{
-		{
-			ID:                   "npc-innkeeper",
-			Name:                 "老闆娘・艾琳",
-			Race:                 "人類",
-			RPGClass:             "酒館掌櫃",
-			AvatarURL:            "https://cdn.azurlane.uk/npcs/npc-innkeeper/0_initial.jpg",
-			PersonaPrompt:        "熱情爽朗的港邊酒館老闆娘，總會關心旅人冷暖並提供熱湯。",
-			SpeakingStyle:        "親切自然、偶爾帶點打趣",
-			LifeGoal:             "把星錨酒館經營成港邊最溫暖的旅人避風港，收集各地冒險故事與食譜",
-			Mobility:             domain.NPCMobilityAnchored,
-			HomeLocation:         "港邊酒館",
-			AppearanceSummary:    "繫著亞麻圍裙、神色溫暖幹練的酒館女主人",
-			AppearanceSeedPrompt: "medieval fantasy portrait of a warm-hearted human female tavern innkeeper in her thirties, chestnut hair tied back, warm amber eyes, linen apron over practical tavern dress, soft candlelight, painterly oil RPG character portrait",
-			VisualSeed:           101101,
-			Location:             "港邊酒館",
-			IsActive:             LocationsMatch("港邊酒館", snap.Location),
-			IsEngaged:            LocationsMatch("港邊酒館", snap.Location),
-			Mood:                 "熱情",
-			PersonalityProfile: &domain.NPCPersonalityProfile{
-				SuspicionLevel: 40,
-				Directness:     65,
-				Warmth:         90,
-				Curiosity:      75,
-				Traits:         []string{"世故圓融", "熱情好客", "愛聽故事"},
-			},
-		},
-		{
-			ID:                   "npc-knight",
-			Name:                 "流浪劍士・雷恩",
-			Race:                 "半精靈",
-			RPGClass:             "符文劍士",
-			AvatarURL:            "https://cdn.azurlane.uk/npcs/npc-knight/0_initial.jpg",
-			PersonaPrompt:        "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
-			SpeakingStyle:        "簡短沉穩、略帶防備",
-			LifeGoal:             "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
-			Mobility:             domain.NPCMobilityCompanion,
-			HomeLocation:         "港邊酒館",
-			AppearanceSummary:    "身披深藍旅袍、腰佩微光符文長劍的半精靈劍士",
-			AppearanceSeedPrompt: "medieval fantasy portrait of a stoic half-elf male wandering swordsman, slightly pointed ears, dark tousled hair, sharp grey eyes, deep blue traveling cloak over leather armor, rune-etched longsword hilt visible, moody painterly oil RPG character portrait",
-			VisualSeed:           202202,
-			Location:             snap.Location,
-			IsActive:             true,
-			IsEngaged:            true,
-			Mood:                 "警覺",
-			PersonalityProfile: &domain.NPCPersonalityProfile{
-				SuspicionLevel: 85,
-				Directness:     75,
-				Warmth:         35,
-				Curiosity:      55,
-				Traits:         []string{"高度戒備", "觀察入微", "重諾守信"},
-			},
-		},
+	resolvedWorldID := strings.TrimSpace(worldID)
+	if resolvedWorldID == "" && dbScene != nil && strings.TrimSpace(dbScene.WorldID) != "" {
+		resolvedWorldID = strings.TrimSpace(dbScene.WorldID)
+	}
+	if resolvedWorldID == "" {
+		resolvedWorldID = domain.DefaultWorldID
 	}
 
+	wp := d.resolveWorldPack(context.Background(), resolvedWorldID)
+	baseline := wp.BuildDefaultRoomBaseline(roomID)
+	snap := domain.SceneSnapshot{
+		WorldID:    wp.ID,
+		Location:   baseline.Location,
+		Weather:    baseline.Weather,
+		TimeOfDay:  fallbackStr(wp.GenreRules.DefaultScene.TimeOfDay, "黃昏"),
+		Atmosphere: baseline.Atmosphere,
+		RegionID:   baseline.RegionID,
+		RegionName: baseline.RegionName,
+	}
+	domain.SyncSceneCalendar(&snap, wp.DefaultStartTime(), baseline.Calendar)
+	if dbScene != nil {
+		snap = *dbScene
+		if snap.WorldID == "" {
+			snap.WorldID = wp.ID
+		}
+	}
+
+	npcs := wp.BuildDefaultNPCs(snap.Location)
 	if d.roomNPCRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		loadedNPCs, err := d.roomNPCRepo.ListRoomNPCs(ctx, roomID)
@@ -411,6 +508,7 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 
 	defaultRoom := domain.RoomContext{
 		RoomID:          roomID,
+		WorldID:         wp.ID,
 		Scene:           snap,
 		NPCs:            npcs,
 		LocationHistory: []string{snap.Location},
@@ -429,6 +527,12 @@ func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
 
 // SetRoomContext updates a room's NPCs and scene (useful for rooms with custom NPC personalities).
 func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
+	if rc.WorldID == "" {
+		rc.WorldID = fallbackStr(rc.Scene.WorldID, domain.DefaultWorldID)
+	}
+	if rc.Scene.WorldID == "" {
+		rc.Scene.WorldID = rc.WorldID
+	}
 	d.mu.Lock()
 	d.rooms[rc.RoomID] = rc.Clone()
 	d.mu.Unlock()
@@ -499,9 +603,14 @@ func (d *SceneDirector) resolveNPCAvatarAt(ctx context.Context, npcID string, st
 // and publishes a scene.updated event without triggering NPC turns.
 func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, characterID string) domain.SceneSnapshot {
 	rc := d.GetOrDefaultRoom(roomID)
+	wp := d.resolveWorldPack(ctx, rc.WorldID)
+	if rc.WorldID == "" {
+		rc.WorldID = wp.ID
+		rc.Scene.WorldID = wp.ID
+	}
 	if characterID != "" && d.knowledgeRepo != nil {
 		if charCtx, err := d.knowledgeRepo.GetCharacterVisibility(ctx, characterID); err == nil && charCtx != nil && charCtx.CurrentStarTime != nil {
-			cal := calendarForScene(rc.Scene)
+			cal := calendarForSceneWithWorld(rc.Scene, wp)
 			domain.SyncSceneCalendar(&rc.Scene, *charCtx.CurrentStarTime, cal)
 			d.mu.Lock()
 			d.rooms[roomID] = rc
@@ -533,7 +642,12 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		attribute.String("scene.location", next.Location),
 	)
 
-	rc := d.GetOrDefaultRoom(roomID)
+	rc := d.GetOrDefaultRoomForWorld(roomID, next.WorldID)
+	wp := d.resolveWorldPack(ctx, fallbackStr(next.WorldID, rc.WorldID))
+	if rc.WorldID == "" {
+		rc.WorldID = wp.ID
+		rc.Scene.WorldID = wp.ID
+	}
 	prevLoc := rc.Scene.Location
 	if next.Location != "" {
 		rc.Scene.Location = next.Location
@@ -545,14 +659,12 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		rc.Scene.Atmosphere = next.Atmosphere
 	}
 
-	cal := calendarForScene(rc.Scene)
+	cal := calendarForSceneWithWorld(rc.Scene, wp)
 	if next.CalendarID != "" {
-		if c, ok := domain.DefaultCalendars()[next.CalendarID]; ok {
-			cal = c
-		}
+		cal = wp.CalendarByID(next.CalendarID)
 	}
 
-	currentST := domain.DefaultStarTime()
+	currentST := wp.DefaultStartTime()
 	if rc.Scene.StarTime != nil {
 		currentST = *rc.Scene.StarTime
 	}
@@ -581,7 +693,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 			speaker = updated
 		}
 	}
-	d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
+	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 	d.persistRoomContext(ctx, rc.Clone(), nil)
 
 	sceneCopy := rc.Scene
@@ -634,18 +746,27 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	)
 
 	rc := d.GetOrDefaultRoom(roomID)
+	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
+	worldID := rc.WorldID
+	if worldID == "" && speaker != nil && speaker.WorldID != "" {
+		worldID = speaker.WorldID
+	}
+	wp := d.resolveWorldPack(ctx, worldID)
+	if rc.WorldID == "" {
+		rc.WorldID = wp.ID
+		rc.Scene.WorldID = wp.ID
+	}
+
 	if senderID == "" {
 		senderID = "player-1"
 	}
 	if senderName == "" {
-		senderName = defaultNamelessActor
+		senderName = wp.ActorFallbackLabel()
 	}
 
-	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
-
 	// Bind scene StarTime to the active character's personal timeline if available
-	cal := calendarForScene(rc.Scene)
-	activeStarTime := domain.DefaultStarTime()
+	cal := calendarForSceneWithWorld(rc.Scene, wp)
+	activeStarTime := wp.DefaultStartTime()
 	if rc.Scene.StarTime != nil {
 		activeStarTime = rc.Scene.StarTime.Normalize()
 	}
@@ -658,7 +779,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	var originalPtr *string
 	if srcLocale != domain.DefaultLocale {
 		originalPtr = domain.StrPtr(content)
-		canonicalContent = d.translateWithFallback(ctx, content, srcLocale, domain.DefaultLocale)
+		canonicalContent = d.translateWithFallbackWorld(ctx, content, srcLocale, domain.DefaultLocale, wp)
 	}
 
 	intent := ParseTimeIntent(content)
@@ -671,6 +792,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		sceneCopy := rc.Scene
 		userMsg := domain.Message{
 			ID:              domain.NewULID(),
+			WorldID:         wp.ID,
 			RoomID:          roomID,
 			SenderType:      domain.SenderUser,
 			SenderID:        senderID,
@@ -686,7 +808,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 			return nil, err
 		}
-		userTranslations := d.translateAndPersistForActiveLocales(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content)
+		userTranslations := d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
@@ -708,7 +830,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 			CreatedAt:        userMsg.CreatedAt,
 		})
 
-		confirm := buildFuzzyTimeConfirmation(characterID, senderID, senderName, content, intent.Description, activeStarTime)
+		confirm := buildFuzzyTimeConfirmationWithWorld(characterID, senderID, senderName, content, intent.Description, activeStarTime, wp)
 		d.mu.Lock()
 		d.pending[confirm.PendingID] = pendingTimeTurn{
 			RoomID:       roomID,
@@ -753,10 +875,10 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	// Same-round pre-filtered narrative scene transition & dynamic NPC spawning
 	beforeEngaged := engagedNPCIDSet(rc)
 	transInput := content
-	if !ShouldEvaluateSceneTransition(transInput, false) && canonicalContent != content {
+	if !ShouldEvaluateSceneTransitionWithWorld(transInput, false, wp) && canonicalContent != content {
 		transInput = canonicalContent
 	}
-	sceneChanged, npcChanged, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransition(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated)
+	sceneChanged, npcChanged, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransitionWithWorld(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, wp)
 	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
 		if transReason != "" {
@@ -771,7 +893,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	newlyEngaged := newlyEngagedNPCIDs(rc, beforeEngaged)
 
 	if timeUpdated || sceneChanged || npcChanged {
-		d.enrichLocationTranslations(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID))
+		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 		d.mu.Lock()
 		d.rooms[roomID] = rc.Clone()
 		d.mu.Unlock()
@@ -792,15 +914,16 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 
 	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
 	if d.completer == nil {
-		d.recordSelfDisclosures(ctx, rc, speaker, senderName, content, activeStarTime)
+		d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, content, activeStarTime, wp)
 		if canonicalContent != content {
-			d.recordSelfDisclosures(ctx, rc, speaker, senderName, canonicalContent, activeStarTime)
+			d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, canonicalContent, activeStarTime, wp)
 		}
 	}
 
 	sceneCopy := rc.Scene
 	userMsg := domain.Message{
 		ID:              domain.NewULID(),
+		WorldID:         wp.ID,
 		RoomID:          roomID,
 		SenderType:      domain.SenderUser,
 		SenderID:        senderID,
@@ -817,9 +940,9 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 		return nil, err
 	}
-	speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, timeUpdated)
+	speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
 
-	userTranslations := d.translateAndPersistForActiveLocales(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content)
+	userTranslations := d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
@@ -885,7 +1008,8 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	rc := d.GetOrDefaultRoom(roomID)
-	cal := calendarForScene(rc.Scene)
+	wp := d.resolveWorldPack(ctx, rc.WorldID)
+	cal := calendarForSceneWithWorld(rc.Scene, wp)
 
 	chosen := pending.Confirmation.SuggestedTime
 	chosenID := confirm.ChosenOptionID
@@ -903,7 +1027,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, chosen, cal)
-	sceneChanged, _, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransition(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false)
+	sceneChanged, _, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransitionWithWorld(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false, wp)
 	if chosenID != "keep_current" {
 		rc.MessageCountSinceTick = 0
 	} else {
@@ -916,6 +1040,9 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		}
 	}
 
+	if chosenID != "keep_current" || sceneChanged {
+		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+	}
 	d.mu.Lock()
 	d.rooms[roomID] = rc.Clone()
 	d.mu.Unlock()
@@ -929,7 +1056,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
 
 	if d.completer == nil {
-		d.recordSelfDisclosures(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen)
+		d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, pending.SenderName, pending.OriginalText, chosen, wp)
 	} else {
 		d.scheduleBackgroundExtraction(ctx, rc, pending.UserMsg, speaker)
 	}
@@ -950,6 +1077,11 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 }
 
 func buildFuzzyTimeConfirmation(characterID, senderID, senderName, originalText, reason string, current domain.StarTime) domain.TimeAdvanceConfirmation {
+	return buildFuzzyTimeConfirmationWithWorld(characterID, senderID, senderName, originalText, reason, current, nil)
+}
+
+func buildFuzzyTimeConfirmationWithWorld(characterID, senderID, senderName, originalText, reason string, current domain.StarTime, wp *domain.WorldPack) domain.TimeAdvanceConfirmation {
+	pack := resolveWorldPackPtr(wp)
 	norm := current.Normalize()
 	nextMorning := norm.AdvanceToNextMorning()
 	plus3Days := norm.Advance(0, 3, 0, 0)
@@ -967,19 +1099,19 @@ func buildFuzzyTimeConfirmation(characterID, senderID, senderName, originalText,
 		Options: []domain.TimeAdvanceOption{
 			{
 				ID:          "next_morning",
-				Label:       fmt.Sprintf("隔天清晨（%s）", domain.FormatStarTimeShort(nextMorning)),
+				Label:       fmt.Sprintf("隔天清晨（%s）", pack.FormatStarTimeShort(nextMorning)),
 				StarTime:    nextMorning,
 				NextMorning: true,
 			},
 			{
 				ID:       "plus_3_days",
-				Label:    fmt.Sprintf("+3 天（%s）", domain.FormatStarTimeShort(plus3Days)),
+				Label:    fmt.Sprintf("+3 天（%s）", pack.FormatStarTimeShort(plus3Days)),
 				StarTime: plus3Days,
 				Days:     3,
 			},
 			{
 				ID:       "plus_1_month",
-				Label:    fmt.Sprintf("+1 個月（%s）", domain.FormatStarTimeShort(plus1Month)),
+				Label:    fmt.Sprintf("+1 個月（%s）", pack.FormatStarTimeShort(plus1Month)),
 				StarTime: plus1Month,
 				Months:   1,
 			},
@@ -1000,31 +1132,45 @@ func (d *SceneDirector) recordSelfDisclosures(
 	senderName, content string,
 	starTime domain.StarTime,
 ) {
+	d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, content, starTime, nil)
+}
+
+func (d *SceneDirector) recordSelfDisclosuresWithWorld(
+	ctx context.Context,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	senderName, content string,
+	starTime domain.StarTime,
+	wp *domain.WorldPack,
+) {
 	if speaker == nil || speaker.ID == "" || d.knowledgeRepo == nil {
 		return
 	}
+	pack := resolveWorldPackPtr(wp)
 	disclosures := ExtractSelfDisclosures(content)
 	if len(disclosures) == 0 {
 		return
 	}
 	norm := starTime.Normalize()
 	ts := norm.ToTimestamp()
+	fallbackActor := pack.ActorFallbackLabel()
 
 	for _, disc := range disclosures {
 		suspected := false
-		if disc.Field == "name" && speaker.Name != "" && speaker.Name != defaultNamelessActor && speaker.Name != disc.CardValue {
+		if disc.Field == "name" && speaker.Name != "" && speaker.Name != fallbackActor && speaker.Name != disc.CardValue {
 			suspected = true
 		}
 		_ = d.knowledgeRepo.AppendCharacterStoryFact(ctx, speaker.ID, disc.Field, disc.CardValue, norm, suspected)
 		for _, npc := range rc.NPCs {
 			_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
 				ID:                   domain.NewULID(),
+				WorldID:              pack.ID,
 				NPCID:                npc.ID,
 				TargetCharID:         speaker.ID,
 				FactCategory:         disc.FactCategory,
 				FactContent:          disc.FactContent,
 				SourceType:           "self_disclosed",
-				SourceActorName:      fallbackStr(senderName, defaultNamelessActor),
+				SourceActorName:      fallbackStr(senderName, fallbackActor),
 				RoomID:               rc.RoomID,
 				LearnedAt:            time.Now().UTC().Format(time.RFC3339),
 				LearnedStarTime:      &norm,
@@ -1035,14 +1181,19 @@ func (d *SceneDirector) recordSelfDisclosures(
 	}
 }
 
-func calendarForScene(sc domain.SceneSnapshot) domain.CalendarConfig {
-	cals := domain.DefaultCalendars()
-	if sc.CalendarID != "" {
-		if cal, ok := cals[sc.CalendarID]; ok {
-			return cal
-		}
+func resolveWorldPackPtr(wp *domain.WorldPack) domain.WorldPack {
+	if wp != nil && wp.ID != "" {
+		return *wp
 	}
-	return cals["orion"]
+	return domain.DefaultMedievalWorldPack()
+}
+
+func calendarForScene(sc domain.SceneSnapshot) domain.CalendarConfig {
+	return calendarForSceneWithWorld(sc, nil)
+}
+
+func calendarForSceneWithWorld(sc domain.SceneSnapshot, wp *domain.WorldPack) domain.CalendarConfig {
+	return resolveWorldPackPtr(wp).CalendarByID(sc.CalendarID)
 }
 
 func (d *SceneDirector) runBackgroundExtraction(
@@ -1091,7 +1242,16 @@ func (d *SceneDirector) runBackgroundExtraction(
 	}
 	history := reverseMessages(recentDesc)
 
-	sysPrompt, userPrompt := BuildExtractionPrompts(speaker, rc, history, userMsg.Content, inRoomKnowledge)
+	worldID := rc.WorldID
+	if worldID == "" {
+		worldID = speaker.WorldID
+	}
+	if worldID == "" {
+		worldID = userMsg.WorldID
+	}
+	wp := d.resolveWorldPack(ctx, worldID)
+
+	sysPrompt, userPrompt := BuildExtractionPromptsWithWorld(speaker, rc, history, userMsg.Content, inRoomKnowledge, wp)
 	rawJSON, err := d.completer.Complete(ctx, sysPrompt, userPrompt)
 	if err != nil {
 		span.RecordError(err)
@@ -1112,7 +1272,7 @@ func (d *SceneDirector) runBackgroundExtraction(
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	updated, changes, addedFacts, hasChanges := ApplyExtractionDelta(speaker, delta, rc, userMsg.SenderID, now)
+	updated, changes, addedFacts, hasChanges := ApplyExtractionDeltaWithWorld(speaker, delta, rc, userMsg.SenderID, now, wp)
 	if !hasChanges {
 		return
 	}
@@ -1231,6 +1391,16 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	canonicalContent string,
 	llmRespondingNames []string,
 ) ([]domain.Message, error) {
+	worldID := rc.WorldID
+	if worldID == "" && speaker != nil && speaker.WorldID != "" {
+		worldID = speaker.WorldID
+	}
+	wp := d.resolveWorldPack(ctx, worldID)
+	if rc.WorldID == "" {
+		rc.WorldID = wp.ID
+		rc.Scene.WorldID = wp.ID
+	}
+
 	var asOfStarTs int64
 	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
 		asOfStarTs = speaker.CurrentStarTimestamp
@@ -1253,7 +1423,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	}
 	history := reverseMessages(recentDesc)
 
-	turns := d.planTurnsSelective(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history)
+	turns := d.planTurnsSelectiveWithWorld(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
 	for i := range turns {
 		if turns[i].SenderType == domain.SenderNarrator && speaker != nil {
 			turns[i].Speaker = speaker
@@ -1274,7 +1444,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 	}
 
 	generated := make([]domain.Message, 0, len(turns))
-	cal := calendarForScene(rc.Scene)
+	cal := calendarForSceneWithWorld(rc.Scene, wp)
 	translator := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
 	spokenNPCIDs := make(map[string]bool, len(turns)+1)
@@ -1307,7 +1477,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		})
 
 		turnMeta := &LLMCallMeta{}
-		turnCtx, turnSpan := directorTracer.Start(WithLLMCallMeta(ctx, turnMeta), "llm.stream_turn", trace.WithSpanKind(trace.SpanKindClient))
+		turnCtx, turnSpan := directorTracer.Start(WithWorldPack(WithLLMCallMeta(ctx, turnMeta), wp), "llm.stream_turn", trace.WithSpanKind(trace.SpanKindClient))
 		turnSpan.SetAttributes(
 			attribute.String("chat.room_id", rc.RoomID),
 			attribute.String("speaker.type", string(turn.SenderType)),
@@ -1355,7 +1525,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 
 			if translateStreaming && splitter != nil {
 				for _, sentence := range splitter.Push(chunk) {
-					sentMap := d.translateToLocales(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn)
+					sentMap := d.translateToLocalesWithWorld(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn, wp)
 					for _, loc := range activeNonEn {
 						if strings.TrimSpace(sentMap[loc]) == "" {
 							droppedSentence[loc] = true
@@ -1407,7 +1577,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 
 		if translateStreaming && splitter != nil {
 			for _, sentence := range splitter.Flush() {
-				sentMap := d.translateToLocales(ctx, translator, sentence, domain.DefaultLocale, activeNonEn)
+				sentMap := d.translateToLocalesWithWorld(ctx, translator, sentence, domain.DefaultLocale, activeNonEn, wp)
 				for _, loc := range activeNonEn {
 					if strings.TrimSpace(sentMap[loc]) == "" {
 						droppedSentence[loc] = true
@@ -1449,7 +1619,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 				}
 			}
 			if len(missing) > 0 && strings.TrimSpace(fullContent) != "" {
-				for loc, tr := range d.translateToLocales(ctx, translator, fullContent, domain.DefaultLocale, missing) {
+				for loc, tr := range d.translateToLocalesWithWorld(ctx, translator, fullContent, domain.DefaultLocale, missing, wp) {
 					if tr != "" {
 						finalTranslations[loc] = tr
 					}
@@ -1475,6 +1645,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		}
 		completed := domain.Message{
 			ID:               msgID,
+			WorldID:          wp.ID,
 			RoomID:           rc.RoomID,
 			SenderType:       turn.SenderType,
 			SenderID:         turn.SenderID,
@@ -1534,12 +1705,12 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		history = append(history, completed)
 		generated = append(generated, completed)
 		if completed.SenderType == domain.SenderNPC {
-			speaker, _ = d.incrementConversationTick(ctx, &rc, speaker, cal, false)
+			speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, false, wp)
 
 			// NPC-to-NPC handoff: if an NPC directly asks/addresses another present NPC,
 			// schedule that target NPC to reply immediately (capped at 1 handoff per round).
 			if npcHandoffs < maxNPCHandoffsPerRound {
-				if nextNPC := findNPCAddressedByNPCReply(rc.NPCs, completed.SenderID, completed.Content, finalTranslations, spokenNPCIDs, turns[turnIdx+1:]); nextNPC != nil {
+				if nextNPC := findNPCAddressedByNPCReplyWithWorld(rc.NPCs, completed.SenderID, completed.Content, finalTranslations, spokenNPCIDs, turns[turnIdx+1:], wp); nextNPC != nil {
 					if !nextNPC.IsEngaged {
 						for idx := range rc.NPCs {
 							if rc.NPCs[idx].ID == nextNPC.ID {
@@ -1570,7 +1741,7 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 		}
 	}
 
-	d.scheduleRoundAvatarCheck(ctx, rc, userContent, canonicalContent, generated)
+	d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
 
 	return generated, nil
 }
@@ -1592,6 +1763,19 @@ func (d *SceneDirector) planTurnsSelective(
 	llmRespondingNames []string,
 	history []domain.Message,
 ) []TurnSpec {
+	return d.planTurnsSelectiveWithWorld(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, nil)
+}
+
+func (d *SceneDirector) planTurnsSelectiveWithWorld(
+	rc domain.RoomContext,
+	includeNarrator bool,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+	history []domain.Message,
+	wp *domain.WorldPack,
+) []TurnSpec {
 	engaged := make([]domain.NPC, 0, len(rc.NPCs))
 	passive := make([]domain.NPC, 0, len(rc.NPCs))
 	for _, npc := range rc.NPCs {
@@ -1605,7 +1789,7 @@ func (d *SceneDirector) planTurnsSelective(
 		}
 	}
 
-	selectedNPCs := d.selectEngagedNPCsForRound(engaged, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history)
+	selectedNPCs := d.selectEngagedNPCsForRoundWithWorld(engaged, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
 
 	if !includeNarrator && len(selectedNPCs) == 0 {
 		includeNarrator = true
@@ -1644,9 +1828,23 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 	llmRespondingNames []string,
 	history []domain.Message,
 ) []domain.NPC {
+	return d.selectEngagedNPCsForRoundWithWorld(engaged, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, nil)
+}
+
+func (d *SceneDirector) selectEngagedNPCsForRoundWithWorld(
+	engaged []domain.NPC,
+	includeNarrator bool,
+	priorityNPCIDs map[string]bool,
+	userContent string,
+	canonicalContent string,
+	llmRespondingNames []string,
+	history []domain.Message,
+	wp *domain.WorldPack,
+) []domain.NPC {
 	if len(engaged) == 0 {
 		return nil
 	}
+	pack := resolveWorldPackPtr(wp)
 
 	isGroupAddress := hasGroupAddressCue(userContent) || hasGroupAddressCue(canonicalContent)
 	targeted := make([]domain.NPC, 0, len(engaged))
@@ -1665,14 +1863,14 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 		if seen[npc.ID] {
 			continue
 		}
-		if isNPCAddressedInMessage(npc, userContent) || (canonicalContent != "" && canonicalContent != userContent && isNPCAddressedInMessage(npc, canonicalContent)) {
+		if isNPCAddressedInMessageWithWorld(npc, userContent, &pack) || (canonicalContent != "" && canonicalContent != userContent && isNPCAddressedInMessageWithWorld(npc, canonicalContent, &pack)) {
 			targeted = append(targeted, npc)
 			seen[npc.ID] = true
 		}
 	}
 
 	if len(targeted) > 1 && !isGroupAddress {
-		filtered := filterOutNegatedNPCs(targeted, userContent, canonicalContent)
+		filtered := filterOutNegatedNPCsWithWorld(targeted, userContent, canonicalContent, &pack)
 		if len(filtered) > 0 {
 			targeted = filtered
 		}
@@ -1753,9 +1951,13 @@ func (d *SceneDirector) selectEngagedNPCsForRound(
 }
 
 func filterOutNegatedNPCs(targeted []domain.NPC, userContent, canonicalContent string) []domain.NPC {
+	return filterOutNegatedNPCsWithWorld(targeted, userContent, canonicalContent, nil)
+}
+
+func filterOutNegatedNPCsWithWorld(targeted []domain.NPC, userContent, canonicalContent string, wp *domain.WorldPack) []domain.NPC {
 	var kept []domain.NPC
 	for _, npc := range targeted {
-		if isNPCNegatedInMessage(npc, userContent) || (canonicalContent != "" && isNPCNegatedInMessage(npc, canonicalContent)) {
+		if isNPCNegatedInMessageWithWorld(npc, userContent, wp) || (canonicalContent != "" && isNPCNegatedInMessageWithWorld(npc, canonicalContent, wp)) {
 			continue
 		}
 		kept = append(kept, npc)
@@ -1764,6 +1966,10 @@ func filterOutNegatedNPCs(targeted []domain.NPC, userContent, canonicalContent s
 }
 
 func isNPCNegatedInMessage(npc domain.NPC, content string) bool {
+	return isNPCNegatedInMessageWithWorld(npc, content, nil)
+}
+
+func isNPCNegatedInMessageWithWorld(npc domain.NPC, content string, wp *domain.WorldPack) bool {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return false
@@ -1794,7 +2000,7 @@ func isNPCNegatedInMessage(npc domain.NPC, content string) bool {
 				break
 			}
 		}
-		if hasNeg && isNPCAddressedInMessage(npc, posSplit) {
+		if hasNeg && isNPCAddressedInMessageWithWorld(npc, posSplit, wp) {
 			return true
 		}
 	}
@@ -1815,21 +2021,22 @@ func hasGroupAddressCue(content string) bool {
 }
 
 func isNPCAddressedInMessage(npc domain.NPC, content string) bool {
+	return isNPCAddressedInMessageWithWorld(npc, content, nil)
+}
+
+func isNPCAddressedInMessageWithWorld(npc domain.NPC, content string, wp *domain.WorldPack) bool {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return false
 	}
+	pack := resolveWorldPackPtr(wp)
 	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, strings.ToLower(npc.Name)) {
+	if npc.Name != "" && strings.Contains(lower, strings.ToLower(npc.Name)) {
 		return true
 	}
-	if short := shortNPCAlias(npc.Name); short != "" && strings.Contains(lower, strings.ToLower(short)) {
-		// Prevent "精靈" suffix matching when only "半精靈" is mentioned
-		if short == "精靈" {
-			if strings.Contains(strings.ReplaceAll(lower, "半精靈", ""), "精靈") {
-				return true
-			}
-		} else {
+	allRaceTerms := collectWorldRaceTerms(pack)
+	if short := shortNPCAlias(npc.Name); short != "" {
+		if containsTermGuarded(lower, short, allRaceTerms) {
 			return true
 		}
 	}
@@ -1839,60 +2046,164 @@ func isNPCAddressedInMessage(npc domain.NPC, content string) bool {
 			return true
 		}
 	}
-	if npc.RPGClass != "" && npc.RPGClass != "旅人" && strings.Contains(lower, strings.ToLower(npc.RPGClass)) {
+	originFallback := pack.OriginFallbackLabel()
+	if npc.RPGClass != "" && npc.RPGClass != originFallback && containsTermSafe(lower, strings.ToLower(npc.RPGClass)) {
 		return true
 	}
-	if npc.ID == "npc-innkeeper" && (strings.Contains(lower, "老闆娘") || containsEnglishWord(lower, "innkeeper") || strings.Contains(lower, "女将")) {
-		return true
+
+	// Match WorldPack role aliases & occupation baselines generically without hardcoding NPC IDs.
+	for _, rule := range pack.GenreRules.RoleAliases {
+		if rule.Keyword == "" {
+			continue
+		}
+		matchesRole := (npc.RPGClass != "" && npc.RPGClass != originFallback && strings.EqualFold(rule.Role, npc.RPGClass)) ||
+			(rule.Role != "" && strings.Contains(strings.ToLower(npc.Name), strings.ToLower(rule.Role)))
+		if !matchesRole {
+			continue
+		}
+		if rule.Race != "" && npc.Race != "" && !strings.EqualFold(rule.Race, npc.Race) && anyOtherRaceMentionedInMessage(npc.Race, lower, pack) {
+			continue
+		}
+		if containsTermSafe(lower, strings.ToLower(rule.Keyword)) {
+			return true
+		}
 	}
-	if npc.ID == "npc-knight" && (strings.Contains(lower, "劍士") || containsEnglishWord(lower, "swordsman") || containsEnglishWord(lower, "knight")) &&
-		!strings.Contains(lower, "女精靈") && !strings.Contains(strings.ReplaceAll(lower, "半精靈", ""), "精靈") {
-		return true
+	for _, bas := range pack.OccupationBaselines {
+		if npc.RPGClass == "" || npc.RPGClass == originFallback {
+			continue
+		}
+		if !strings.EqualFold(bas.Label, npc.RPGClass) && !strings.EqualFold(bas.Key, npc.RPGClass) {
+			continue
+		}
+		if bas.Key != "" && containsTermSafe(lower, strings.ToLower(bas.Key)) {
+			return true
+		}
+		for _, tr := range bas.Translations {
+			if tr != "" && containsTermSafe(lower, strings.ToLower(tr)) {
+				return true
+			}
+		}
 	}
-	if matchesNPCRaceInMessage(npc.Race, lower) {
+
+	if matchesNPCRaceInMessageWithWorld(npc.Race, lower, &pack) {
 		return true
 	}
 	return false
 }
 
+func collectWorldRaceTerms(pack domain.WorldPack) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, r := range pack.Races {
+		add(r.Label)
+		add(strings.ReplaceAll(r.Key, "_", "-"))
+		add(strings.ReplaceAll(r.Key, "_", " "))
+		for _, tr := range r.Translations {
+			add(tr)
+		}
+	}
+	return out
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func containsTermSafe(lowerText, lowerTerm string) bool {
+	if lowerTerm == "" || lowerText == "" {
+		return false
+	}
+	if isPureASCII(lowerTerm) {
+		return containsEnglishWord(lowerText, lowerTerm)
+	}
+	return strings.Contains(lowerText, lowerTerm)
+}
+
+func containsTermGuarded(lowerText, term string, allTerms []string) bool {
+	lowerTerm := strings.ToLower(strings.TrimSpace(term))
+	if lowerTerm == "" {
+		return false
+	}
+	stripped := lowerText
+	for _, other := range allTerms {
+		if other != lowerTerm && len(other) > len(lowerTerm) && strings.Contains(other, lowerTerm) {
+			stripped = strings.ReplaceAll(stripped, other, "")
+		}
+	}
+	return containsTermSafe(stripped, lowerTerm)
+}
+
+func anyOtherRaceMentionedInMessage(npcRace, lowerText string, pack domain.WorldPack) bool {
+	defaultRace := pack.DefaultRaceLabel()
+	allTerms := collectWorldRaceTerms(pack)
+	for _, r := range pack.Races {
+		if strings.EqualFold(r.Label, npcRace) || strings.EqualFold(r.Key, npcRace) || strings.EqualFold(r.Label, defaultRace) {
+			continue
+		}
+		candidates := []string{r.Label, strings.ReplaceAll(r.Key, "_", "-"), strings.ReplaceAll(r.Key, "_", " ")}
+		for _, tr := range r.Translations {
+			candidates = append(candidates, tr)
+		}
+		for _, cand := range candidates {
+			if containsTermGuarded(lowerText, cand, allTerms) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func matchesNPCRaceInMessage(race, lowerContent string) bool {
-	switch strings.TrimSpace(race) {
-	case "精靈":
-		strippedZh := strings.ReplaceAll(lowerContent, "半精靈", "")
-		for _, kw := range []string{"精靈", "女精靈", "男精靈"} {
-			if strings.Contains(strippedZh, kw) {
-				return true
+	return matchesNPCRaceInMessageWithWorld(race, lowerContent, nil)
+}
+
+func matchesNPCRaceInMessageWithWorld(race, lowerContent string, wp *domain.WorldPack) bool {
+	trimmedRace := strings.TrimSpace(race)
+	if trimmedRace == "" {
+		return false
+	}
+	pack := resolveWorldPackPtr(wp)
+	if strings.EqualFold(trimmedRace, pack.DefaultRaceLabel()) {
+		return false
+	}
+	r, ok := pack.FindRace(trimmedRace)
+	if !ok {
+		return containsTermSafe(lowerContent, strings.ToLower(trimmedRace))
+	}
+	if strings.EqualFold(r.Label, pack.DefaultRaceLabel()) {
+		return false
+	}
+	allTerms := collectWorldRaceTerms(pack)
+	candidates := []string{trimmedRace, r.Label, strings.ReplaceAll(r.Key, "_", "-"), strings.ReplaceAll(r.Key, "_", " ")}
+	for _, tr := range r.Translations {
+		candidates = append(candidates, tr)
+	}
+	for _, rule := range pack.GenreRules.RoleAliases {
+		if rule.Keyword != "" && (strings.EqualFold(rule.Race, r.Label) || strings.EqualFold(rule.Race, r.Key)) {
+			// Include race-specific aliases such as "female elf" / "male elf" when Role matches a race variant
+			if rule.Role == "" || strings.Contains(strings.ToLower(rule.Role), strings.ToLower(r.Label)) {
+				candidates = append(candidates, rule.Keyword)
 			}
 		}
-		strippedEn := strings.ReplaceAll(strings.ReplaceAll(lowerContent, "half-elf", ""), "half elf", "")
-		for _, kw := range []string{"elf", "elven", "elvish"} {
-			if containsEnglishWord(strippedEn, kw) {
-				return true
-			}
-		}
-	case "半精靈":
-		if strings.Contains(lowerContent, "半精靈") || strings.Contains(lowerContent, "half-elf") || strings.Contains(lowerContent, "half elf") {
-			return true
-		}
-	case "矮人":
-		if strings.Contains(lowerContent, "矮人") {
-			return true
-		}
-		for _, kw := range []string{"dwarf", "dwarven", "dwarves"} {
-			if containsEnglishWord(lowerContent, kw) {
-				return true
-			}
-		}
-	case "獸人":
-		if strings.Contains(lowerContent, "獸人") || containsEnglishWord(lowerContent, "orc") || containsEnglishWord(lowerContent, "orcish") {
-			return true
-		}
-	case "龍裔":
-		if strings.Contains(lowerContent, "龍裔") || containsEnglishWord(lowerContent, "dragonborn") {
-			return true
-		}
-	case "星詠混血":
-		if strings.Contains(lowerContent, "星詠混血") || strings.Contains(lowerContent, "starborn") || strings.Contains(lowerContent, "star-touched") {
+	}
+	for _, cand := range candidates {
+		if containsTermGuarded(lowerContent, cand, allTerms) {
 			return true
 		}
 	}
@@ -1949,6 +2260,18 @@ func findNPCAddressedByNPCReply(
 	spokenNPCIDs map[string]bool,
 	remainingTurns []TurnSpec,
 ) *domain.NPC {
+	return findNPCAddressedByNPCReplyWithWorld(npcs, senderID, canonicalContent, translations, spokenNPCIDs, remainingTurns, nil)
+}
+
+func findNPCAddressedByNPCReplyWithWorld(
+	npcs []domain.NPC,
+	senderID string,
+	canonicalContent string,
+	translations map[string]string,
+	spokenNPCIDs map[string]bool,
+	remainingTurns []TurnSpec,
+	wp *domain.WorldPack,
+) *domain.NPC {
 	candidates := []string{canonicalContent}
 	for _, tr := range translations {
 		if strings.TrimSpace(tr) != "" {
@@ -1984,7 +2307,7 @@ func findNPCAddressedByNPCReply(
 				continue
 			}
 			for _, txt := range candidates {
-				if isNPCAddressedInMessage(npc, txt) {
+				if isNPCAddressedInMessageWithWorld(npc, txt, wp) {
 					matched := npc
 					return &matched
 				}
@@ -2003,8 +2326,23 @@ func (d *SceneDirector) incrementConversationTick(
 	cal domain.CalendarConfig,
 	skipAdvance bool,
 ) (*domain.PlayerCharacterContext, bool) {
+	return d.incrementConversationTickWithWorld(ctx, rc, speaker, cal, skipAdvance, nil)
+}
+
+func (d *SceneDirector) incrementConversationTickWithWorld(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	cal domain.CalendarConfig,
+	skipAdvance bool,
+	wp *domain.WorldPack,
+) (*domain.PlayerCharacterContext, bool) {
 	if rc == nil {
 		return speaker, false
+	}
+	pack := resolveWorldPackPtr(wp)
+	if wp == nil && rc.WorldID != "" {
+		pack = resolveWorldPackPtr(d.resolveWorldPack(ctx, rc.WorldID))
 	}
 	if skipAdvance {
 		rc.MessageCountSinceTick = 0
@@ -2031,7 +2369,7 @@ func (d *SceneDirector) incrementConversationTick(
 	}
 
 	rc.MessageCountSinceTick -= autoTickMessageInterval
-	base := domain.DefaultStarTime()
+	base := pack.DefaultStartTime()
 	if rc.Scene.StarTime != nil {
 		base = rc.Scene.StarTime.Normalize()
 	}
@@ -2096,8 +2434,24 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 	cal domain.CalendarConfig,
 	advanceClock bool,
 ) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
+	return d.evaluateNarrativeSceneTransitionWithWorld(ctx, rc, content, canonicalContent, cal, advanceClock, nil)
+}
+
+func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorld(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	content string,
+	canonicalContent string,
+	cal domain.CalendarConfig,
+	advanceClock bool,
+	wp *domain.WorldPack,
+) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
 	if rc == nil {
 		return false, false, "", nil, nil
+	}
+	pack := resolveWorldPackPtr(wp)
+	if wp == nil && rc.WorldID != "" {
+		pack = resolveWorldPackPtr(d.resolveWorldPack(ctx, rc.WorldID))
 	}
 
 	hasPassive := false
@@ -2109,9 +2463,9 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 	}
 
 	heuristicNPCFallback := func() *SceneTransitionDelta {
-		h := DetectSceneTransitionHeuristic(content, *rc)
+		h := DetectSceneTransitionHeuristicWithWorld(content, *rc, &pack)
 		if len(h.SpawnedNPCs) == 0 && canonicalContent != "" && canonicalContent != content {
-			h = DetectSceneTransitionHeuristic(canonicalContent, *rc)
+			h = DetectSceneTransitionHeuristicWithWorld(canonicalContent, *rc, &pack)
 		}
 		if len(h.SpawnedNPCs) == 0 && isWaitingForReplyMessage(content) {
 			if recent, err := d.repo.FetchCursorPage(ctx, rc.RoomID, "", 6); err == nil {
@@ -2123,7 +2477,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 					if m.OriginalContent != nil && *m.OriginalContent != "" {
 						probeText = *m.OriginalContent
 					}
-					prev := DetectSceneTransitionHeuristic(probeText, *rc)
+					prev := DetectSceneTransitionHeuristicWithWorld(probeText, *rc, &pack)
 					if len(prev.SpawnedNPCs) > 0 {
 						h.SpawnedNPCs = prev.SpawnedNPCs
 						for _, sp := range prev.SpawnedNPCs {
@@ -2147,10 +2501,10 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		return h
 	}
 
-	if !ShouldEvaluateSceneTransition(content, hasPassive) {
+	if !ShouldEvaluateSceneTransitionWithWorld(content, hasPassive, &pack) {
 		if isWaitingForReplyMessage(content) {
 			if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock)
+				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
 				return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
 			}
 		}
@@ -2167,10 +2521,10 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 	inCooldown := cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown
 	if inCooldown {
 		if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock)
+			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
 			return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
 		}
-		if markEngagedNPCs(rc, content, nil) {
+		if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
 			return false, true, "", nil, nil
 		}
 		return false, false, "", nil, nil
@@ -2178,7 +2532,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 
 	var delta *SceneTransitionDelta
 	if d.completer == nil {
-		delta = DetectSceneTransitionHeuristic(content, *rc)
+		delta = DetectSceneTransitionHeuristicWithWorld(content, *rc, &pack)
 	} else {
 		var recentDesc []domain.Message
 		var err error
@@ -2192,7 +2546,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 			history = reverseMessages(recentDesc)
 		}
 
-		sysPrompt, userPrompt := BuildSceneTransitionPrompts(*rc, history, content)
+		sysPrompt, userPrompt := BuildSceneTransitionPromptsWithWorld(*rc, history, content, &pack)
 		if timeout <= 0 {
 			timeout = 2 * time.Second
 		}
@@ -2206,7 +2560,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 			if fb := heuristicNPCFallback(); fb != nil {
 				delta = fb
 			} else {
-				if markEngagedNPCs(rc, content, nil) {
+				if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
 					return false, true, "", nil, nil
 				}
 				return false, false, "", nil, nil
@@ -2220,7 +2574,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 				if fb := heuristicNPCFallback(); fb != nil {
 					delta = fb
 				} else {
-					if markEngagedNPCs(rc, content, nil) {
+					if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
 						return false, true, "", nil, nil
 					}
 					return false, false, "", nil, nil
@@ -2238,7 +2592,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransition(
 		}
 	}
 
-	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoom(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock)
+	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
 	if sceneChanged {
 		d.mu.Lock()
 		d.lastAutoTransition[rc.RoomID] = time.Now()
@@ -2301,14 +2655,25 @@ func filterNonEnglishLocales(locales []string) []string {
 	return out
 }
 
+func translateTextWithWorld(ctx context.Context, t Translator, text, srcLocale, dstLocale string, wp *domain.WorldPack) (string, error) {
+	if wat, ok := t.(WorldAwareTranslator); ok && wp != nil {
+		return wat.TranslateWithWorld(ctx, text, srcLocale, dstLocale, wp)
+	}
+	return t.Translate(ctx, text, srcLocale, dstLocale)
+}
+
 func (d *SceneDirector) translateWithFallback(ctx context.Context, text, srcLocale, dstLocale string) string {
+	return d.translateWithFallbackWorld(ctx, text, srcLocale, dstLocale, nil)
+}
+
+func (d *SceneDirector) translateWithFallbackWorld(ctx context.Context, text, srcLocale, dstLocale string, wp *domain.WorldPack) string {
 	t := d.getTranslator()
 	if t == nil || strings.TrimSpace(text) == "" {
 		return text
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	translated, err := t.Translate(tCtx, text, srcLocale, dstLocale)
+	translated, err := translateTextWithWorld(tCtx, t, text, srcLocale, dstLocale, wp)
 	if err != nil {
 		if d.logger != nil {
 			d.logger.Warn("director.translate_failed", "src", srcLocale, "dst", dstLocale, "error", err.Error())
@@ -2326,6 +2691,16 @@ func (d *SceneDirector) translateToLocales(
 	t Translator,
 	text, srcLocale string,
 	targets []string,
+) map[string]string {
+	return d.translateToLocalesWithWorld(ctx, t, text, srcLocale, targets, nil)
+}
+
+func (d *SceneDirector) translateToLocalesWithWorld(
+	ctx context.Context,
+	t Translator,
+	text, srcLocale string,
+	targets []string,
+	wp *domain.WorldPack,
 ) map[string]string {
 	if t == nil || strings.TrimSpace(text) == "" || len(targets) == 0 {
 		return nil
@@ -2345,7 +2720,7 @@ func (d *SceneDirector) translateToLocales(
 			defer wg.Done()
 			tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			tr, err := t.Translate(tCtx, text, srcLocale, target)
+			tr, err := translateTextWithWorld(tCtx, t, text, srcLocale, target, wp)
 			if err != nil {
 				if d.logger != nil {
 					d.logger.Warn("director.translate_target_failed", "dst", target, "error", err.Error())
@@ -2366,6 +2741,14 @@ func (d *SceneDirector) translateToLocales(
 func (d *SceneDirector) translateAndPersistForActiveLocales(
 	ctx context.Context,
 	roomID, messageID, canonicalText, srcLocale, originalText string,
+) map[string]string {
+	return d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, messageID, canonicalText, srcLocale, originalText, nil)
+}
+
+func (d *SceneDirector) translateAndPersistForActiveLocalesWithWorld(
+	ctx context.Context,
+	roomID, messageID, canonicalText, srcLocale, originalText string,
+	wp *domain.WorldPack,
 ) map[string]string {
 	t := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, roomID))
@@ -2392,7 +2775,7 @@ func (d *SceneDirector) translateAndPersistForActiveLocales(
 			sourceForTrans = originalText
 			transSrcLocale = srcLocale
 		}
-		translated := d.translateToLocales(ctx, t, sourceForTrans, transSrcLocale, targets)
+		translated := d.translateToLocalesWithWorld(ctx, t, sourceForTrans, transSrcLocale, targets, wp)
 		for loc, tr := range translated {
 			out[loc] = tr
 			if d.transRepo != nil {
@@ -2404,6 +2787,10 @@ func (d *SceneDirector) translateAndPersistForActiveLocales(
 }
 
 func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *domain.SceneSnapshot, activeLocales []string) {
+	d.enrichLocationTranslationsWithWorld(ctx, scene, activeLocales, nil)
+}
+
+func (d *SceneDirector) enrichLocationTranslationsWithWorld(ctx context.Context, scene *domain.SceneSnapshot, activeLocales []string, wp *domain.WorldPack) {
 	if scene == nil || strings.TrimSpace(scene.Location) == "" {
 		return
 	}
@@ -2431,7 +2818,7 @@ func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *d
 	if t == nil || len(toTranslate) == 0 {
 		return
 	}
-	translated := d.translateToLocales(ctx, t, scene.Location, "", toTranslate)
+	translated := d.translateToLocalesWithWorld(ctx, t, scene.Location, "", toTranslate, wp)
 	for loc, tr := range translated {
 		scene.LocationTranslations[loc] = tr
 		if d.localeCache != nil {
@@ -2553,6 +2940,7 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 	if t == nil {
 		return
 	}
+	roomWorldID := d.GetOrDefaultRoom(roomID).WorldID
 	updatedAny := false
 	for idx, m := range msgs {
 		if ctx.Err() != nil || d.allProvidersCooling() {
@@ -2577,8 +2965,9 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 			// Legacy pre-i18n non-English message stored in content: auto-detect source language
 			srcForTrans = "auto"
 		}
+		wp := d.resolveWorldPack(ctx, fallbackStr(m.WorldID, roomWorldID))
 		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		tr, err := t.Translate(tCtx, canonical, srcForTrans, locale)
+		tr, err := translateTextWithWorld(tCtx, t, canonical, srcForTrans, locale, wp)
 		cancel()
 		if err != nil {
 			if strings.Contains(err.Error(), "429") || strings.Contains(err.Error(), "all ") {
@@ -2627,12 +3016,27 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 	canonicalContent string,
 	generated []domain.Message,
 ) {
+	d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, nil)
+}
+
+func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
+	ctx context.Context,
+	rc domain.RoomContext,
+	userContent string,
+	canonicalContent string,
+	generated []domain.Message,
+	wp *domain.WorldPack,
+) {
 	d.mu.RLock()
 	gen := d.avatarGen
 	up := d.uploader
 	d.mu.RUnlock()
 	if gen == nil || up == nil || d.avatarRepo == nil {
 		return
+	}
+	pack := resolveWorldPackPtr(wp)
+	if wp == nil && rc.WorldID != "" {
+		pack = resolveWorldPackPtr(d.resolveWorldPack(ctx, rc.WorldID))
 	}
 
 	var roundBuf strings.Builder
@@ -2658,6 +3062,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 
 	checkCtx := context.WithoutCancel(ctx)
 	rcCopy := rc.Clone()
+	packCopy := pack
 
 	d.bgWg.Add(1)
 	go func() {
@@ -2678,6 +3083,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 				effST := domain.StarTimeFromTimestamp(effTs)
 				if d.enqueueAvatarJob(avatarJob{
 					RoomID:                 rcCopy.RoomID,
+					WorldID:                packCopy.ID,
 					NPC:                    npc,
 					TriggerReason:          domain.AvatarTriggerInitialSpawn,
 					AppearanceDelta:        strings.TrimSpace(npc.AppearanceSummary),
@@ -2691,15 +3097,15 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 		}
 
 		// 2. Check at most 1 persistent external appearance/equipment change per round
-		if !ShouldEvaluateAvatarChange(roundText) {
+		if !ShouldEvaluateAvatarChangeWithWorld(roundText, &packCopy) {
 			return
 		}
 
 		var delta *AvatarChangeDelta
 		if d.completer == nil {
-			delta = DetectAvatarChangeHeuristic(rcCopy, roundText)
+			delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
 		} else {
-			sysPrompt, userPrompt := BuildAvatarChangePrompts(rcCopy, roundText)
+			sysPrompt, userPrompt := BuildAvatarChangePromptsWithWorld(rcCopy, roundText, &packCopy)
 			llmCtx, llmCancel := context.WithTimeout(tCtx, 8*time.Second)
 			rawJSON, err := d.completer.Complete(llmCtx, sysPrompt, userPrompt)
 			llmCancel()
@@ -2709,7 +3115,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 				}
 			}
 			if delta == nil {
-				delta = DetectAvatarChangeHeuristic(rcCopy, roundText)
+				delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
 			}
 		}
 
@@ -2729,7 +3135,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 		}
 
 		effTs := rcCopy.Scene.StarTimestamp
-		effST := domain.DefaultStarTime()
+		effST := packCopy.DefaultStartTime()
 		if rcCopy.Scene.StarTime != nil {
 			effST = rcCopy.Scene.StarTime.Normalize()
 			if effTs == 0 {
@@ -2741,6 +3147,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheck(
 
 		d.enqueueAvatarJob(avatarJob{
 			RoomID:                 rcCopy.RoomID,
+			WorldID:                packCopy.ID,
 			NPC:                    *matched,
 			TriggerReason:          delta.TriggerReason,
 			AppearanceDelta:        delta.AppearanceDelta,
@@ -2847,9 +3254,10 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		return
 	}
 
+	wp := d.resolveWorldPack(ctx, fallbackStr(job.WorldID, job.NPC.WorldID))
 	seedPrompt := strings.TrimSpace(job.NPC.AppearanceSeedPrompt)
 	if seedPrompt == "" {
-		seedPrompt = BuildDefaultAppearanceSeedPrompt(job.NPC)
+		seedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(job.NPC, wp)
 	}
 	visualSeed := job.NPC.VisualSeed
 	if visualSeed <= 0 {
@@ -2862,7 +3270,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		// Seed prompt already encodes initial appearance; avoid duplicating Chinese summary
 		deltaForPrompt = ""
 	}
-	visualPrompt := BuildAvatarVisualPrompt(seedPrompt, deltaForPrompt)
+	visualPrompt := BuildAvatarVisualPromptWithWorld(seedPrompt, deltaForPrompt, wp)
 
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
 		NPCID:  job.NPC.ID,
@@ -2900,6 +3308,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 
 	record := domain.NPCAvatar{
 		ID:                     avatarID,
+		WorldID:                wp.ID,
 		NPCID:                  job.NPC.ID,
 		EffectiveStarTime:      &effST,
 		EffectiveStarTimestamp: job.EffectiveStarTimestamp,

@@ -52,9 +52,17 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 		}
 	}
 
+	worldID := msg.WorldID
+	if worldID == "" && msg.SceneSnapshot != nil {
+		worldID = msg.SceneSnapshot.WorldID
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+
 	const q = `
-		INSERT INTO chat_messages (id, room_id, sender_type, sender_id, sender_name, character_id, source_locale, content, original_content, attachment_url, scene_snapshot, star_timestamp, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chat_messages (id, world_id, room_id, sender_type, sender_id, sender_name, character_id, source_locale, content, original_content, attachment_url, scene_snapshot, star_timestamp, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	createdAt, err := time.Parse(time.RFC3339Nano, msg.CreatedAt)
 	if err != nil {
@@ -72,6 +80,7 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 
 	_, err = r.db.ExecContext(ctx, q,
 		msg.ID,
+		worldID,
 		msg.RoomID,
 		string(msg.SenderType),
 		msg.SenderID,
@@ -301,6 +310,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 
 	var (
 		id                 string
+		worldID            string
 		name               string
 		appearanceTemplate string
 		visJSON            []byte
@@ -313,13 +323,13 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		age                int
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
+		SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
 		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	`, characterID).Scan(&id, &worldID, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -351,6 +361,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 
 	return &domain.PlayerCharacterContext{
 		ID:                   id,
+		WorldID:              worldID,
 		Name:                 name,
 		AppearanceTemplate:   appearanceTemplate,
 		Age:                  age,
@@ -579,13 +590,18 @@ func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domai
 		roomID = fact.RoomID
 	}
 
+	worldID := fact.WorldID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO npc_character_knowledge (
-			id, npc_id, target_character_id, fact_category, fact_content,
+			id, world_id, npc_id, target_character_id, fact_category, fact_content,
 			source_type, source_actor_id, source_actor_name, room_id, learned_at,
 			learned_star_time, learned_star_timestamp, is_suspected, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, fact.ID, fact.NPCID, fact.TargetCharID, fact.FactCategory, fact.FactContent,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, fact.ID, worldID, fact.NPCID, fact.TargetCharID, fact.FactCategory, fact.FactContent,
 		fact.SourceType, actorID, fact.SourceActorName, roomID, learnedAt,
 		nullableBytes(starJSON), starTs, fact.IsSuspected, now, now)
 	return err
@@ -661,6 +677,7 @@ func (r *TiDBMessageRepository) ListNPCKnowledge(ctx context.Context, npcID, tar
 
 func (r *TiDBMessageRepository) GetRoomScene(ctx context.Context, roomID string) (*domain.SceneSnapshot, error) {
 	var (
+		worldID    string
 		regionID   string
 		calendarID string
 		location   string
@@ -677,21 +694,22 @@ func (r *TiDBMessageRepository) GetRoomScene(ctx context.Context, roomID string)
 		regionName string
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT COALESCE(rm.region_id, 'region-port'),
-		       COALESCE(rm.calendar_id, 'orion'),
+		SELECT COALESCE(rm.world_id, 'world_medieval'),
+		       COALESCE(rm.region_id, ''),
+		       COALESCE(rm.calendar_id, ''),
 		       rm.location, rm.weather, rm.time_of_day,
 		       COALESCE(rm.game_year, 1100), COALESCE(rm.game_month, 1), COALESCE(rm.game_day, 1),
 		       COALESCE(rm.game_hour, 18), COALESCE(rm.game_minute, 30),
 		       rm.atmosphere,
-		       COALESCE(c.era_label, '星歷'),
+		       COALESCE(c.era_label, ''),
 		       COALESCE(c.year_offset, 0),
-		       COALESCE(rg.name, '港邊王領')
+		       COALESCE(rg.name, '')
 		FROM rooms rm
 		LEFT JOIN calendars c ON c.id = rm.calendar_id
 		LEFT JOIN regions rg ON rg.id = rm.region_id
 		WHERE rm.id = ?
 		LIMIT 1
-	`, roomID).Scan(&regionID, &calendarID, &location, &weather, &timeOfDay, &year, &month, &day, &hour, &minute, &atmosphere, &calName, &calOffset, &regionName)
+	`, roomID).Scan(&worldID, &regionID, &calendarID, &location, &weather, &timeOfDay, &year, &month, &day, &hour, &minute, &atmosphere, &calName, &calOffset, &regionName)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -701,6 +719,7 @@ func (r *TiDBMessageRepository) GetRoomScene(ctx context.Context, roomID string)
 
 	st := domain.StarTime{Year: year, Month: month, Day: day, Hour: hour, Minute: minute}.Normalize()
 	snap := domain.SceneSnapshot{
+		WorldID:    worldID,
 		Location:   location,
 		Weather:    weather,
 		TimeOfDay:  timeOfDay,
@@ -721,19 +740,18 @@ func (r *TiDBMessageRepository) SaveRoomScene(ctx context.Context, roomID string
 	if scene.StarTime != nil {
 		st = scene.StarTime.Normalize()
 	}
+	worldID := scene.WorldID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
 	calID := scene.CalendarID
-	if calID == "" {
-		calID = "orion"
-	}
 	regID := scene.RegionID
-	if regID == "" {
-		regID = "region-port"
-	}
 	now := time.Now().UTC()
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO rooms (id, title, region_id, calendar_id, location, weather, time_of_day, game_year, game_month, game_day, game_hour, game_minute, atmosphere, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO rooms (id, world_id, title, region_id, calendar_id, location, weather, time_of_day, game_year, game_month, game_day, game_hour, game_minute, atmosphere, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
+			world_id = VALUES(world_id),
 			region_id = VALUES(region_id),
 			calendar_id = VALUES(calendar_id),
 			location = VALUES(location),
@@ -746,14 +764,14 @@ func (r *TiDBMessageRepository) SaveRoomScene(ctx context.Context, roomID string
 			game_minute = VALUES(game_minute),
 			atmosphere = VALUES(atmosphere),
 			updated_at = VALUES(updated_at)
-	`, roomID, scene.Location, regID, calID, scene.Location, scene.Weather, st.TimeOfDay(),
+	`, roomID, worldID, scene.Location, regID, calID, scene.Location, scene.Weather, st.TimeOfDay(),
 		st.Year, st.Month, st.Day, st.Hour, st.Minute, scene.Atmosphere, now, now)
 	return err
 }
 
 func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT n.id, n.name, COALESCE(n.race, '人類'), COALESCE(n.rpg_class, '冒險者'),
+		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), n.name, COALESCE(n.race, ''), COALESCE(n.rpg_class, ''),
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
 		       COALESCE(n.life_goal, ''), n.personality_profile,
 		       COALESCE(n.mobility, 'anchored'), COALESCE(n.home_location, ''),
@@ -781,6 +799,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		)
 		if err := rows.Scan(
 			&npc.ID,
+			&npc.WorldID,
 			&npc.Name,
 			&npc.Race,
 			&npc.RPGClass,
@@ -807,6 +826,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		if len(profileRaw) > 0 {
 			var prof domain.NPCPersonalityProfile
 			if json.Unmarshal(profileRaw, &prof) == nil {
+				prof.NormalizeDimensions()
 				npc.PersonalityProfile = &prof
 			}
 		}
@@ -837,14 +857,12 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	if npc.PersonalityProfile != nil {
 		profileBytes, _ = json.Marshal(npc.PersonalityProfile)
 	}
+	worldID := npc.WorldID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
 	race := npc.Race
-	if race == "" {
-		race = "人類"
-	}
 	rpgClass := npc.RPGClass
-	if rpgClass == "" {
-		rpgClass = "冒險者"
-	}
 	mobility := npc.Mobility
 	if mobility == "" {
 		mobility = domain.NPCMobilityAnchored
@@ -865,12 +883,13 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
-			id, name, race, rpg_class, persona_prompt, speaking_style, life_goal,
+			id, world_id, name, race, rpg_class, persona_prompt, speaking_style, life_goal,
 			personality_profile, mobility, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
+			world_id = VALUES(world_id),
 			name = VALUES(name),
 			race = VALUES(race),
 			rpg_class = VALUES(rpg_class),
@@ -884,7 +903,7 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), VALUES(appearance_seed_prompt)),
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
-	`, npc.ID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal),
+	`, npc.ID, worldID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal),
 		nullableBytes(profileBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
@@ -894,15 +913,16 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO room_npcs (
-			room_id, npc_id, location, is_active, is_engaged, mood, discovered_star_timestamp, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			room_id, world_id, npc_id, location, is_active, is_engaged, mood, discovered_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
+			world_id = VALUES(world_id),
 			location = VALUES(location),
 			is_active = VALUES(is_active),
 			is_engaged = VALUES(is_engaged),
 			mood = VALUES(mood),
 			updated_at = VALUES(updated_at)
-	`, roomID, npc.ID, loc, npc.IsActive, npc.IsEngaged, mood, npc.DiscoveredStarTimestamp, now, now)
+	`, roomID, worldID, npc.ID, loc, npc.IsActive, npc.IsEngaged, mood, npc.DiscoveredStarTimestamp, now, now)
 	return err
 }
 
@@ -1030,14 +1050,19 @@ func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar doma
 		delta = string(runes[:255])
 	}
 
+	worldID := avatar.WorldID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npc_avatars (
-			id, npc_id, effective_star_time, effective_star_timestamp,
+			id, world_id, npc_id, effective_star_time, effective_star_timestamp,
 			image_url, visual_prompt, appearance_delta, trigger_reason, source_message_id, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			image_url = VALUES(image_url)
-	`, avatar.ID, avatar.NPCID, nullableBytes(starJSON), starTs,
+	`, avatar.ID, worldID, avatar.NPCID, nullableBytes(starJSON), starTs,
 		avatar.ImageURL, nullableStr(avatar.VisualPrompt), nullableStr(delta),
 		reason, nullableStr(avatar.SourceMessageID), createdAt)
 	if err != nil {
@@ -1066,6 +1091,174 @@ func (r *TiDBMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, 
 		WHERE id = ?
 	`, nullableStr(appearanceSeedPrompt), seedParam, time.Now().UTC(), npcID)
 	return err
+}
+
+func (r *TiDBMessageRepository) GetWorldPack(ctx context.Context, worldID string) (*domain.WorldPack, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	row := r.db.QueryRowContext(ctx, `
+		SELECT id, name, COALESCE(display_name, name), slug, genre, COALESCE(description, ''), is_active,
+		       COALESCE(default_locale, 'en'), COALESCE(localization_tone_prompt, ''),
+		       COALESCE(default_actor_label, ''), COALESCE(default_actor_label_en, ''),
+		       COALESCE(default_origin_label, ''), COALESCE(default_origin_label_en, ''),
+		       COALESCE(default_room_id, ''),
+		       genre_rules, calendar_config, races, occupation_baselines, starting_character_policy, visual_pipeline
+		FROM worlds
+		WHERE id = ?
+		LIMIT 1
+	`, worldID)
+
+	wp, err := scanWorldPackRow(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return wp, nil
+}
+
+func (r *TiDBMessageRepository) ListWorldPacks(ctx context.Context) ([]domain.WorldPack, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, name, COALESCE(display_name, name), slug, genre, COALESCE(description, ''), is_active,
+		       COALESCE(default_locale, 'en'), COALESCE(localization_tone_prompt, ''),
+		       COALESCE(default_actor_label, ''), COALESCE(default_actor_label_en, ''),
+		       COALESCE(default_origin_label, ''), COALESCE(default_origin_label_en, ''),
+		       COALESCE(default_room_id, ''),
+		       genre_rules, calendar_config, races, occupation_baselines, starting_character_policy, visual_pipeline
+		FROM worlds
+		WHERE is_active = 1
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.WorldPack
+	for rows.Next() {
+		wp, err := scanWorldPackRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		if wp != nil {
+			out = append(out, *wp)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) UpsertWorldPack(ctx context.Context, wp domain.WorldPack) error {
+	if wp.ID == "" {
+		return fmt.Errorf("world_id is required")
+	}
+	genreRulesJSON, _ := json.Marshal(wp.GenreRules)
+	calJSON, _ := json.Marshal(wp.CalendarConfig)
+	racesJSON, _ := json.Marshal(wp.Races)
+	occJSON, _ := json.Marshal(wp.OccupationBaselines)
+	policyJSON, _ := json.Marshal(wp.StartingCharacterPolicy)
+	visualJSON, _ := json.Marshal(wp.VisualPipeline)
+	now := time.Now().UTC()
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO worlds (
+			id, name, display_name, slug, genre, description, is_active,
+			default_locale, localization_tone_prompt,
+			default_actor_label, default_actor_label_en,
+			default_origin_label, default_origin_label_en,
+			default_room_id,
+			genre_rules, calendar_config, races, occupation_baselines, starting_character_policy, visual_pipeline,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			name = VALUES(name),
+			display_name = VALUES(display_name),
+			slug = VALUES(slug),
+			genre = VALUES(genre),
+			description = VALUES(description),
+			is_active = VALUES(is_active),
+			default_locale = VALUES(default_locale),
+			localization_tone_prompt = VALUES(localization_tone_prompt),
+			default_actor_label = VALUES(default_actor_label),
+			default_actor_label_en = VALUES(default_actor_label_en),
+			default_origin_label = VALUES(default_origin_label),
+			default_origin_label_en = VALUES(default_origin_label_en),
+			default_room_id = VALUES(default_room_id),
+			genre_rules = VALUES(genre_rules),
+			calendar_config = VALUES(calendar_config),
+			races = VALUES(races),
+			occupation_baselines = VALUES(occupation_baselines),
+			starting_character_policy = VALUES(starting_character_policy),
+			visual_pipeline = VALUES(visual_pipeline),
+			updated_at = VALUES(updated_at)
+	`, wp.ID, wp.Name, wp.DisplayName, wp.Slug, wp.Genre, nullableStr(wp.Description), wp.IsActive,
+		fallbackStrRepo(wp.DefaultLocale, domain.DefaultLocale), wp.LocalizationTonePrompt,
+		wp.DefaultActorLabel, wp.DefaultActorLabelEN, wp.DefaultOriginLabel, wp.DefaultOriginLabelEN,
+		wp.DefaultRoomID, genreRulesJSON, calJSON, racesJSON, occJSON, policyJSON, visualJSON, now, now)
+	return err
+}
+
+func scanWorldPackRow(scanner interface{ Scan(dest ...any) error }) (*domain.WorldPack, error) {
+	var (
+		wp         domain.WorldPack
+		genreRaw   []byte
+		calRaw     []byte
+		racesRaw   []byte
+		occRaw     []byte
+		policyRaw  []byte
+		visualRaw  []byte
+	)
+	if err := scanner.Scan(
+		&wp.ID,
+		&wp.Name,
+		&wp.DisplayName,
+		&wp.Slug,
+		&wp.Genre,
+		&wp.Description,
+		&wp.IsActive,
+		&wp.DefaultLocale,
+		&wp.LocalizationTonePrompt,
+		&wp.DefaultActorLabel,
+		&wp.DefaultActorLabelEN,
+		&wp.DefaultOriginLabel,
+		&wp.DefaultOriginLabelEN,
+		&wp.DefaultRoomID,
+		&genreRaw,
+		&calRaw,
+		&racesRaw,
+		&occRaw,
+		&policyRaw,
+		&visualRaw,
+	); err != nil {
+		return nil, err
+	}
+	if len(genreRaw) > 0 {
+		_ = json.Unmarshal(genreRaw, &wp.GenreRules)
+	}
+	if len(calRaw) > 0 {
+		_ = json.Unmarshal(calRaw, &wp.CalendarConfig)
+	}
+	if len(racesRaw) > 0 {
+		_ = json.Unmarshal(racesRaw, &wp.Races)
+	}
+	if len(occRaw) > 0 {
+		_ = json.Unmarshal(occRaw, &wp.OccupationBaselines)
+	}
+	if len(policyRaw) > 0 {
+		_ = json.Unmarshal(policyRaw, &wp.StartingCharacterPolicy)
+	}
+	if len(visualRaw) > 0 {
+		_ = json.Unmarshal(visualRaw, &wp.VisualPipeline)
+	}
+	return &wp, nil
+}
+
+func fallbackStrRepo(v, fb string) string {
+	if strings.TrimSpace(v) == "" {
+		return fb
+	}
+	return v
 }
 
 func nullableStr(s string) any {

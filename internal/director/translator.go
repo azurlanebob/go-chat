@@ -17,6 +17,11 @@ type Translator interface {
 	Translate(ctx context.Context, text, sourceLocale, targetLocale string) (string, error)
 }
 
+// WorldAwareTranslator extends Translator with WorldPack tone/terminology context.
+type WorldAwareTranslator interface {
+	TranslateWithWorld(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack) (string, error)
+}
+
 // LLMTranslator implements Translator via an LLMCompleter using structured JSON responses.
 type LLMTranslator struct {
 	completer LLMCompleter
@@ -31,6 +36,10 @@ func NewLLMTranslator(completer LLMCompleter, logger *slog.Logger) *LLMTranslato
 }
 
 func (t *LLMTranslator) Translate(ctx context.Context, text, sourceLocale, targetLocale string) (string, error) {
+	return t.TranslateWithWorld(ctx, text, sourceLocale, targetLocale, nil)
+}
+
+func (t *LLMTranslator) TranslateWithWorld(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack) (string, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || t == nil || t.completer == nil {
 		return text, nil
@@ -54,13 +63,21 @@ func (t *LLMTranslator) Translate(ctx context.Context, text, sourceLocale, targe
 		scriptRule = "\n2. CRITICAL SCRIPT RULE: Output 100% Simplified Chinese (简体中文). Do not mix Traditional Chinese characters."
 	}
 
+	toneContext := "for an interactive multi-character roleplaying world. Preserve character tone, world-specific terminology, proper nouns, and punctuation naturally."
+	if wp != nil && strings.TrimSpace(wp.LocalizationTonePrompt) != "" {
+		toneContext = strings.TrimSpace(wp.LocalizationTonePrompt)
+	} else if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
+		toneContext = fmt.Sprintf("for the roleplaying world %q (%s). Preserve character tone, world-specific terminology, proper nouns, and punctuation naturally.", wp.DisplayName, wp.Genre)
+	}
+
 	sysPrompt := fmt.Sprintf(
-		`You are the literary localization engine for the medieval sword-and-magic RPG "Storing".
+		`You are the literary localization engine %s
 Translate the user-provided text from %s into natural, immersive %s (%s).
 Rules:
-1. Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.%s
+1. Preserve character tone, world-specific terminology, proper nouns, and punctuation naturally.%s
 3. Output strictly valid JSON with a single key "translated_text" and nothing else:
 {"translated_text": "..."}`,
+		toneContext,
 		srcLabel,
 		domain.LocaleDisplayName(dst), dst,
 		scriptRule,

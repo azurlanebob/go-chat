@@ -175,6 +175,43 @@ func (s *RedisSentinelStore) roomStateKey(roomID string) string {
 	return fmt.Sprintf("gochat:room:%s:state", roomID)
 }
 
+func (s *RedisSentinelStore) worldPackKey(worldID string) string {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	return fmt.Sprintf("worldpack:%s", worldID)
+}
+
+func (s *RedisSentinelStore) GetWorldPack(ctx context.Context, worldID string) (*domain.WorldPack, bool, error) {
+	raw, err := s.client.Get(ctx, s.worldPackKey(worldID)).Bytes()
+	if err == redis.Nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var wp domain.WorldPack
+	if err := json.Unmarshal(raw, &wp); err != nil {
+		return nil, false, err
+	}
+	return &wp, true, nil
+}
+
+func (s *RedisSentinelStore) PutWorldPack(ctx context.Context, worldID string, wp domain.WorldPack, ttl time.Duration) error {
+	raw, err := json.Marshal(wp)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	return s.client.Set(ctx, s.worldPackKey(worldID), raw, ttl).Err()
+}
+
+func (s *RedisSentinelStore) InvalidateWorldPack(ctx context.Context, worldID string) error {
+	return s.client.Del(ctx, s.worldPackKey(worldID)).Err()
+}
+
 func (s *RedisSentinelStore) GetRoomState(ctx context.Context, roomID string) (*domain.RoomContext, bool, error) {
 	raw, err := s.client.Get(ctx, s.roomStateKey(roomID)).Bytes()
 	if err == redis.Nil {
@@ -267,6 +304,7 @@ type MemoryCacheAndBroker struct {
 	roomStates  map[string]domain.RoomContext
 	roomLocales map[string]map[string]string
 	termCache   map[string]string
+	worldPacks  map[string]domain.WorldPack
 	subs        map[string]map[chan domain.WSEvent]struct{}
 }
 
@@ -276,8 +314,34 @@ func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
 		roomStates:  make(map[string]domain.RoomContext),
 		roomLocales: make(map[string]map[string]string),
 		termCache:   make(map[string]string),
+		worldPacks:  make(map[string]domain.WorldPack),
 		subs:        make(map[string]map[chan domain.WSEvent]struct{}),
 	}
+}
+
+func (m *MemoryCacheAndBroker) GetWorldPack(_ context.Context, worldID string) (*domain.WorldPack, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wp, ok := m.worldPacks[worldID]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := wp
+	return &cp, true, nil
+}
+
+func (m *MemoryCacheAndBroker) PutWorldPack(_ context.Context, worldID string, wp domain.WorldPack, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.worldPacks[worldID] = wp
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) InvalidateWorldPack(_ context.Context, worldID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.worldPacks, worldID)
+	return nil
 }
 
 func (m *MemoryCacheAndBroker) GetRoomState(_ context.Context, roomID string) (*domain.RoomContext, bool, error) {

@@ -24,6 +24,28 @@ type TurnSpec struct {
 	PassiveNPCs []domain.NPC
 }
 
+type worldPackContextKey struct{}
+
+// WithWorldPack attaches the active WorldPack to ctx so LLMStreamers can render genre-specific prompts
+// without altering the LLMStreamer interface signature.
+func WithWorldPack(ctx context.Context, wp *domain.WorldPack) context.Context {
+	if wp == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, worldPackContextKey{}, wp)
+}
+
+// WorldPackFromContext retrieves the active WorldPack attached to ctx, or nil if absent.
+func WorldPackFromContext(ctx context.Context) *domain.WorldPack {
+	if ctx == nil {
+		return nil
+	}
+	if wp, ok := ctx.Value(worldPackContextKey{}).(*domain.WorldPack); ok {
+		return wp
+	}
+	return nil
+}
+
 // LLMStreamer isolates third-party LLM streaming providers behind an interface.
 type LLMStreamer interface {
 	StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error)
@@ -123,8 +145,9 @@ func (g *GeminiStreamer) Complete(ctx context.Context, systemPrompt, userPrompt 
 }
 
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
-	systemPrompt := BuildSystemPrompt(room, turn, triggerReason)
-	userPrompt := buildHistoryPrompt(history)
+	wp := WorldPackFromContext(ctx)
+	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
+	userPrompt := buildHistoryPromptWithWorld(history, wp)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -200,15 +223,38 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 	return full.String(), scanner.Err()
 }
 
-// BuildSystemPrompt constructs the prompt for narrator or NPC turns,
-// injecting only the player's public visibility profile (strictly isolating name and exact age),
-// NPC personality/life goal, and per-NPC causality-filtered knowledge dated by the canonical Star Calendar.
+// BuildSystemPrompt constructs the prompt using the legacy default WorldPack when none is attached.
 func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason string) string {
-	sceneDesc := formatSceneDesc(room.Scene)
+	wp := domain.DefaultMedievalWorldPack()
+	return BuildSystemPromptWithWorld(room, turn, triggerReason, &wp)
+}
+
+// BuildSystemPromptWithWorld constructs the prompt for narrator or NPC turns dynamically from WorldPack,
+// injecting only the player's public visibility profile (strictly isolating name and exact age),
+// NPC 6-dimension personality/surface persona/life goal, and per-NPC causality-filtered knowledge.
+func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerReason string, wp *domain.WorldPack) string {
+	sceneDesc := formatSceneDescWithWorld(room.Scene, wp)
+	actorLabel := "旅人"
+	eraLabel := "星歷"
+	worldIntro := ""
+	if wp != nil {
+		actorLabel = wp.ActorFallbackLabel()
+		eraLabel = wp.CanonicalEraLabel()
+		if strings.TrimSpace(wp.GenreRules.WorldPrompt) != "" {
+			worldIntro = fmt.Sprintf("世界觀設定（%s）：%s\n", fallbackStr(wp.DisplayName, wp.Name), wp.GenreRules.WorldPrompt)
+		}
+	}
 
 	if turn.SenderType == domain.SenderNarrator {
 		var nsb strings.Builder
-		nsb.WriteString(fmt.Sprintf("你是沉浸式故事場景旁白。請用 1 到 2 句簡潔優美的敘事描寫當前環境、季節感、移動轉場與氛圍變化（%s 觸發事件：%s）。嚴禁替任何角色說話，也嚴禁洩漏玩家尚未公開的名字、真實年齡或隱藏能力。", sceneDesc, triggerReason))
+		narratorStyle := "簡潔優美的敘事"
+		if wp != nil && strings.TrimSpace(wp.GenreRules.NarratorStyle) != "" {
+			narratorStyle = wp.GenreRules.NarratorStyle
+		}
+		if worldIntro != "" {
+			nsb.WriteString(worldIntro)
+		}
+		nsb.WriteString(fmt.Sprintf("你是沉浸式故事場景旁白。請以%s用 1 到 2 句描寫當前環境、季節感、移動轉場與氛圍變化（%s 觸發事件：%s）。嚴禁替任何角色說話，也嚴禁洩漏玩家尚未公開的名字、真實年齡或隱藏能力。", narratorStyle, sceneDesc, triggerReason))
 		if len(turn.PassiveNPCs) > 0 {
 			var pNames []string
 			for _, p := range turn.PassiveNPCs {
@@ -218,9 +264,9 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 				}
 				pNames = append(pNames, desc)
 			}
-			nsb.WriteString(fmt.Sprintf("\n目前場景中尚有以下尚未主動搭話的在場人物：%s。請在旁白中自然帶過他們的存在與外顯反應（例如留意到旅人的外觀或裝備），但不要強行替他們開口講台詞，讓玩家決定是否主動搭話。", strings.Join(pNames, "、")))
+			nsb.WriteString(fmt.Sprintf("\n目前場景中尚有以下尚未主動搭話的在場人物：%s。請在旁白中自然帶過他們的存在與外顯反應（例如留意到%s的外觀或裝備），但不要強行替他們開口講台詞，讓玩家決定是否主動搭話。", strings.Join(pNames, "、"), actorLabel))
 			if turn.Speaker != nil {
-				nsb.WriteString("\n旅人公開可見外觀：" + formatVisibilityProfile(turn.Speaker))
+				nsb.WriteString(fmt.Sprintf("\n%s公開可見外觀：%s", actorLabel, formatVisibilityProfileWithWorld(turn.Speaker, wp)))
 			}
 		}
 		nsb.WriteString("\n\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.")
@@ -228,6 +274,9 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	}
 
 	var sb strings.Builder
+	if worldIntro != "" {
+		sb.WriteString(worldIntro)
+	}
 	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
 		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
 
@@ -240,11 +289,11 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 
 	if turn.Speaker != nil {
 		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（僅肉眼可見特徵，不含未知姓名與真實年齡）】\n")
-		sb.WriteString(formatVisibilityProfile(turn.Speaker))
+		sb.WriteString(formatVisibilityProfileWithWorld(turn.Speaker, wp))
 
-		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依星歷時間記錄）】\n", turn.SenderName))
+		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依%s時間記錄）】\n", turn.SenderName, eraLabel))
 		if len(turn.KnownFacts) == 0 {
-			sb.WriteString("你目前尚未得知該角色任何姓名、確切歲數、秘密、出身或隱藏能力，只能稱呼對方為「旅人／閣下」，並從上述肉眼可見外觀與現場對話判斷。")
+			sb.WriteString(fmt.Sprintf("你目前尚未得知該角色任何姓名、確切歲數、秘密、出身或隱藏能力，只能稱呼對方為「%s／閣下」，並從上述肉眼可見外觀與現場對話判斷。", actorLabel))
 		} else {
 			for _, f := range turn.KnownFacts {
 				prefix := ""
@@ -254,7 +303,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 					prefix = "[尚未證實／懷疑] "
 				}
 				sb.WriteString(fmt.Sprintf("- [%s · %s（%s）] %s%s\n",
-					formatLearnedDate(f),
+					formatLearnedDateWithWorld(f, wp),
 					translateSourceType(f.SourceType),
 					fallbackStr(f.SourceActorName, "未知來源"),
 					prefix,
@@ -262,7 +311,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 				))
 			}
 		}
-		sb.WriteString("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「星歷」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。")
+		sb.WriteString(fmt.Sprintf("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「%s」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。", eraLabel))
 	}
 
 	var otherNames []string
@@ -273,11 +322,11 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	}
 	if len(otherNames) > 0 {
 		otherList := strings.Join(otherNames, "、")
-		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！系統會另外安排在場其他角色（%s）以及場景旁白各自發言，因此你只能描寫「%s」自己的神情、動作與台詞。嚴禁替任何其他 NPC（如%s）、場景旁白或旅人描寫動作、心理活動或代為說台詞！",
-			turn.SenderName, otherList, turn.SenderName, otherList))
+		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！系統會另外安排在場其他角色（%s）以及場景旁白各自發言，因此你只能描寫「%s」自己的神情、動作與台詞。嚴禁替任何其他 NPC（如%s）、場景旁白或%s描寫動作、心理活動或代為說台詞！",
+			turn.SenderName, otherList, turn.SenderName, otherList, actorLabel))
 	} else {
-		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！你只能描寫「%s」自己的神情、動作與台詞，嚴禁替其他 NPC、場景旁白或旅人描寫動作或代為說台詞！",
-			turn.SenderName, turn.SenderName))
+		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！你只能描寫「%s」自己的神情、動作與台詞，嚴禁替其他 NPC、場景旁白或%s描寫動作或代為說台詞！",
+			turn.SenderName, turn.SenderName, actorLabel))
 	}
 
 	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
@@ -286,7 +335,7 @@ func BuildSystemPrompt(room domain.RoomContext, turn TurnSpec, triggerReason str
 	return sb.String()
 }
 
-func formatSceneDesc(sc domain.SceneSnapshot) string {
+func formatSceneDescWithWorld(sc domain.SceneSnapshot, wp *domain.WorldPack) string {
 	timeStr := sc.TimeOfDay
 	if sc.StarTime != nil {
 		var cal *domain.CalendarConfig
@@ -297,61 +346,89 @@ func formatSceneDesc(sc domain.SceneSnapshot) string {
 				YearOffset: sc.CalendarYearOffset,
 			}
 		}
-		timeStr = fmt.Sprintf("%s（%s）", domain.FormatStarTime(*sc.StarTime, cal), fallbackStr(sc.TimeOfDay, sc.StarTime.TimeOfDay()))
+		formatted := domain.FormatStarTime(*sc.StarTime, cal)
+		if wp != nil {
+			formatted = wp.FormatStarTime(*sc.StarTime, cal)
+		}
+		timeStr = fmt.Sprintf("%s（%s）", formatted, fallbackStr(sc.TimeOfDay, sc.StarTime.TimeOfDay()))
+	}
+	defaultLoc := "起始地點"
+	defaultWeather := "晴朗微風"
+	defaultAtmos := "平靜"
+	if wp != nil {
+		defaultLoc = fallbackStr(wp.GenreRules.DefaultScene.Location, defaultLoc)
+		defaultWeather = fallbackStr(wp.GenreRules.DefaultScene.Weather, defaultWeather)
+		defaultAtmos = fallbackStr(wp.GenreRules.DefaultScene.Atmosphere, defaultAtmos)
 	}
 	return fmt.Sprintf("地點：%s；天氣：%s；時間：%s；氛圍：%s。",
-		fallbackStr(sc.Location, "港邊酒館"),
-		fallbackStr(sc.Weather, "晴朗微風"),
+		fallbackStr(sc.Location, defaultLoc),
+		fallbackStr(sc.Weather, defaultWeather),
 		timeStr,
-		fallbackStr(sc.Atmosphere, "溫暖熱鬧"),
+		fallbackStr(sc.Atmosphere, defaultAtmos),
 	)
 }
 
 func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
+	cp := *p
+	cp.NormalizeDimensions()
 	var parts []string
-	if len(p.Traits) > 0 {
-		parts = append(parts, "性格特質："+strings.Join(p.Traits, "、"))
+	if len(cp.Traits) > 0 {
+		parts = append(parts, "性格特質："+strings.Join(cp.Traits, "、"))
 	}
+	susp := cp.EffectiveSuspicion()
 	switch {
-	case p.SuspicionLevel >= 70:
-		parts = append(parts, fmt.Sprintf("懷疑戒備度高（%d/100），對前後矛盾或可疑說詞會直接起疑並追問", p.SuspicionLevel))
-	case p.SuspicionLevel <= 30:
-		parts = append(parts, fmt.Sprintf("懷疑戒備度低（%d/100），較容易相信眼前旅人說法", p.SuspicionLevel))
+	case susp >= 70:
+		parts = append(parts, fmt.Sprintf("懷疑戒備度高（%d/100），對前後矛盾或可疑說詞會直接起疑並追問", susp))
+	case susp <= 30:
+		parts = append(parts, fmt.Sprintf("懷疑戒備度低（%d/100），較容易相信眼前對象說法", susp))
 	default:
-		parts = append(parts, fmt.Sprintf("懷疑戒備度中等（%d/100），會暗中留意言行是否一致", p.SuspicionLevel))
+		parts = append(parts, fmt.Sprintf("懷疑戒備度中等（%d/100），會暗中留意言行是否一致", susp))
 	}
-	if p.Directness >= 70 {
+	if cp.Courage >= 70 {
+		parts = append(parts, "勇氣充沛、遇事不退縮")
+	} else if cp.Courage > 0 && cp.Courage <= 30 {
+		parts = append(parts, "天性謹慎膽小、優先自保")
+	}
+	if cp.Directness >= 70 {
 		parts = append(parts, "說話直白坦率")
-	} else if p.Directness <= 35 {
-		parts = append(parts, "說話委婉保留、善於試探")
+	} else if cp.Directness > 0 && cp.Directness < 40 {
+		mask := fallbackStr(cp.SurfacePersona, "委婉保留、善於試探")
+		parts = append(parts, fmt.Sprintf("直率度低（%d/100），對外維持「%s」面具，真實算計深藏心底", cp.Directness, mask))
 	}
-	if p.Warmth >= 70 {
-		parts = append(parts, "待人親切熱絡")
+	if cp.Altruism >= 70 || cp.Warmth >= 70 {
+		parts = append(parts, "待人親切樂於助人")
+	} else if cp.Altruism > 0 && cp.Altruism <= 30 {
+		parts = append(parts, "利己現實、重視自身得失")
 	}
-	if p.Curiosity >= 70 {
-		parts = append(parts, "對異鄉見聞充滿好奇")
+	if cp.Extroversion >= 70 {
+		parts = append(parts, "外向健談、主動接話")
+	} else if cp.Extroversion > 0 && cp.Extroversion <= 30 {
+		parts = append(parts, "內斂寡言、點到為止")
+	}
+	if cp.Proactivity >= 70 || cp.Curiosity >= 70 {
+		parts = append(parts, "行動積極、對異聞充滿好奇")
 	}
 	return "你的個性設定：" + strings.Join(parts, "；") + "。"
 }
 
-var raceVisualTraits = map[string]string{
-	"人類":   "五官與身形貼近常人，黑髮或栗棕髮與深色雙瞳為主",
-	"精靈":   "修長尖耳、清冽勻稱輪廓，髮色偏銀白、亞麻金或翠綠",
-	"半精靈":  "耳尖略呈微弧尖形，兼具精靈靈氣與人類親和感",
-	"矮人":   "身形結實敦厚、肩背寬闊，多蓄絡腮鬍或厚實編辮",
-	"獸人":   "體格高大健壯，下顎微露犬齒、膚色偏灰綠或古銅",
-	"龍裔":   "臉頰、頸側或手背覆有細緻龍鱗紋理，金色或琥珀色豎瞳",
-	"星詠混血": "瞳孔深處隱約流轉星塵般的銀藍或紫金微光，髮絲偶夾銀白，眉心或鎖骨常有淡微星紋印記；整體輪廓仍接近常人",
-}
-
-// formatVisibilityProfile intentionally omits speaker.Name, speaker.Age, and speaker.BirthStarYear
+// formatVisibilityProfileWithWorld intentionally omits speaker.Name, speaker.Age, and speaker.BirthStarYear
 // to enforce strict cognitive isolation until learned via npc_character_knowledge.
-func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
+func formatVisibilityProfileWithWorld(speaker *domain.PlayerCharacterContext, wp *domain.WorldPack) string {
 	v := speaker.VisibilityProfile
 	var parts []string
-	race := fallbackStr(v.Race, "人類")
-	if trait, ok := raceVisualTraits[race]; ok {
-		parts = append(parts, fmt.Sprintf("種族：%s（肉眼外觀：%s）", race, trait))
+	defaultRace := "人類"
+	appearanceFallback := "一般長相"
+	if wp != nil {
+		defaultRace = wp.DefaultRaceLabel()
+		appearanceFallback = wp.AppearanceNotesFallback()
+	}
+	race := fallbackStr(v.Race, defaultRace)
+	if wp != nil {
+		if trait := wp.RaceVisualTraits(race); trait != "" {
+			parts = append(parts, fmt.Sprintf("種族：%s（肉眼外觀：%s）", race, trait))
+		} else {
+			parts = append(parts, "種族："+race)
+		}
 	} else {
 		parts = append(parts, "種族："+race)
 	}
@@ -363,7 +440,7 @@ func formatVisibilityProfile(speaker *domain.PlayerCharacterContext) string {
 	}
 	appearance := strings.TrimSpace(v.AppearanceNotes)
 	if appearance == "" {
-		appearance = "一般長相"
+		appearance = appearanceFallback
 	}
 	parts = append(parts, "外觀特徵："+appearance)
 	if equip := v.VisibleEquipment.ActiveValues(); len(equip) > 0 {
@@ -388,12 +465,15 @@ func translateSourceType(src string) string {
 	}
 }
 
-func formatLearnedDate(f domain.NPCKnowledgeFact) string {
+func formatLearnedDateWithWorld(f domain.NPCKnowledgeFact, wp *domain.WorldPack) string {
 	if f.LearnedStarTime != nil {
+		if wp != nil {
+			return wp.FormatStarTimeShort(*f.LearnedStarTime)
+		}
 		return domain.FormatStarTimeShort(*f.LearnedStarTime)
 	}
 	if f.LearnedAt == "" {
-		return "星歷日期不詳"
+		return "日期不詳"
 	}
 	if t, err := time.Parse(time.RFC3339, f.LearnedAt); err == nil {
 		return t.UTC().Format("2006-01-02 15:04")
@@ -401,20 +481,28 @@ func formatLearnedDate(f domain.NPCKnowledgeFact) string {
 	return f.LearnedAt
 }
 
-func buildHistoryPrompt(history []domain.Message) string {
+func buildHistoryPromptWithWorld(history []domain.Message, wp *domain.WorldPack) string {
+	actorLabel := "旅人"
+	if wp != nil {
+		actorLabel = wp.ActorFallbackLabel()
+	}
 	var sb strings.Builder
 	sb.WriteString("最近對話紀錄：\n")
 	for _, m := range history {
 		name := m.SenderID
 		if m.SenderType == domain.SenderUser {
 			// Avoid leaking unrevealed character names/titles via sender_name metadata
-			name = "旅人"
+			name = actorLabel
 		} else if m.SenderName != nil && *m.SenderName != "" {
 			name = *m.SenderName
 		}
 		timePrefix := ""
 		if m.SceneSnapshot != nil && m.SceneSnapshot.StarTime != nil {
-			timePrefix = domain.FormatStarTimeShort(*m.SceneSnapshot.StarTime) + " "
+			if wp != nil {
+				timePrefix = wp.FormatStarTimeShort(*m.SceneSnapshot.StarTime) + " "
+			} else {
+				timePrefix = domain.FormatStarTimeShort(*m.SceneSnapshot.StarTime) + " "
+			}
 		}
 		sb.WriteString(fmt.Sprintf("[%s%s/%s]: %s\n", timePrefix, m.SenderType, name, m.Content))
 	}
@@ -505,8 +593,9 @@ func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, u
 }
 
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
-	systemPrompt := BuildSystemPrompt(room, turn, triggerReason)
-	userPrompt := buildHistoryPrompt(history)
+	wp := WorldPackFromContext(ctx)
+	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
+	userPrompt := buildHistoryPromptWithWorld(history, wp)
 
 	payload := map[string]any{
 		"model":  o.model,
@@ -601,12 +690,22 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 	case domain.SenderNarrator:
 		timeLabel := fallbackStr(room.Scene.TimeOfDay, "dusk")
 		if room.Scene.StarTime != nil {
-			timeLabel = domain.FormatStarTimeShort(*room.Scene.StarTime)
+			if wp := WorldPackFromContext(ctx); wp != nil {
+				timeLabel = wp.FormatStarTimeShort(*room.Scene.StarTime)
+			} else {
+				timeLabel = domain.FormatStarTimeShort(*room.Scene.StarTime)
+			}
 		}
-		text = fmt.Sprintf("At %s (%s), a gentle breeze sweeps through %s as the %s air deepens the %s atmosphere.",
+		defaultLoc := "the starting sector"
+		actorNoun := "visitor"
+		if wp := WorldPackFromContext(ctx); wp != nil {
+			defaultLoc = fallbackStr(wp.GenreRules.DefaultScene.Location, defaultLoc)
+			actorNoun = fallbackStr(strings.ToLower(wp.DefaultOriginLabelEN), actorNoun)
+		}
+		text = fmt.Sprintf("At %s (%s), a gentle shift sweeps through %s as the %s air deepens the %s atmosphere.",
 			timeLabel,
 			season,
-			fallbackStr(room.Scene.Location, "the harbor tavern"),
+			fallbackStr(room.Scene.Location, defaultLoc),
 			fallbackStr(room.Scene.Weather, "crisp"),
 			fallbackStr(room.Scene.Atmosphere, "quiet"))
 		if len(turn.PassiveNPCs) > 0 {
@@ -614,7 +713,7 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 			for _, p := range turn.PassiveNPCs {
 				names = append(names, p.Name)
 			}
-			text += fmt.Sprintf(" Nearby, %s pauses briefly, glancing toward the traveler.", strings.Join(names, " and "))
+			text += fmt.Sprintf(" Nearby, %s pauses briefly, glancing toward the %s.", strings.Join(names, " and "), actorNoun)
 		}
 	default:
 		lastLine := ""

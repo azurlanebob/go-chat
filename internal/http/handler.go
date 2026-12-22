@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -313,7 +314,13 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer cleanup()
 
 	// Send initial room scene, active NPC roster (sanitized & causality-filtered), chapter footprints & live LLM status snapshot on connect
-	rc := h.director.GetOrDefaultRoom(roomID)
+	worldID := strings.TrimSpace(r.URL.Query().Get("world_id"))
+	var rc domain.RoomContext
+	if worldID != "" {
+		rc = h.director.GetOrDefaultRoomForWorld(roomID, worldID)
+	} else {
+		rc = h.director.GetOrDefaultRoom(roomID)
+	}
 	sceneCopy := rc.Scene
 	_, initViewerTs := getConnTimeline()
 	if initViewerTs <= 0 {

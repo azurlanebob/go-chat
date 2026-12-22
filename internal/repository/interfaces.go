@@ -85,3 +85,17 @@ type PubSubBroker interface {
 	Publish(ctx context.Context, roomID string, event domain.WSEvent) error
 	Subscribe(ctx context.Context, roomID string) (<-chan domain.WSEvent, func(), error)
 }
+
+// WorldPackRepository persists and queries genre-agnostic WorldPack configurations from TiDB.
+type WorldPackRepository interface {
+	GetWorldPack(ctx context.Context, worldID string) (*domain.WorldPack, error)
+	ListWorldPacks(ctx context.Context) ([]domain.WorldPack, error)
+	UpsertWorldPack(ctx context.Context, wp domain.WorldPack) error
+}
+
+// WorldPackCache caches serialized WorldPack configurations in Redis Sentinel.
+type WorldPackCache interface {
+	GetWorldPack(ctx context.Context, worldID string) (*domain.WorldPack, bool, error)
+	PutWorldPack(ctx context.Context, worldID string, wp domain.WorldPack, ttl time.Duration) error
+	InvalidateWorldPack(ctx context.Context, worldID string) error
+}

@@ -198,16 +198,36 @@ func DeriveVisualSeed(npcID string) int64 {
 }
 
 // BuildDefaultAppearanceSeedPrompt builds a strictly visible-only English core portrait
-// description from race, name visual cues, and appearance_summary—never exposing hidden
-// rpg_class, life_goal, persona_prompt, exact age, or secret identity.
+// description using the legacy default WorldPack when none is explicitly provided.
 func BuildDefaultAppearanceSeedPrompt(npc domain.NPC) string {
+	wp := domain.DefaultMedievalWorldPack()
+	return BuildDefaultAppearanceSeedPromptWithWorld(npc, &wp)
+}
+
+// BuildDefaultAppearanceSeedPromptWithWorld builds a strictly visible-only English core portrait
+// description from WorldPack race mappings, appearance traits, and visual pipeline templates—never
+// exposing hidden rpg_class, life_goal, persona_prompt, exact age, or secret identity.
+func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldPack) string {
 	if strings.TrimSpace(npc.AppearanceSeedPrompt) != "" {
 		return strings.TrimSpace(npc.AppearanceSeedPrompt)
 	}
 
-	raceDesc := mapVisibleRaceToEnglish(npc.Race)
-	combined := npc.Name + " " + npc.AppearanceSummary
+	raceDesc := "humanoid"
+	prefix := "realistic portrait of a"
+	defaultAttire := "practical traveler attire, natural expression"
+	var traitPairs []domain.VisualKeywordPair
+	if wp != nil {
+		raceDesc = wp.RaceVisualPromptEN(npc.Race)
+		if p := strings.TrimSpace(wp.VisualPipeline.PortraitPrefixEN); p != "" {
+			prefix = p
+		}
+		if a := strings.TrimSpace(wp.VisualPipeline.DefaultAttireEN); a != "" {
+			defaultAttire = a
+		}
+		traitPairs = wp.VisualPipeline.AppearanceTraitKeywords
+	}
 
+	combined := npc.Name + " " + npc.AppearanceSummary
 	genderCue := ""
 	switch {
 	case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "老闆娘") || strings.Contains(strings.ToLower(combined), "female") || strings.Contains(strings.ToLower(combined), "woman"):
@@ -223,77 +243,48 @@ func BuildDefaultAppearanceSeedPrompt(npc domain.NPC) string {
 		traits = append(traits, raceDesc)
 	}
 
-	for _, pair := range []struct {
-		kw string
-		en string
-	}{
-		{"銀髮", "silver hair"},
-		{"白髮", "white hair"},
-		{"金髮", "golden blonde hair"},
-		{"黑髮", "dark black hair"},
-		{"紅髮", "crimson hair"},
-		{"綠髮", "emerald hair"},
-		{"栗", "chestnut hair"},
-		{"長髮", "long hair"},
-		{"短髮", "short hair"},
-		{"獨眼", "eyepatch over one eye"},
-		{"傷疤", "visible facial scar"},
-		{"刀疤", "visible cheek scar"},
-		{"鬍", "full beard"},
-		{"草帽", "woven straw hat"},
-		{"斗篷", "hooded cloak"},
-		{"圍裙", "linen apron"},
-		{"粗布", "simple linen tunic"},
-		{"皮甲", "worn leather armor"},
-		{"長袍", "traveling robes"},
-		{"年輕", "youthful appearance"},
-		{"年邁", "weathered elder features"},
-		{"清冷", "calm composed expression"},
-		{"溫暖", "warm welcoming expression"},
-	} {
-		if strings.Contains(combined, pair.kw) {
-			traits = append(traits, pair.en)
+	for _, pair := range traitPairs {
+		if pair.Keyword != "" && strings.Contains(combined, pair.Keyword) {
+			traits = append(traits, pair.English)
 		}
 	}
 
 	if len(traits) == 1 {
-		traits = append(traits, "practical medieval traveler attire, natural expression")
+		traits = append(traits, defaultAttire)
 	}
 
-	return "medieval fantasy portrait of a " + strings.Join(traits, ", ")
+	return prefix + " " + strings.Join(traits, ", ")
 }
 
-func mapVisibleRaceToEnglish(race string) string {
-	switch strings.TrimSpace(race) {
-	case "精靈":
-		return "elf with slender pointed ears"
-	case "半精靈":
-		return "half-elf with softly pointed ears"
-	case "矮人":
-		return "stocky broad-shouldered dwarf"
-	case "獸人":
-		return "muscular orc with subtle lower tusks and olive-bronze skin"
-	case "龍裔":
-		return "dragonborn with fine facial scales and amber slit eyes"
-	case "星詠混血":
-		return "humanoid with subtle stardust shimmer in the eyes and faint brow mark"
-	default:
-		return "human"
-	}
-}
-
-// BuildAvatarVisualPrompt composes the final Workers AI prompt using the immutable
-// core visual seed plus any current visible equipment/appearance delta.
+// BuildAvatarVisualPrompt composes the final portrait generation prompt using the legacy default WorldPack.
 func BuildAvatarVisualPrompt(seedPrompt, appearanceDelta string) string {
+	wp := domain.DefaultMedievalWorldPack()
+	return BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta, &wp)
+}
+
+// BuildAvatarVisualPromptWithWorld composes the final portrait generation prompt using the WorldPack's
+// visual_pipeline base_positive template plus immutable core visual seed and appearance delta.
+func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *domain.WorldPack) string {
+	fallbackSubject := "realistic photograph portrait of a character"
+	basePositive := "realistic photography portrait, natural lighting, upper body portrait, detailed face, no text, no watermark"
+	if wp != nil {
+		if fb := strings.TrimSpace(wp.VisualPipeline.DefaultFallbackSubjectEN); fb != "" {
+			fallbackSubject = fb
+		}
+		if bp := strings.TrimSpace(wp.VisualPipeline.BasePositive); bp != "" {
+			basePositive = bp
+		}
+	}
+
 	base := strings.TrimSpace(seedPrompt)
 	if base == "" {
-		base = "medieval fantasy portrait of a traveler"
+		base = fallbackSubject
 	}
 	parts := []string{base}
 	if delta := strings.TrimSpace(appearanceDelta); delta != "" {
 		parts = append(parts, delta)
 	}
-	parts = append(parts, "medieval fantasy RPG character portrait, painterly oil illustration, upper body portrait, detailed face, warm atmospheric lighting, no text, no watermark")
+	parts = append(parts, basePositive)
 	out := strings.Join(parts, ", ")
 	if len(out) > 1800 {
 		out = out[:1800]
@@ -308,52 +299,67 @@ type AvatarChangeDelta struct {
 	AppearanceDelta string `json:"appearance_delta"` // strictly visible English description
 }
 
-var avatarChangeClues = []string{
+var genericAvatarChangeVerbs = []string{
 	"換上", "換成", "穿上", "脫下", "披上", "拔出", "抽出", "拿起", "改拿", "改用", "手握", "握著",
 	"背著", "背上", "戴上", "摘下", "卸下", "遞給", "交給", "收下", "接過",
-	"長劍", "短劍", "鐵盾", "盾牌", "法杖", "長弓", "戰錘", "盔甲", "鎧甲", "斗篷", "長袍", "圍裙", "帽子", "草帽",
 	"傷疤", "刀疤", "疤痕", "受傷", "流血", "劃傷", "繃帶", "斷臂", "眼罩",
 	"equip", "equipped", "wield", "wielding", "put on", "changed into", "took off",
-	"longsword", "sword", "shield", "staff", "bow", "armor", "cloak", "robe", "scar", "bandage", "eyepatch",
+	"scar", "bandage", "eyepatch",
 }
 
-var routineActionOnlyMarkers = []string{
-	"舉杯", "點頭", "微笑", "笑了笑", "喝茶", "飲酒", "喝酒", "坐下", "嘆氣", "看了一眼",
-	"raised a cup", "nodded", "smiled", "sipped", "sat down",
-}
-
-// ShouldEvaluateAvatarChange applies a zero-cost pre-filter so routine gestures never
-// trigger LLM checks or portrait regeneration.
+// ShouldEvaluateAvatarChange applies a zero-cost pre-filter using generic verbs and WorldPack clues.
 func ShouldEvaluateAvatarChange(roundText string) bool {
+	wp := domain.DefaultMedievalWorldPack()
+	return ShouldEvaluateAvatarChangeWithWorld(roundText, &wp)
+}
+
+func ShouldEvaluateAvatarChangeWithWorld(roundText string, wp *domain.WorldPack) bool {
 	trimmed := strings.TrimSpace(roundText)
 	if trimmed == "" {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	for _, clue := range avatarChangeClues {
+	for _, clue := range genericAvatarChangeVerbs {
 		if strings.Contains(lower, clue) {
 			return true
+		}
+	}
+	if wp != nil {
+		for _, clue := range wp.VisualPipeline.AvatarChangeClues {
+			c := strings.ToLower(strings.TrimSpace(clue))
+			if c != "" && strings.Contains(lower, c) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func BuildAvatarChangePrompts(rc domain.RoomContext, roundText string) (string, string) {
-	systemPrompt := `你是中世紀奇幻 RPG「Storing」的角色外顯造型變化偵測器。
-請閱讀「在場 NPC 名單」與「本輪對話與旁白」，判斷是否有某位「既有 NPC」在本輪發生了**持續性的肉眼可見外觀或裝備變化**（例如：換穿新鎧甲／斗篷、把長劍換成鐵盾、收下並裝備新武器、臉上留下新傷疤或纏上繃帶）。
+	return BuildAvatarChangePromptsWithWorld(rc, roundText, nil)
+}
+
+func BuildAvatarChangePromptsWithWorld(rc domain.RoomContext, roundText string, wp *domain.WorldPack) (string, string) {
+	worldLabel := "此敘事世界"
+	if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
+		worldLabel = fmt.Sprintf("「%s」世界", wp.DisplayName)
+	}
+
+	systemPrompt := fmt.Sprintf(`你是%s的角色外顯造型變化偵測器。
+請閱讀「在場 NPC 名單」與「本輪對話與旁白」，判斷是否有某位「既有 NPC」在本輪發生了**持續性的肉眼可見外觀或裝備變化**（例如：換穿新服飾／裝備、改拿新道具、臉上或身體留下新傷疤或繃帶）。
 
 【嚴格規則】
-1. 日常動作（舉杯、點頭、微笑、倒湯、坐下、擦桌子、揮手）一律不算變化，必須回傳 {"has_change": false}！
+1. 日常動作（舉杯、點頭、微笑、坐下、揮手）一律不算變化，必須回傳 {"has_change": false}！
 2. 不可包含任何肉眼看不出來的資訊（姓名、真實年齡、隱藏職業、秘密能力、內心故事）。
 3. 每輪最多只回報 1 位最明顯的 NPC 變化。
-4. appearance_delta 必須用簡潔英文撰寫肉眼可見特徵（例："holding a sturdy iron kite shield instead of a sword, wearing a dark hooded travel cloak"）。
+4. appearance_delta 必須用簡潔英文撰寫肉眼可見特徵。
 5. 只輸出純 JSON：
 {
   "has_change": false,
   "npc_name": "",
   "trigger_reason": "equipment_changed",
   "appearance_delta": ""
-}`
+}`, worldLabel)
 
 	var ub strings.Builder
 	ub.WriteString("【在場 NPC 名單】\n")
@@ -401,11 +407,15 @@ func ParseAvatarChangeDelta(raw string) (*AvatarChangeDelta, error) {
 
 // DetectAvatarChangeHeuristic provides deterministic fallback when no LLMCompleter is attached.
 func DetectAvatarChangeHeuristic(rc domain.RoomContext, roundText string) *AvatarChangeDelta {
-	if !ShouldEvaluateAvatarChange(roundText) {
+	wp := domain.DefaultMedievalWorldPack()
+	return DetectAvatarChangeHeuristicWithWorld(rc, roundText, &wp)
+}
+
+func DetectAvatarChangeHeuristicWithWorld(rc domain.RoomContext, roundText string, wp *domain.WorldPack) *AvatarChangeDelta {
+	if !ShouldEvaluateAvatarChangeWithWorld(roundText, wp) {
 		return &AvatarChangeDelta{HasChange: false}
 	}
 	lower := strings.ToLower(roundText)
-	// Ignore pure routine actions without actual change verbs
 	hasChangeVerb := false
 	for _, verb := range []string{"換上", "換成", "改拿", "改用", "穿上", "披上", "戴上", "留下", "傷疤", "刀疤", "繃帶", "equip", "switched to", "put on", "scar", "bandage"} {
 		if strings.Contains(lower, verb) {
@@ -433,29 +443,15 @@ func DetectAvatarChangeHeuristic(rc domain.RoomContext, roundText string) *Avata
 
 	reason := domain.AvatarTriggerEquipmentChanged
 	var deltas []string
-	for _, pair := range []struct {
-		kw     string
-		en     string
-		reason string
-	}{
-		{"鐵盾", "carrying a weathered iron shield", domain.AvatarTriggerEquipmentChanged},
-		{"盾牌", "carrying a sturdy shield", domain.AvatarTriggerEquipmentChanged},
-		{"shield", "carrying a sturdy iron shield", domain.AvatarTriggerEquipmentChanged},
-		{"長劍", "holding a steel longsword", domain.AvatarTriggerEquipmentChanged},
-		{"longsword", "holding a steel longsword", domain.AvatarTriggerEquipmentChanged},
-		{"法杖", "holding a carved wooden staff", domain.AvatarTriggerEquipmentChanged},
-		{"斗篷", "wearing a heavy traveling cloak", domain.AvatarTriggerEquipmentChanged},
-		{"cloak", "wearing a heavy traveling cloak", domain.AvatarTriggerEquipmentChanged},
-		{"鎧甲", "wearing steel plate armor", domain.AvatarTriggerEquipmentChanged},
-		{"盔甲", "wearing iron armor", domain.AvatarTriggerEquipmentChanged},
-		{"傷疤", "with a fresh visible facial scar", domain.AvatarTriggerAppearanceChanged},
-		{"刀疤", "with a fresh cheek scar", domain.AvatarTriggerAppearanceChanged},
-		{"繃帶", "with a linen bandage wrapped across the brow", domain.AvatarTriggerAppearanceChanged},
-		{"scar", "with a fresh visible facial scar", domain.AvatarTriggerAppearanceChanged},
-	} {
-		if strings.Contains(lower, pair.kw) {
-			deltas = append(deltas, pair.en)
-			if pair.reason == domain.AvatarTriggerAppearanceChanged {
+	var pairs []domain.VisualKeywordPair
+	if wp != nil {
+		pairs = wp.VisualPipeline.AvatarChangeDeltas
+	}
+	for _, pair := range pairs {
+		kw := strings.ToLower(strings.TrimSpace(pair.Keyword))
+		if kw != "" && strings.Contains(lower, kw) {
+			deltas = append(deltas, pair.English)
+			if pair.Reason == domain.AvatarTriggerAppearanceChanged {
 				reason = domain.AvatarTriggerAppearanceChanged
 			}
 		}
