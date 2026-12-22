@@ -32,13 +32,17 @@ type MemoryMessageRepository struct {
 	roomNPCs      map[string][]domain.NPC
 	npcAvatars    map[string][]domain.NPCAvatar
 	worldPacks    map[string]domain.WorldPack
+	currencies    map[string]domain.Currency
+	wallets       map[string]domain.Wallet
+	itemTemplates map[string]domain.ItemTemplate
+	inventories   map[string]domain.InventoryItem
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
 	zeroST := domain.StarTime{Year: 0, Month: 1, Day: 1, Hour: 0, Minute: 0}
 	now := time.Now().UTC().Format(time.RFC3339)
 	defaultWP := domain.DefaultMedievalWorldPack()
-	return &MemoryMessageRepository{
+	repo := &MemoryMessageRepository{
 		messages:      make(map[string][]domain.Message),
 		translations:  make(map[string]map[string]string),
 		characters:    make(map[string]domain.PlayerCharacterContext),
@@ -51,6 +55,10 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		worldPacks: map[string]domain.WorldPack{
 			defaultWP.ID: defaultWP,
 		},
+		currencies:    make(map[string]domain.Currency),
+		wallets:       make(map[string]domain.Wallet),
+		itemTemplates: make(map[string]domain.ItemTemplate),
+		inventories:   make(map[string]domain.InventoryItem),
 		npcAvatars: map[string][]domain.NPCAvatar{
 			"npc-innkeeper": {
 				{
@@ -80,6 +88,8 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 			},
 		},
 	}
+	repo.seedDefaultMedievalEconomy()
+	return repo
 }
 
 func (r *MemoryMessageRepository) GetWorldPack(_ context.Context, worldID string) (*domain.WorldPack, error) {

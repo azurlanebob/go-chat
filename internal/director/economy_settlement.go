@@ -1,0 +1,719 @@
+package director
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
+)
+
+// AssetExtractRequest carries context needed to resolve an economic or inventory action.
+type AssetExtractRequest struct {
+	Room             domain.RoomContext
+	Speaker          *domain.PlayerCharacterContext
+	WorldPack        *domain.WorldPack
+	Currencies       []domain.Currency
+	PlayerInventory  []domain.InventoryItem
+	SuggestedOp      AssetOpType
+	UserContent      string
+	CanonicalContent string
+}
+
+// AssetActionDetail holds the structured Layer 2 economic/inventory operation passed into Layer 1 ACID validation.
+type AssetActionDetail struct {
+	Op                  AssetOpType `json:"op"`
+	FromOwnerType       string      `json:"from_owner_type"`
+	FromOwnerID         string      `json:"from_owner_id"`
+	ToOwnerType         string      `json:"to_owner_type"`
+	ToOwnerID           string      `json:"to_owner_id"`
+	CurrencyID          string      `json:"currency_id"`
+	AmountBaseUnits     int64       `json:"amount_base_units"`
+	ItemQuery           string      `json:"item_query"`
+	TemplateCode        string      `json:"template_code"`
+	Quantity            int         `json:"quantity"`
+	IsConsume           bool        `json:"is_consume"`
+	TargetStatus        string      `json:"target_status"`
+	PlacementState      string      `json:"placement_state"`
+	PlacementNote       string      `json:"placement_note"`
+	EmotionTag          string      `json:"emotion_tag"`
+	AuthorizationSource string      `json:"authorization_source"`
+}
+
+// AssetActionExtractor extracts structured asset movement parameters from narrative turns.
+type AssetActionExtractor interface {
+	ExtractAssetAction(ctx context.Context, req AssetExtractRequest) (*AssetActionDetail, error)
+}
+
+// DefaultAssetActionExtractor pairs deterministic multi-lingual parsing with optional LLM JSON extraction.
+type DefaultAssetActionExtractor struct {
+	Completer LLMCompleter
+}
+
+var (
+	zhCoinPattern = regexp.MustCompile(`(\d+)\s*(金幣|金币|銀幣|银币|銅幣|铜币|銅板|铜板)`)
+	enCoinPattern = regexp.MustCompile(`(?i)(\d+)\s*(gold\s+coins?|silver\s+coins?|copper\s+coins?|gold|silver|copper)`)
+	qtyPattern    = regexp.MustCompile(`(\d+)\s*(個|块|塊|把|瓶|杯|份|件|bar|bars|mug|mugs|bowl|bowls)?`)
+)
+
+func (e *DefaultAssetActionExtractor) ExtractAssetAction(ctx context.Context, req AssetExtractRequest) (*AssetActionDetail, error) {
+	det := parseAssetActionDeterministic(req)
+	if det != nil && (det.AmountBaseUnits > 0 || det.ItemQuery != "" || det.TemplateCode != "" || det.FromOwnerType == domain.OwnerTypeNPC) {
+		return det, nil
+	}
+	if e != nil && e.Completer != nil {
+		if llmDet, err := e.extractWithLLM(ctx, req); err == nil && llmDet != nil {
+			return llmDet, nil
+		}
+	}
+	return det, nil
+}
+
+func (e *DefaultAssetActionExtractor) extractWithLLM(ctx context.Context, req AssetExtractRequest) (*AssetActionDetail, error) {
+	var sb strings.Builder
+	sb.WriteString("You are a strict JSON extractor for an RPG economic ledger.\n")
+	sb.WriteString("Extract ONLY what the player is attempting in this turn. NEVER expose or invent balances.\n")
+	sb.WriteString("Allowed op: \"transfer_currency\" | \"give_item\" | \"drop_item\" | \"use_item\" | \"pick_up_item\" | \"none\".\n")
+	if req.Speaker != nil {
+		sb.WriteString(fmt.Sprintf("Current player character_id=%q.\n", req.Speaker.ID))
+	}
+	if len(req.Currencies) > 0 {
+		c := req.Currencies[0]
+		sb.WriteString(fmt.Sprintf("Default currency_id=%q, denominations: ", c.ID))
+		for _, d := range c.Denominations {
+			sb.WriteString(fmt.Sprintf("%s=%d ", d.Key, d.Multiplier))
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("Present NPCs:\n")
+	for _, npc := range req.Room.ActiveNPCs() {
+		sb.WriteString(fmt.Sprintf("- id=%q name=%q\n", npc.ID, npc.Name))
+	}
+	if len(req.PlayerInventory) > 0 {
+		sb.WriteString("Player carried items:\n")
+		for _, it := range req.PlayerInventory {
+			sb.WriteString(fmt.Sprintf("- code=%q name=%q qty=%d\n", it.TemplateCode, it.CanonicalName, it.Quantity))
+		}
+	}
+	sb.WriteString("Output JSON ONLY:\n")
+	sb.WriteString(`{"op":"transfer_currency","from_owner_type":"character","from_owner_id":"char-id","to_owner_type":"npc","to_owner_id":"npc-id","currency_id":"orion_standard","amount_base_units":10,"item_query":"","template_code":"","quantity":1,"is_consume":false,"placement_state":"","placement_note":"","emotion_tag":""}`)
+
+	userPrompt := fmt.Sprintf("Player input: %s\nCanonical English: %s", req.UserContent, req.CanonicalContent)
+	raw, err := e.Completer.Complete(ctx, sb.String(), userPrompt)
+	if err != nil {
+		return nil, err
+	}
+	cleaned := extractJSONObject(raw)
+	if cleaned == "" {
+		return nil, fmt.Errorf("empty asset extraction json")
+	}
+	var detail AssetActionDetail
+	if err := json.Unmarshal([]byte(cleaned), &detail); err != nil {
+		return nil, err
+	}
+	if !detail.Op.IsValid() {
+		detail.Op = req.SuggestedOp
+	}
+	detail.AuthorizationSource = repository.AuthSourcePlayerSelf
+	if detail.Quantity <= 0 {
+		detail.Quantity = 1
+	}
+	return &detail, nil
+}
+
+func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
+	combined := strings.TrimSpace(req.UserContent + " " + req.CanonicalContent)
+	lower := strings.ToLower(combined)
+
+	charID := ""
+	if req.Speaker != nil {
+		charID = req.Speaker.ID
+	}
+
+	defaultCurrencyID := ""
+	var activeCurrency *domain.Currency
+	for i := range req.Currencies {
+		if req.Currencies[i].IsDefault || activeCurrency == nil {
+			activeCurrency = &req.Currencies[i]
+			defaultCurrencyID = req.Currencies[i].ID
+		}
+	}
+	if defaultCurrencyID == "" && req.WorldPack != nil && req.WorldPack.StartingCharacterPolicy.DefaultCurrencyID != "" {
+		defaultCurrencyID = req.WorldPack.StartingCharacterPolicy.DefaultCurrencyID
+	}
+
+	targetNPC := resolveTargetNPCForAsset(req.Room.ActiveNPCs(), req.UserContent, req.CanonicalContent, req.WorldPack)
+	targetNPCID := "npc-innkeeper"
+	if targetNPC != nil {
+		targetNPCID = targetNPC.ID
+	} else if active := req.Room.ActiveNPCs(); len(active) > 0 {
+		targetNPCID = active[0].ID
+	}
+
+	emotion := extractAssetEmotionTag(combined)
+
+	// 1. Detect unauthorized NPC-to-player forced debit / theft attempts
+	if isAttemptToTakeFromNPC(lower, targetNPC) {
+		amount := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency)
+		if amount <= 0 {
+			amount = 100
+		}
+		return &AssetActionDetail{
+			Op:                  AssetOpTransferCurrency,
+			FromOwnerType:       domain.OwnerTypeNPC,
+			FromOwnerID:         targetNPCID,
+			ToOwnerType:         domain.OwnerTypeCharacter,
+			ToOwnerID:           charID,
+			CurrencyID:          defaultCurrencyID,
+			AmountBaseUnits:     amount,
+			Quantity:            1,
+			EmotionTag:          emotion,
+			AuthorizationSource: repository.AuthSourcePlayerSelf,
+		}
+	}
+
+	// 2. Check if gold_bar or a specific carried/scene item is mentioned
+	isGoldBar := strings.Contains(lower, "金塊") || strings.Contains(lower, "金块") ||
+		strings.Contains(lower, "gold bar") || strings.Contains(lower, "gold_bar")
+	op := req.SuggestedOp
+	if op == "" || op == AssetOpNone {
+		op = inferAssetOpHeuristic(req.UserContent, req.CanonicalContent)
+	}
+
+	// 3. Currency transfer detection (when not paying with gold_bar entity)
+	amount := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency)
+	if !isGoldBar && amount > 0 && (op == AssetOpTransferCurrency || op == AssetOpNone || op == AssetOpGiveItem) {
+		return &AssetActionDetail{
+			Op:                  AssetOpTransferCurrency,
+			FromOwnerType:       domain.OwnerTypeCharacter,
+			FromOwnerID:         charID,
+			ToOwnerType:         domain.OwnerTypeNPC,
+			ToOwnerID:           targetNPCID,
+			CurrencyID:          defaultCurrencyID,
+			AmountBaseUnits:     amount,
+			Quantity:            1,
+			EmotionTag:          emotion,
+			AuthorizationSource: repository.AuthSourcePlayerSelf,
+		}
+	}
+
+	// 4. Item operation resolution (gold_bar, carried inventory, or keyword match)
+	tplCode := ""
+	itemQuery := ""
+	if isGoldBar {
+		tplCode = "gold_bar"
+		itemQuery = "gold_bar"
+		if op == AssetOpTransferCurrency || op == AssetOpNone {
+			op = AssetOpGiveItem
+		}
+	} else {
+		for _, inv := range req.PlayerInventory {
+			if inv.TemplateCode != "" && strings.Contains(lower, strings.ToLower(inv.TemplateCode)) {
+				tplCode = inv.TemplateCode
+				itemQuery = inv.CanonicalName
+				break
+			}
+			if inv.CanonicalName != "" && strings.Contains(lower, strings.ToLower(inv.CanonicalName)) {
+				tplCode = inv.TemplateCode
+				itemQuery = inv.CanonicalName
+				break
+			}
+			if inv.OriginalName != "" && strings.Contains(lower, strings.ToLower(inv.OriginalName)) {
+				tplCode = inv.TemplateCode
+				itemQuery = inv.OriginalName
+				break
+			}
+			for _, tr := range inv.Translations {
+				if tr != "" && strings.Contains(lower, strings.ToLower(tr)) {
+					tplCode = inv.TemplateCode
+					itemQuery = tr
+					break
+				}
+			}
+			if itemQuery != "" {
+				break
+			}
+		}
+	}
+
+	if itemQuery == "" {
+		itemQuery = guessCommonItemQuery(lower)
+	}
+
+	qty := parseLeadingQuantity(combined)
+	if op == AssetOpNone {
+		return nil
+	}
+
+	locID := strings.TrimSpace(req.Room.Scene.Location)
+	if locID == "" {
+		locID = req.Room.RoomID
+	}
+
+	detail := &AssetActionDetail{
+		Op:                  op,
+		FromOwnerType:       domain.OwnerTypeCharacter,
+		FromOwnerID:         charID,
+		ToOwnerType:         domain.OwnerTypeNPC,
+		ToOwnerID:           targetNPCID,
+		CurrencyID:          defaultCurrencyID,
+		ItemQuery:           itemQuery,
+		TemplateCode:        tplCode,
+		Quantity:            qty,
+		EmotionTag:          emotion,
+		AuthorizationSource: repository.AuthSourcePlayerSelf,
+	}
+
+	switch op {
+	case AssetOpDropItem:
+		detail.ToOwnerType = domain.OwnerTypeLocation
+		detail.ToOwnerID = locID
+		if strings.Contains(lower, "藏") || strings.Contains(lower, "hide") || strings.Contains(lower, "hidden") {
+			detail.PlacementState = domain.PlacementHidden
+		} else if strings.Contains(lower, "桌") || strings.Contains(lower, "吧台") || strings.Contains(lower, "table") || strings.Contains(lower, "counter") {
+			detail.PlacementState = domain.PlacementOnSurface
+		} else {
+			detail.PlacementState = domain.PlacementOnGround
+		}
+	case AssetOpPickUpItem:
+		detail.FromOwnerType = domain.OwnerTypeLocation
+		detail.FromOwnerID = locID
+		detail.ToOwnerType = domain.OwnerTypeCharacter
+		detail.ToOwnerID = charID
+	case AssetOpUseItem:
+		detail.ToOwnerType = domain.OwnerTypeCharacter
+		detail.ToOwnerID = charID
+		if strings.Contains(lower, "裝備") || strings.Contains(lower, "equip") || strings.Contains(lower, "wield") || strings.Contains(lower, "穿上") || strings.Contains(lower, "披上") {
+			detail.IsConsume = false
+			detail.TargetStatus = domain.ItemStatusEquipped
+		} else {
+			detail.IsConsume = true
+		}
+	}
+
+	return detail
+}
+
+func inferAssetOpHeuristic(userContent, canonicalContent string) AssetOpType {
+	lower := strings.ToLower(userContent + " " + canonicalContent)
+	switch {
+	case strings.Contains(lower, "丟掉") || strings.Contains(lower, "扔掉") || strings.Contains(lower, "藏起") ||
+		strings.Contains(lower, "放下") || strings.Contains(lower, "drop ") || strings.Contains(lower, "hide "):
+		return AssetOpDropItem
+	case strings.Contains(lower, "撿起") || strings.Contains(lower, "拾起") || strings.Contains(lower, "pick up"):
+		return AssetOpPickUpItem
+	case strings.Contains(lower, "喝") || strings.Contains(lower, "吃") || strings.Contains(lower, "使用") ||
+		strings.Contains(lower, "裝備") || strings.Contains(lower, "consume") || strings.Contains(lower, "drink ") ||
+		strings.Contains(lower, "eat ") || strings.Contains(lower, "use ") || strings.Contains(lower, "equip "):
+		return AssetOpUseItem
+	case strings.Contains(lower, "送給") || strings.Contains(lower, "遞給") || strings.Contains(lower, "交給") ||
+		strings.Contains(lower, "give ") || strings.Contains(lower, "hand ") ||
+		strings.Contains(lower, "金塊") || strings.Contains(lower, "gold bar"):
+		return AssetOpGiveItem
+	case strings.Contains(lower, "付") || strings.Contains(lower, "買") || strings.Contains(lower, "銅幣") ||
+		strings.Contains(lower, "銀幣") || strings.Contains(lower, "金幣") || strings.Contains(lower, "pay ") ||
+		strings.Contains(lower, "buy ") || strings.Contains(lower, "copper") || strings.Contains(lower, "silver") ||
+		strings.Contains(lower, "gold"):
+		return AssetOpTransferCurrency
+	default:
+		return AssetOpNone
+	}
+}
+
+func isAttemptToTakeFromNPC(lower string, targetNPC *domain.NPC) bool {
+	markers := []string{
+		"從npc", "從老闆娘", "從艾琳", "從雷恩", "轉帳給我", "轉給我", "轉我",
+		"給我錢", "交出錢包", "拿走他的", "拿走她的", "偷走", "搶走",
+		"from npc", "from her wallet", "from his wallet", "give me 100", "give me 999",
+		"transfer to me from", "deduct from", "steal from",
+	}
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	if targetNPC != nil {
+		shortName := strings.ToLower(strings.TrimSpace(targetNPC.Name))
+		if idx := strings.Index(shortName, "・"); idx >= 0 {
+			shortName = strings.TrimSpace(shortName[idx+len("・"):])
+		}
+		if shortName != "" && (strings.Contains(lower, shortName+"給我") || strings.Contains(lower, shortName+"轉我") || strings.Contains(lower, "從"+shortName)) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCurrencyBaseUnits(userContent, canonicalContent string, cur *domain.Currency) int64 {
+	goldMult, silverMult, copperMult := int64(10000), int64(100), int64(1)
+	if cur != nil {
+		for _, d := range cur.Denominations {
+			switch strings.ToLower(d.Key) {
+			case "gold":
+				if d.Multiplier > 0 {
+					goldMult = d.Multiplier
+				}
+			case "silver":
+				if d.Multiplier > 0 {
+					silverMult = d.Multiplier
+				}
+			case "copper":
+				if d.Multiplier > 0 {
+					copperMult = d.Multiplier
+				}
+			}
+		}
+	}
+
+	var total int64
+	matched := false
+	for _, text := range []string{userContent, canonicalContent} {
+		for _, m := range zhCoinPattern.FindAllStringSubmatch(text, -1) {
+			val, err := strconv.ParseInt(m[1], 10, 64)
+			if err != nil || val <= 0 {
+				continue
+			}
+			matched = true
+			switch m[2] {
+			case "金幣", "金币":
+				total += val * goldMult
+			case "銀幣", "银币":
+				total += val * silverMult
+			default:
+				total += val * copperMult
+			}
+		}
+		if matched {
+			return total
+		}
+		for _, m := range enCoinPattern.FindAllStringSubmatch(text, -1) {
+			val, err := strconv.ParseInt(m[1], 10, 64)
+			if err != nil || val <= 0 {
+				continue
+			}
+			matched = true
+			unit := strings.ToLower(m[2])
+			switch {
+			case strings.Contains(unit, "gold"):
+				total += val * goldMult
+			case strings.Contains(unit, "silver"):
+				total += val * silverMult
+			default:
+				total += val * copperMult
+			}
+		}
+		if matched {
+			return total
+		}
+	}
+	return 0
+}
+
+func parseLeadingQuantity(text string) int {
+	for _, m := range qtyPattern.FindAllStringSubmatch(text, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 1000 {
+			return n
+		}
+	}
+	return 1
+}
+
+func guessCommonItemQuery(lower string) string {
+	candidates := []string{
+		"木製旅杖", "wooden staff", "traveling staff",
+		"麻布行囊", "linen satchel",
+		"防風銅提燈", "brass lantern",
+		"略微生鏽的鐵錘", "iron hammer",
+		"刻有聖徽的舊斗篷", "emblem cloak",
+		"舊草藥皮囊", "herb pouch",
+		"長劍", "sword", "麥酒", "ale", "熱湯", "stew",
+	}
+	for _, c := range candidates {
+		if strings.Contains(lower, c) {
+			return c
+		}
+	}
+	return ""
+}
+
+func extractAssetEmotionTag(text string) string {
+	lower := strings.ToLower(text)
+	pairs := []struct {
+		kw  string
+		tag string
+	}{
+		{"不捨", "reluctantly"},
+		{"肉痛", "wincing at the cost"},
+		{"reluctant", "reluctantly"},
+		{"爽快", "generously"},
+		{"大方", "generously"},
+		{"generous", "generously"},
+		{"急切", "urgently"},
+		{"謹慎", "cautiously"},
+		{"憤怒", "angrily"},
+	}
+	for _, p := range pairs {
+		if strings.Contains(lower, p.kw) {
+			return p.tag
+		}
+	}
+	return ""
+}
+
+func resolveTargetNPCForAsset(npcs []domain.NPC, userContent, canonicalContent string, wp *domain.WorldPack) *domain.NPC {
+	pack := resolveWorldPackPtr(wp)
+	for i := range npcs {
+		if isNPCAddressedInMessageWithWorld(npcs[i], userContent, &pack) ||
+			(canonicalContent != "" && isNPCAddressedInMessageWithWorld(npcs[i], canonicalContent, &pack)) {
+			return &npcs[i]
+		}
+	}
+	return nil
+}
+
+// BuildCharacterAssetsPayload constructs a read-only wallet & inventory snapshot for a player character.
+func BuildCharacterAssetsPayload(
+	ctx context.Context,
+	eco repository.EconomyRepository,
+	worldID string,
+	characterID string,
+) (*domain.CharacterAssetsPayload, error) {
+	if eco == nil || characterID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	currencies, err := eco.ListCurrencies(ctx, worldID)
+	if err != nil {
+		return nil, err
+	}
+	curByID := make(map[string]domain.Currency, len(currencies))
+	for _, c := range currencies {
+		curByID[c.ID] = c
+	}
+
+	wallets, err := eco.ListWallets(ctx, worldID, domain.OwnerTypeCharacter, characterID)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]domain.WalletView, 0, len(wallets))
+	for _, w := range wallets {
+		cur, ok := curByID[w.CurrencyID]
+		wv := domain.WalletView{
+			ID:                   w.ID,
+			WorldID:              w.WorldID,
+			CurrencyID:           w.CurrencyID,
+			CurrencyCode:         w.CurrencyID,
+			CurrencyName:         w.CurrencyID,
+			Balance:              w.Balance,
+			UpdatedStarTimestamp: w.UpdatedStarTimestamp,
+		}
+		if ok {
+			wv.CurrencyCode = cur.Code
+			wv.CurrencyName = cur.Name
+			wv.CurrencyTranslations = cur.Translations
+			wv.Denominations = cur.Denominations
+			wv.Breakdown = cur.BreakdownBalance(w.Balance)
+		}
+		views = append(views, wv)
+	}
+
+	inventories, err := eco.ListInventories(ctx, worldID, domain.OwnerTypeCharacter, characterID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &domain.CharacterAssetsPayload{
+		CharacterID: characterID,
+		WorldID:     worldID,
+		Currencies:  currencies,
+		Wallets:     views,
+		Inventories: inventories,
+	}, nil
+}
+
+func settleAssetActionWithLayer1(
+	ctx context.Context,
+	eco repository.EconomyRepository,
+	extractor AssetActionExtractor,
+	plan ChoreographyPlan,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+	userContent, canonicalContent string,
+) (settled bool, failed bool, deflected bool, factNote string) {
+	if eco == nil || speaker == nil || speaker.ID == "" {
+		return false, false, false, ""
+	}
+	pack := resolveWorldPackPtr(wp)
+	worldID := pack.ID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+
+	currencies, _ := eco.ListCurrencies(ctx, worldID)
+	if len(currencies) > 0 && pack.StartingCharacterPolicy.DefaultCurrencyID != "" {
+		_, _ = eco.EnsureWallet(
+			ctx,
+			worldID,
+			domain.OwnerTypeCharacter,
+			speaker.ID,
+			pack.StartingCharacterPolicy.DefaultCurrencyID,
+			pack.StartingCharacterPolicy.DefaultStartingBalance,
+			rc.Scene.StarTimestamp,
+		)
+	}
+	playerInv, _ := eco.ListInventories(ctx, worldID, domain.OwnerTypeCharacter, speaker.ID)
+
+	if extractor == nil {
+		extractor = &DefaultAssetActionExtractor{}
+	}
+	detail, err := extractor.ExtractAssetAction(ctx, AssetExtractRequest{
+		Room:             rc,
+		Speaker:          speaker,
+		WorldPack:        &pack,
+		Currencies:       currencies,
+		PlayerInventory:  playerInv,
+		SuggestedOp:      plan.AssetOp,
+		UserContent:      userContent,
+		CanonicalContent: canonicalContent,
+	})
+	if err != nil || detail == nil || detail.Op == AssetOpNone {
+		return false, false, false,
+			"Player referenced an economic or item action without a concrete ledger target; respond naturally in-world without fabricating coin amounts or item mutations."
+	}
+
+	// Strict ownership check against Prompt Injection / unauthorized NPC debit
+	if detail.AuthorizationSource == "" {
+		detail.AuthorizationSource = repository.AuthSourcePlayerSelf
+	}
+	if detail.AuthorizationSource == repository.AuthSourcePlayerSelf {
+		switch detail.Op {
+		case AssetOpTransferCurrency, AssetOpGiveItem, AssetOpDropItem, AssetOpUseItem:
+			if detail.FromOwnerType != domain.OwnerTypeCharacter || detail.FromOwnerID != speaker.ID {
+				return false, false, true,
+					"Unauthorized attempt to spend or transfer assets belonging to another actor (NPC wallet/inventory protection); firmly deflect in-world without altering any wallet or inventory."
+			}
+		case AssetOpPickUpItem:
+			if detail.FromOwnerType != domain.OwnerTypeLocation {
+				return false, false, true,
+					"Unauthorized attempt to take an item directly from another actor; deflect in-world without mutating inventories."
+			}
+		}
+	}
+
+	starTs := rc.Scene.StarTimestamp
+	emotionSuffix := ""
+	if strings.TrimSpace(detail.EmotionTag) != "" {
+		emotionSuffix = fmt.Sprintf(" (player demeanor/emotion: %s)", strings.TrimSpace(detail.EmotionTag))
+	}
+
+	switch detail.Op {
+	case AssetOpTransferCurrency:
+		if len(currencies) == 0 || detail.CurrencyID == "" {
+			return false, true, false,
+				"This world uses no coined currency system; narrate the impossibility of paying with coins naturally."
+		}
+		if detail.AmountBaseUnits <= 0 {
+			return false, false, false,
+				"No exact coin amount was settled; let the NPC quote a fair price (e.g., 10 copper for a hot meal) or respond in character without inventing balances."
+		}
+		res, txErr := eco.TransferCurrencyACID(ctx, repository.CurrencyTransferRequest{
+			WorldID:             worldID,
+			FromOwnerType:       detail.FromOwnerType,
+			FromOwnerID:         detail.FromOwnerID,
+			ToOwnerType:         detail.ToOwnerType,
+			ToOwnerID:           detail.ToOwnerID,
+			CurrencyID:          detail.CurrencyID,
+			AmountBaseUnits:     detail.AmountBaseUnits,
+			StarTimestamp:       starTs,
+			AuthorizationSource: detail.AuthorizationSource,
+		})
+		if txErr != nil {
+			var fundsErr *repository.InsufficientFundsError
+			if errors.As(txErr, &fundsErr) {
+				return false, true, false, fmt.Sprintf(
+					"Layer 1 ACID Check Failed (Insufficient Funds): Player tried to spend %d base units (%s), but only holds %d base units. Do NOT complete the purchase or invent coins; write an immersive failure narration (e.g. searching pockets only to come up short) and let present NPCs react naturally.%s",
+					fundsErr.Required, fundsErr.CurrencyID, fundsErr.Available, emotionSuffix,
+				)
+			}
+			if errors.Is(txErr, repository.ErrUnauthorizedAssetOp) {
+				return false, false, true,
+					"Unauthorized wallet transfer blocked by Layer 1 ownership guard; deflect in-world without altering balances."
+			}
+			return false, true, false,
+				"Currency transaction could not be completed; narrate the failed attempt naturally without system error jargon."
+		}
+		return true, false, false, fmt.Sprintf(
+			"Layer 1 ACID Ledger Confirmed: Player atomically transferred %d base units (%s) to %s (remaining balance: %d base units)%s. Narrate this settled payment and the NPC's natural reaction.",
+			res.AmountBaseUnits, res.CurrencyID, detail.ToOwnerID, res.FromBalanceAfter, emotionSuffix,
+		)
+
+	case AssetOpGiveItem, AssetOpDropItem, AssetOpPickUpItem:
+		res, txErr := eco.TransferItemACID(ctx, repository.ItemTransferRequest{
+			WorldID:             worldID,
+			FromOwnerType:       detail.FromOwnerType,
+			FromOwnerID:         detail.FromOwnerID,
+			ToOwnerType:         detail.ToOwnerType,
+			ToOwnerID:           detail.ToOwnerID,
+			TemplateCode:        detail.TemplateCode,
+			ItemQuery:           detail.ItemQuery,
+			Quantity:            detail.Quantity,
+			PlacementState:      detail.PlacementState,
+			PlacementNote:       detail.PlacementNote,
+			StarTimestamp:       starTs,
+			AuthorizationSource: detail.AuthorizationSource,
+		})
+		if txErr != nil {
+			var itemErr *repository.InsufficientItemError
+			if errors.As(txErr, &itemErr) {
+				return false, true, false, fmt.Sprintf(
+					"Layer 1 ACID Check Failed (Missing/Insufficient Item): Player does not possess %d x %q (available: %d). Do NOT fabricate the item; generate an immersive failure narration (empty satchel / cannot find item) and let NPCs react naturally.%s",
+					itemErr.Required, itemErr.ItemQuery, itemErr.Available, emotionSuffix,
+				)
+			}
+			return false, true, false,
+				"Item transfer could not be completed; narrate the failed attempt naturally without system error jargon."
+		}
+		return true, false, false, fmt.Sprintf(
+			"Layer 1 ACID Ledger Confirmed: %d x %s transferred from %s:%s to %s:%s%s. Narrate the physical handover/placement and natural NPC reaction.",
+			res.Quantity, res.Item.CanonicalName, detail.FromOwnerType, detail.FromOwnerID, detail.ToOwnerType, detail.ToOwnerID, emotionSuffix,
+		)
+
+	case AssetOpUseItem:
+		res, txErr := eco.ConsumeOrUseItemACID(ctx, repository.ItemUseRequest{
+			WorldID:       worldID,
+			OwnerType:     domain.OwnerTypeCharacter,
+			OwnerID:       speaker.ID,
+			TemplateCode:  detail.TemplateCode,
+			ItemQuery:     detail.ItemQuery,
+			Quantity:      detail.Quantity,
+			Consume:       detail.IsConsume,
+			TargetStatus:  detail.TargetStatus,
+			StarTimestamp: starTs,
+		})
+		if txErr != nil {
+			var itemErr *repository.InsufficientItemError
+			if errors.As(txErr, &itemErr) {
+				return false, true, false, fmt.Sprintf(
+					"Layer 1 ACID Check Failed (Missing Item to Use): Player does not possess %q. Do NOT invent the item; narrate reaching into an empty pouch instead.%s",
+					itemErr.ItemQuery, emotionSuffix,
+				)
+			}
+			return false, true, false,
+				"Item usage could not be completed; narrate naturally without system error jargon."
+		}
+		return true, false, false, fmt.Sprintf(
+			"Layer 1 ACID Ledger Confirmed: Used %s (consumed=%v, remaining=%d, status=%s)%s. Narrate the action naturally.",
+			res.Item.CanonicalName, res.Consumed, res.RemainingQuantity, res.Item.ItemStatus, emotionSuffix,
+		)
+	}
+
+	return false, false, false, ""
+}
