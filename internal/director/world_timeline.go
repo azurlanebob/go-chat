@@ -810,12 +810,11 @@ func (d *SceneDirector) processLocationVisualJob(job avatarJob) {
 	}
 
 	d.mu.Lock()
-	if rc, ok := d.rooms[job.RoomID]; ok {
+	d.updateRoomSessionsLocked(job.RoomID, func(rc *domain.RoomContext) {
 		if rc.Scene.LocationID == job.Location.ID || LocationsMatch(rc.Scene.Location, job.Location.Name) {
 			rc.Scene.LocationVisualURL = publicURL
-			d.rooms[job.RoomID] = rc
 		}
-	}
+	})
 	d.mu.Unlock()
 
 	publicRec := record

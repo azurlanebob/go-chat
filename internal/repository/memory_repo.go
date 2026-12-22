@@ -714,7 +714,11 @@ func (r *MemoryMessageRepository) GetMessagesByIDs(_ context.Context, messageIDs
 	return out, nil
 }
 
-func (r *MemoryMessageRepository) FetchCursorPage(_ context.Context, roomID string, beforeID string, limit int) ([]domain.Message, error) {
+func (r *MemoryMessageRepository) FetchCursorPage(ctx context.Context, roomID string, beforeID string, limit int) ([]domain.Message, error) {
+	return r.FetchCursorPageForCharacter(ctx, roomID, "", beforeID, limit, 0)
+}
+
+func (r *MemoryMessageRepository) FetchCursorPageForCharacter(_ context.Context, roomID, characterID, beforeID string, limit int, maxStarTimestamp int64) ([]domain.Message, error) {
 	r.mu.RLock()
 	list := append([]domain.Message(nil), r.messages[roomID]...)
 	r.mu.RUnlock()
@@ -723,8 +727,21 @@ func (r *MemoryMessageRepository) FetchCursorPage(_ context.Context, roomID stri
 		return list[i].ID > list[j].ID
 	})
 
+	cid := strings.TrimSpace(characterID)
 	filtered := make([]domain.Message, 0, limit+1)
 	for _, msg := range list {
+		if cid != "" && msg.CharacterID != cid {
+			continue
+		}
+		if maxStarTimestamp > 0 {
+			msgTs := msg.StarTimestamp
+			if msgTs == 0 && msg.SceneSnapshot != nil {
+				msgTs = msg.SceneSnapshot.StarTimestamp
+			}
+			if msgTs > 0 && msgTs > maxStarTimestamp {
+				continue
+			}
+		}
 		if beforeID != "" && msg.ID >= beforeID {
 			continue
 		}

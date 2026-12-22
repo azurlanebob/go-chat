@@ -548,15 +548,51 @@ func (d *SceneDirector) InvalidateWorldPackCache(ctx context.Context, worldID st
 	}
 }
 
+func roomSessionKey(roomID, characterID string) string {
+	cid := strings.TrimSpace(characterID)
+	if cid == "" {
+		return roomID
+	}
+	return roomID + "::" + cid
+}
+
+func (d *SceneDirector) updateRoomSessionsLocked(roomID string, fn func(*domain.RoomContext)) {
+	prefix := roomID + "::"
+	for k, rc := range d.rooms {
+		if k == roomID || strings.HasPrefix(k, prefix) {
+			fn(&rc)
+			d.rooms[k] = rc
+			if d.roomStateCache != nil {
+				_ = d.roomStateCache.PutRoomState(context.Background(), k, rc.Clone(), 6*time.Hour)
+			}
+		}
+	}
+}
+
 // GetOrDefaultRoom returns the active scene (loading Redis/TiDB state if available) and NPC roster for a room.
 func (d *SceneDirector) GetOrDefaultRoom(roomID string) domain.RoomContext {
-	return d.GetOrDefaultRoomForWorld(roomID, "")
+	return d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", "")
 }
 
 // GetOrDefaultRoomForWorld loads or initializes a room bound to a specific world_id (without hardcoded genre defaults).
 func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.RoomContext {
+	return d.GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, "")
+}
+
+// GetOrDefaultRoomForWorldAndCharacter loads or initializes an isolated (room_id, character_id) scene session.
+func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, characterID string) domain.RoomContext {
+	charID := strings.TrimSpace(characterID)
+	stateKey := roomSessionKey(roomID, charID)
+
 	d.mu.RLock()
-	rc, ok := d.rooms[roomID]
+	rc, ok := d.rooms[stateKey]
+	var baseMem *domain.RoomContext
+	if !ok && charID != "" {
+		if base, baseOk := d.rooms[roomID]; baseOk {
+			copied := base.Clone()
+			baseMem = &copied
+		}
+	}
 	d.mu.RUnlock()
 	if ok {
 		return rc.Clone()
@@ -564,22 +600,59 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 
 	if d.roomStateCache != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		cached, hit, err := d.roomStateCache.GetRoomState(ctx, roomID)
+		cached, hit, err := d.roomStateCache.GetRoomState(ctx, stateKey)
 		cancel()
 		if err == nil && hit && cached != nil {
 			cloned := cached.Clone()
+			if cloned.CharacterID == "" {
+				cloned.CharacterID = charID
+			}
 			if cloned.WorldID == "" {
 				cloned.WorldID = fallbackStr(cloned.Scene.WorldID, domain.DefaultWorldID)
 			}
 			d.mu.Lock()
-			d.rooms[roomID] = cloned.Clone()
+			d.rooms[stateKey] = cloned.Clone()
 			d.mu.Unlock()
 			return cloned
 		}
 	}
 
+	var charCtx *domain.PlayerCharacterContext
+	if charID != "" && d.knowledgeRepo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		loadedChar, err := d.knowledgeRepo.GetCharacterVisibility(ctx, charID)
+		cancel()
+		if err == nil && loadedChar != nil {
+			charCtx = loadedChar
+		}
+	}
+
+	if baseMem != nil {
+		baseMem.CharacterID = charID
+		if charCtx != nil && charCtx.CurrentStarTime != nil {
+			wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
+			cal := calendarForSceneWithWorld(baseMem.Scene, wp)
+			domain.SyncSceneCalendar(&baseMem.Scene, *charCtx.CurrentStarTime, cal)
+		}
+		if d.timelineRepo != nil {
+			wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			d.hydrateSceneTimelineForViewer(ctx, baseMem, baseMem.Scene.StarTimestamp, domain.DefaultLocale, wp)
+			cancel()
+		}
+		d.mu.Lock()
+		d.rooms[stateKey] = baseMem.Clone()
+		d.mu.Unlock()
+		if d.roomStateCache != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			_ = d.roomStateCache.PutRoomState(ctx, stateKey, baseMem.Clone(), 6*time.Hour)
+			cancel()
+		}
+		return baseMem.Clone()
+	}
+
 	var dbScene *domain.SceneSnapshot
-	if d.knowledgeRepo != nil {
+	if charID == "" && d.knowledgeRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		loaded, err := d.knowledgeRepo.GetRoomScene(ctx, roomID)
 		cancel()
@@ -589,6 +662,9 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 	}
 
 	resolvedWorldID := strings.TrimSpace(worldID)
+	if resolvedWorldID == "" && charCtx != nil && strings.TrimSpace(charCtx.WorldID) != "" {
+		resolvedWorldID = strings.TrimSpace(charCtx.WorldID)
+	}
 	if resolvedWorldID == "" && dbScene != nil && strings.TrimSpace(dbScene.WorldID) != "" {
 		resolvedWorldID = strings.TrimSpace(dbScene.WorldID)
 	}
@@ -607,7 +683,11 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 		RegionID:   baseline.RegionID,
 		RegionName: baseline.RegionName,
 	}
-	domain.SyncSceneCalendar(&snap, wp.DefaultStartTime(), baseline.Calendar)
+	startTime := wp.DefaultStartTime()
+	if charCtx != nil && charCtx.CurrentStarTime != nil {
+		startTime = charCtx.CurrentStarTime.Normalize()
+	}
+	domain.SyncSceneCalendar(&snap, startTime, baseline.Calendar)
 	if dbScene != nil {
 		snap = *dbScene
 		if snap.WorldID == "" {
@@ -648,6 +728,7 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 
 	defaultRoom := domain.RoomContext{
 		RoomID:          roomID,
+		CharacterID:     charID,
 		WorldID:         wp.ID,
 		Scene:           snap,
 		NPCs:            npcs,
@@ -660,11 +741,11 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 	}
 
 	d.mu.Lock()
-	d.rooms[roomID] = defaultRoom.Clone()
+	d.rooms[stateKey] = defaultRoom.Clone()
 	d.mu.Unlock()
 	if d.roomStateCache != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		_ = d.roomStateCache.PutRoomState(ctx, roomID, defaultRoom.Clone(), 6*time.Hour)
+		_ = d.roomStateCache.PutRoomState(ctx, stateKey, defaultRoom.Clone(), 6*time.Hour)
 		cancel()
 	}
 	return defaultRoom.Clone()
@@ -678,8 +759,9 @@ func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
 	if rc.Scene.WorldID == "" {
 		rc.Scene.WorldID = rc.WorldID
 	}
+	stateKey := roomSessionKey(rc.RoomID, rc.CharacterID)
 	d.mu.Lock()
-	d.rooms[rc.RoomID] = rc.Clone()
+	d.rooms[stateKey] = rc.Clone()
 	d.mu.Unlock()
 }
 
@@ -747,7 +829,8 @@ func (d *SceneDirector) resolveNPCAvatarAt(ctx context.Context, npcID string, st
 // SyncCharacterTimeline binds the room's displayed Star Calendar clock to the active character's timeline
 // and publishes a scene.updated event without triggering NPC turns.
 func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, characterID string) domain.SceneSnapshot {
-	rc := d.GetOrDefaultRoom(roomID)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", characterID)
+	rc.CharacterID = strings.TrimSpace(characterID)
 	wp := d.resolveWorldPack(ctx, rc.WorldID)
 	if rc.WorldID == "" {
 		rc.WorldID = wp.ID
@@ -757,9 +840,13 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 		if charCtx, err := d.knowledgeRepo.GetCharacterVisibility(ctx, characterID); err == nil && charCtx != nil && charCtx.CurrentStarTime != nil {
 			cal := calendarForSceneWithWorld(rc.Scene, wp)
 			domain.SyncSceneCalendar(&rc.Scene, *charCtx.CurrentStarTime, cal)
+			stateKey := roomSessionKey(roomID, characterID)
 			d.mu.Lock()
-			d.rooms[roomID] = rc
+			d.rooms[stateKey] = rc.Clone()
 			d.mu.Unlock()
+			if d.roomStateCache != nil {
+				_ = d.roomStateCache.PutRoomState(ctx, stateKey, rc.Clone(), 6*time.Hour)
+			}
 		}
 	}
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
@@ -819,7 +906,8 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		attribute.String("scene.location", next.Location),
 	)
 
-	rc := d.GetOrDefaultRoomForWorld(roomID, next.WorldID)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, next.WorldID, characterID)
+	rc.CharacterID = strings.TrimSpace(characterID)
 	wp := d.resolveWorldPack(ctx, fallbackStr(next.WorldID, rc.WorldID))
 	if rc.WorldID == "" {
 		rc.WorldID = wp.ID
@@ -861,7 +949,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 
 	d.mu.Lock()
-	d.rooms[roomID] = rc.Clone()
+	d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
 	d.mu.Unlock()
 
 	var speaker *domain.PlayerCharacterContext
@@ -930,7 +1018,8 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		attribute.Int("chat.content_chars", len([]rune(content))),
 	)
 
-	rc := d.GetOrDefaultRoom(roomID)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", characterID)
+	rc.CharacterID = strings.TrimSpace(characterID)
 	speaker := d.resolveSpeakerContext(ctx, characterID, senderName, visibility)
 	worldID := rc.WorldID
 	if worldID == "" && speaker != nil && speaker.WorldID != "" {
@@ -1082,7 +1171,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if fp, ok := tryRuleFastPath(rc, content, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok {
 		fastPlan = fp
 	} else if dc := d.getDecisionClassifier(); dc != nil {
-		recentHistory := d.loadCausalityHistory(ctx, rc.RoomID, rc.Scene.StarTimestamp, 6)
+		recentHistory := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, characterID, rc.Scene.StarTimestamp, 6)
 		dCtx, dCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := dc.ClassifyRound(dCtx, DecisionRequest{
 			Room:             rc,
@@ -1156,7 +1245,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if timeUpdated || sceneChanged || npcChanged {
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 		d.mu.Lock()
-		d.rooms[roomID] = rc.Clone()
+		d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
 		d.mu.Unlock()
 		d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
 		if len(newlySpawned) > 0 && speaker != nil && speaker.ID != "" {
@@ -1284,7 +1373,8 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		return nil, fmt.Errorf("pending time confirmation %q not found", confirm.PendingID)
 	}
 
-	rc := d.GetOrDefaultRoom(roomID)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", charID)
+	rc.CharacterID = strings.TrimSpace(charID)
 	wp := d.resolveWorldPack(ctx, rc.WorldID)
 	cal := calendarForSceneWithWorld(rc.Scene, wp)
 
@@ -1321,7 +1411,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 	}
 	d.mu.Lock()
-	d.rooms[roomID] = rc.Clone()
+	d.rooms[roomSessionKey(roomID, charID)] = rc.Clone()
 	d.mu.Unlock()
 
 	speaker := pending.Speaker
@@ -1716,10 +1806,23 @@ func (d *SceneDirector) runRoundWithSpeakerSelective(
 }
 
 func (d *SceneDirector) loadCausalityHistory(ctx context.Context, roomID string, asOfStarTs int64, limit int) []domain.Message {
+	return d.loadCausalityHistoryForCharacter(ctx, roomID, "", asOfStarTs, limit)
+}
+
+func (d *SceneDirector) loadCausalityHistoryForCharacter(ctx context.Context, roomID, characterID string, asOfStarTs int64, limit int) []domain.Message {
 	var (
 		recentDesc []domain.Message
 		err        error
 	)
+	if characterID != "" {
+		if charRepo, ok := d.repo.(repository.CharacterMessageRepository); ok {
+			recentDesc, err = charRepo.FetchCursorPageForCharacter(ctx, roomID, characterID, "", limit, asOfStarTs)
+			if err != nil {
+				return nil
+			}
+			return reverseMessages(recentDesc)
+		}
+	}
 	if d.knowledgeRepo != nil && asOfStarTs > 0 {
 		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, roomID, asOfStarTs, limit)
 	} else {
@@ -1768,10 +1871,24 @@ func (d *SceneDirector) runRoundWithChoreography(
 		recentDesc []domain.Message
 		err        error
 	)
-	if d.knowledgeRepo != nil && asOfStarTs > 0 {
-		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 20)
-	} else {
-		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+	speakerCharID := ""
+	if speaker != nil {
+		speakerCharID = strings.TrimSpace(speaker.ID)
+	}
+	if speakerCharID == "" {
+		speakerCharID = strings.TrimSpace(rc.CharacterID)
+	}
+	if speakerCharID != "" {
+		if charRepo, ok := d.repo.(repository.CharacterMessageRepository); ok {
+			recentDesc, err = charRepo.FetchCursorPageForCharacter(ctx, rc.RoomID, speakerCharID, "", 20, asOfStarTs)
+		}
+	}
+	if len(recentDesc) == 0 && err == nil && speakerCharID == "" {
+		if d.knowledgeRepo != nil && asOfStarTs > 0 {
+			recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, asOfStarTs, 20)
+		} else {
+			recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 20)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1832,7 +1949,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 	if layer1.WorldStateUpdated {
 		d.hydrateSceneTimelineForViewer(ctx, &rc, asOfStarTs, d.primaryRoomLocale(rc.RoomID), wp)
 		d.mu.Lock()
-		d.rooms[rc.RoomID] = rc.Clone()
+		d.rooms[roomSessionKey(rc.RoomID, speakerIDOrEmpty(speaker))] = rc.Clone()
 		d.mu.Unlock()
 		sceneCopy := rc.Scene
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
@@ -2185,9 +2302,17 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		senderAvatarURL = d.resolveNPCAvatarAt(ctx, senderID, sceneCopy.StarTimestamp)
 	}
 
+	charID := ""
+	if speaker != nil {
+		charID = speaker.ID
+	} else if rc != nil {
+		charID = rc.CharacterID
+	}
+
 	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 		Type:            "message.stream.start",
 		RoomID:          rc.RoomID,
+		CharacterID:     charID,
 		MessageID:       msgID,
 		SenderType:      senderType,
 		BeatType:        string(beatType),
@@ -2226,6 +2351,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 		Type:        "message.stream.delta",
 		RoomID:      rc.RoomID,
+		CharacterID: charID,
 		MessageID:   msgID,
 		SenderType:  senderType,
 		BeatType:    string(beatType),
@@ -2242,6 +2368,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 			Type:              "message.stream.delta",
 			RoomID:            rc.RoomID,
+			CharacterID:       charID,
 			MessageID:         msgID,
 			SenderType:        senderType,
 			BeatType:          string(beatType),
@@ -2255,10 +2382,6 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	charID := ""
-	if speaker != nil {
-		charID = speaker.ID
-	}
 	var senderAvatarPtr *string
 	if senderAvatarURL != "" {
 		senderAvatarPtr = domain.StrPtr(senderAvatarURL)
@@ -2291,6 +2414,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 		Type:             "message.stream.end",
 		RoomID:           rc.RoomID,
+		CharacterID:      charID,
 		MessageID:        completed.ID,
 		SenderType:       completed.SenderType,
 		BeatType:         completed.BeatType,
@@ -2349,6 +2473,12 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 		msgID := domain.NewULID()
 		sceneCopy := rc.Scene
+		charID := ""
+		if speaker != nil {
+			charID = speaker.ID
+		} else if rc != nil {
+			charID = rc.CharacterID
+		}
 		senderAvatarURL := ""
 		if turn.SenderType == domain.SenderNPC {
 			senderAvatarURL = d.resolveNPCAvatarAt(ctx, turn.SenderID, sceneCopy.StarTimestamp)
@@ -2357,6 +2487,7 @@ func (d *SceneDirector) executeSequentialTurns(
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 			Type:            "message.stream.start",
 			RoomID:          rc.RoomID,
+			CharacterID:     charID,
 			MessageID:       msgID,
 			SenderType:      turn.SenderType,
 			BeatType:        string(turn.BeatType),
@@ -2396,6 +2527,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			evt := domain.WSEvent{
 				Type:        "message.stream.delta",
 				RoomID:      rc.RoomID,
+				CharacterID: charID,
 				MessageID:   msgID,
 				SenderType:  turn.SenderType,
 				BeatType:    string(turn.BeatType),
@@ -2437,6 +2569,7 @@ func (d *SceneDirector) executeSequentialTurns(
 						_ = d.broker.Publish(turnCtx, rc.RoomID, domain.WSEvent{
 							Type:              "message.stream.delta",
 							RoomID:            rc.RoomID,
+							CharacterID:       charID,
 							MessageID:         msgID,
 							SenderType:        turn.SenderType,
 							BeatType:          string(turn.BeatType),
@@ -2461,10 +2594,11 @@ func (d *SceneDirector) executeSequentialTurns(
 				d.logger.Error("director.stream_turn_failed", "room_id", rc.RoomID, "speaker", turn.SenderID, "error", err.Error())
 			}
 			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-				Type:      "message.stream.error",
-				RoomID:    rc.RoomID,
-				MessageID: msgID,
-				Error:     err.Error(),
+				Type:        "message.stream.error",
+				RoomID:      rc.RoomID,
+				CharacterID: charID,
+				MessageID:   msgID,
+				Error:       err.Error(),
 			})
 			return generated, err
 		}
@@ -2495,6 +2629,7 @@ func (d *SceneDirector) executeSequentialTurns(
 					_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 						Type:              "message.stream.delta",
 						RoomID:            rc.RoomID,
+						CharacterID:       charID,
 						MessageID:         msgID,
 						SenderType:        turn.SenderType,
 						BeatType:          string(turn.BeatType),
@@ -2536,10 +2671,6 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 
 		now := time.Now().UTC().Format(time.RFC3339)
-		charID := ""
-		if speaker != nil {
-			charID = speaker.ID
-		}
 		var senderAvatarPtr *string
 		if senderAvatarURL != "" {
 			senderAvatarPtr = domain.StrPtr(senderAvatarURL)
@@ -2586,6 +2717,7 @@ func (d *SceneDirector) executeSequentialTurns(
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 			Type:             "message.stream.end",
 			RoomID:           rc.RoomID,
+			CharacterID:      charID,
 			MessageID:        completed.ID,
 			SenderType:       completed.SenderType,
 			BeatType:         completed.BeatType,
@@ -3261,14 +3393,15 @@ func (d *SceneDirector) incrementConversationTickWithWorld(
 	if wp == nil && rc.WorldID != "" {
 		pack = resolveWorldPackPtr(d.resolveWorldPack(ctx, rc.WorldID))
 	}
+	sessionKey := roomSessionKey(rc.RoomID, rc.CharacterID)
 	if skipAdvance {
 		rc.MessageCountSinceTick = 0
 		snapshot := rc.Clone()
 		d.mu.Lock()
-		d.rooms[rc.RoomID] = snapshot
+		d.rooms[sessionKey] = snapshot
 		d.mu.Unlock()
 		if d.roomStateCache != nil {
-			_ = d.roomStateCache.PutRoomState(ctx, rc.RoomID, snapshot.Clone(), 6*time.Hour)
+			_ = d.roomStateCache.PutRoomState(ctx, sessionKey, snapshot.Clone(), 6*time.Hour)
 		}
 		return speaker, false
 	}
@@ -3277,10 +3410,10 @@ func (d *SceneDirector) incrementConversationTickWithWorld(
 	if rc.MessageCountSinceTick < autoTickMessageInterval {
 		snapshot := rc.Clone()
 		d.mu.Lock()
-		d.rooms[rc.RoomID] = snapshot
+		d.rooms[sessionKey] = snapshot
 		d.mu.Unlock()
 		if d.roomStateCache != nil {
-			_ = d.roomStateCache.PutRoomState(ctx, rc.RoomID, snapshot.Clone(), 6*time.Hour)
+			_ = d.roomStateCache.PutRoomState(ctx, sessionKey, snapshot.Clone(), 6*time.Hour)
 		}
 		return speaker, false
 	}
@@ -3305,7 +3438,7 @@ func (d *SceneDirector) incrementConversationTickWithWorld(
 
 	snapshot := rc.Clone()
 	d.mu.Lock()
-	d.rooms[rc.RoomID] = snapshot
+	d.rooms[roomSessionKey(rc.RoomID, charID)] = snapshot
 	d.mu.Unlock()
 	d.persistRoomContext(ctx, snapshot.Clone(), nil)
 
@@ -3549,17 +3682,19 @@ func isWaitingForReplyMessage(content string) bool {
 }
 
 func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomContext, newlySpawned []domain.NPC) {
-	if d.knowledgeRepo != nil {
+	if d.knowledgeRepo != nil && rc.CharacterID == "" {
 		_ = d.knowledgeRepo.SaveRoomScene(ctx, rc.RoomID, rc.Scene)
 	}
 	if d.roomNPCRepo != nil {
 		for _, n := range newlySpawned {
 			_ = d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, n)
 		}
-		_ = d.roomNPCRepo.SaveRoomNPCStates(ctx, rc.RoomID, rc.NPCs)
+		if rc.CharacterID == "" {
+			_ = d.roomNPCRepo.SaveRoomNPCStates(ctx, rc.RoomID, rc.NPCs)
+		}
 	}
 	if d.roomStateCache != nil {
-		_ = d.roomStateCache.PutRoomState(ctx, rc.RoomID, rc, 6*time.Hour)
+		_ = d.roomStateCache.PutRoomState(ctx, roomSessionKey(rc.RoomID, rc.CharacterID), rc, 6*time.Hour)
 	}
 }
 
@@ -4309,7 +4444,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 
 	d.mu.Lock()
 	d.npcAvatarCooldown[job.NPC.ID] = time.Now()
-	if rc, ok := d.rooms[job.RoomID]; ok {
+	d.updateRoomSessionsLocked(job.RoomID, func(rc *domain.RoomContext) {
 		for i := range rc.NPCs {
 			if rc.NPCs[i].ID == job.NPC.ID {
 				rc.NPCs[i].AvatarURL = publicURL
@@ -4318,11 +4453,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 				rc.NPCs[i].Avatars = append(rc.NPCs[i].Avatars, record)
 			}
 		}
-		d.rooms[job.RoomID] = rc
-		if d.roomStateCache != nil {
-			_ = d.roomStateCache.PutRoomState(ctx, job.RoomID, rc.Clone(), 6*time.Hour)
-		}
-	}
+	})
 	d.mu.Unlock()
 
 	if d.cache != nil {

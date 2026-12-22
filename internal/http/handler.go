@@ -187,7 +187,9 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		viewerStarTs = parsed
 	}
 
-	resp, err := h.hotPath.ListMessagesForViewer(r.Context(), roomID, beforeID, limit, locale, viewerStarTs)
+	characterID := strings.TrimSpace(r.URL.Query().Get("character_id"))
+
+	resp, err := h.hotPath.ListMessagesForViewerCharacter(r.Context(), roomID, beforeID, limit, locale, viewerStarTs, characterID)
 	if err != nil {
 		if h.logger != nil {
 			h.logger.Error("http.list_messages_failed", "room_id", roomID, "error", err.Error())
@@ -427,10 +429,12 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	var localeMu sync.RWMutex
 	connLocale := initialLocale
-	connCharID := r.URL.Query().Get("character_id")
+	connCharID := strings.TrimSpace(r.URL.Query().Get("character_id"))
+	subscribedChars := make(map[string]int64)
 	var connStarTs int64
 	if connCharID != "" {
 		connStarTs = h.director.ResolveCharacterStarTimestamp(ctx, connCharID)
+		subscribedChars[connCharID] = connStarTs
 	}
 
 	getConnLocale := func() string {
@@ -453,24 +457,84 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		localeMu.RUnlock()
 		return cid, ts
 	}
-	setConnTimeline := func(charID string, starTs int64) {
-		localeMu.Lock()
-		if charID != "" {
-			connCharID = charID
+	subscribeConnCharacter := func(charID string, starTs int64, makeActive bool) int64 {
+		cid := strings.TrimSpace(charID)
+		if cid == "" {
+			return 0
 		}
-		if starTs > 0 {
-			connStarTs = starTs
+		localeMu.RLock()
+		existingTs, already := subscribedChars[cid]
+		localeMu.RUnlock()
+		if starTs <= 0 {
+			if already && existingTs > 0 {
+				starTs = existingTs
+			} else {
+				starTs = h.director.ResolveCharacterStarTimestamp(ctx, cid)
+			}
+		}
+		localeMu.Lock()
+		subscribedChars[cid] = starTs
+		if makeActive || connCharID == "" {
+			connCharID = cid
+			if starTs > 0 {
+				connStarTs = starTs
+			}
+		}
+		localeMu.Unlock()
+		return starTs
+	}
+	unsubscribeConnCharacter := func(charID string) {
+		cid := strings.TrimSpace(charID)
+		if cid == "" {
+			return
+		}
+		localeMu.Lock()
+		delete(subscribedChars, cid)
+		if connCharID == cid {
+			connCharID = ""
+			connStarTs = 0
 		}
 		localeMu.Unlock()
 	}
-	resetConnCharacter := func(charID string) {
-		var ts int64
-		if charID != "" {
-			ts = h.director.ResolveCharacterStarTimestamp(ctx, charID)
+	resolveViewerForEvent := func(evt domain.WSEvent) (int64, bool) {
+		localeMu.RLock()
+		defer localeMu.RUnlock()
+		if evt.CharacterID != "" {
+			if len(subscribedChars) > 0 {
+				ts, ok := subscribedChars[evt.CharacterID]
+				if !ok {
+					return 0, false
+				}
+				return ts, true
+			}
+			return connStarTs, true
+		}
+		// Unscoped events (e.g., npc.avatar.updated, location.visual.updated, or legacy tests)
+		if evt.Type == "assets_updated" {
+			return 0, false
+		}
+		if len(subscribedChars) > 0 && (evt.Type == "npc.avatar.updated" || evt.Type == "location.visual.updated") {
+			var maxTs int64
+			for _, ts := range subscribedChars {
+				if ts > maxTs {
+					maxTs = ts
+				}
+			}
+			return maxTs, true
+		}
+		return connStarTs, true
+	}
+	updateSubscribedStarTs := func(charID string, starTs int64) {
+		if charID == "" || starTs <= 0 {
+			return
 		}
 		localeMu.Lock()
-		connCharID = charID
-		connStarTs = ts
+		if _, ok := subscribedChars[charID]; ok {
+			subscribedChars[charID] = starTs
+		}
+		if connCharID == charID {
+			connStarTs = starTs
+		}
 		localeMu.Unlock()
 	}
 
@@ -489,12 +553,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Send initial room scene, active NPC roster (sanitized & causality-filtered), chapter footprints & live LLM status snapshot on connect
 	worldID := strings.TrimSpace(r.URL.Query().Get("world_id"))
-	var rc domain.RoomContext
-	if worldID != "" {
-		rc = h.director.GetOrDefaultRoomForWorld(roomID, worldID)
-	} else {
-		rc = h.director.GetOrDefaultRoom(roomID)
-	}
+	rc := h.director.GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, connCharID)
 	sceneCopy := rc.Scene
 	_, initViewerTs := getConnTimeline()
 	if initViewerTs <= 0 {
@@ -512,25 +571,18 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
 
-	// Writer goroutine forwarding Pub/Sub room events customized for this connection's active locale & timeline causality
+	// Writer goroutine forwarding Pub/Sub room events customized for this connection's subscribed characters, locale & timeline causality
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for evt := range events {
-			viewerCharID, viewerTs := getConnTimeline()
-			if evt.Type == "scene.updated" || evt.Type == "turn.status" {
-				if viewerCharID != "" && evt.CharacterID != "" && evt.CharacterID != viewerCharID {
-					continue
-				}
-				if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTimestamp > 0 && (evt.CharacterID == viewerCharID || viewerCharID == "") {
-					setConnTimeline(viewerCharID, evt.Scene.StarTimestamp)
-					viewerTs = evt.Scene.StarTimestamp
-				}
+			viewerTs, allowed := resolveViewerForEvent(evt)
+			if !allowed {
+				continue
 			}
-			if evt.Type == "assets_updated" {
-				if viewerCharID == "" || evt.CharacterID == "" || evt.CharacterID != viewerCharID {
-					continue
-				}
+			if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTimestamp > 0 && evt.CharacterID != "" {
+				updateSubscribedStarTs(evt.CharacterID, evt.Scene.StarTimestamp)
+				viewerTs = evt.Scene.StarTimestamp
 			}
 			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs, getConnLocale())
 			if !send {
@@ -548,7 +600,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Reader loop handling inbound user.message, session.locale, messages.translate, and scene.update commands
+	// Reader loop handling inbound user.message, session.locale, messages.translate, scene.update, and multiplexed character commands
 	for {
 		var incoming domain.WSEvent
 		if err := conn.ReadJSON(&incoming); err != nil {
@@ -567,12 +619,20 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					targetLoc = getConnLocale()
 				}
 				h.director.EnsureTranslationsByIDsAsync(roomID, evt.MessageIDs, targetLoc)
+			case "character.subscribe":
+				if evt.CharacterID == "" {
+					return
+				}
+				subscribeConnCharacter(evt.CharacterID, evt.StarTimestamp, false)
+				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
+			case "character.unsubscribe":
+				unsubscribeConnCharacter(evt.CharacterID)
 			case "user.message":
 				if evt.Content == "" {
 					return
 				}
 				if evt.CharacterID != "" {
-					resetConnCharacter(evt.CharacterID)
+					subscribeConnCharacter(evt.CharacterID, 0, true)
 				}
 				msgLocale := evt.Locale
 				if msgLocale == "" {
@@ -590,7 +650,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if evt.CharacterID != "" {
-					resetConnCharacter(evt.CharacterID)
+					subscribeConnCharacter(evt.CharacterID, 0, true)
 				}
 				if _, err := h.director.UpdateScene(ctx, roomID, *evt.Scene, evt.CharacterID); err != nil && h.logger != nil {
 					if errors.Is(err, director.ErrTurnInProgress) {
@@ -600,7 +660,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			case "character.sync":
-				resetConnCharacter(evt.CharacterID)
+				subscribeConnCharacter(evt.CharacterID, 0, true)
 				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
 			case "time.advance.confirm":
 				if evt.TimeConfirmation == nil {

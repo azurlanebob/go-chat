@@ -144,6 +144,14 @@ func (s *RedisSentinelStore) cacheKeyLocale(roomID string, limit int, locale str
 	return fmt.Sprintf("gochat:room:%s:latest:%d:%s", roomID, limit, domain.NormalizeLocale(locale))
 }
 
+func (s *RedisSentinelStore) cacheKeyCharacter(roomID, characterID string, limit int, locale string, viewerStarTimestamp int64) string {
+	normLocale := domain.NormalizeLocale(locale)
+	if characterID == "" && viewerStarTimestamp <= 0 {
+		return s.cacheKeyLocale(roomID, limit, normLocale)
+	}
+	return fmt.Sprintf("gochat:room:%s:latest:%d:c%s:t%d:%s", roomID, limit, characterID, viewerStarTimestamp, normLocale)
+}
+
 func (s *RedisSentinelStore) roomLocalesKey(roomID string) string {
 	return fmt.Sprintf("gochat:room:%s:locales", roomID)
 }
@@ -186,6 +194,29 @@ func (s *RedisSentinelStore) PutLatestForLocale(ctx context.Context, roomID stri
 		return err
 	}
 	return s.client.Set(ctx, s.cacheKeyLocale(roomID, limit, locale), raw, ttl).Err()
+}
+
+func (s *RedisSentinelStore) GetLatestForCharacter(ctx context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64) ([]domain.Message, bool, error) {
+	raw, err := s.client.Get(ctx, s.cacheKeyCharacter(roomID, characterID, limit, locale, viewerStarTimestamp)).Bytes()
+	if err == redis.Nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var msgs []domain.Message
+	if err := json.Unmarshal(raw, &msgs); err != nil {
+		return nil, false, err
+	}
+	return msgs, true, nil
+}
+
+func (s *RedisSentinelStore) PutLatestForCharacter(ctx context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64, messages []domain.Message, ttl time.Duration) error {
+	raw, err := json.Marshal(messages)
+	if err != nil {
+		return err
+	}
+	return s.client.Set(ctx, s.cacheKeyCharacter(roomID, characterID, limit, locale, viewerStarTimestamp), raw, ttl).Err()
 }
 
 func (s *RedisSentinelStore) InvalidateRoomLocale(ctx context.Context, roomID, locale string) error {
@@ -494,6 +525,31 @@ func (m *MemoryCacheAndBroker) PutLatestForLocale(_ context.Context, roomID stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cache[fmt.Sprintf("%s:%d:%s", roomID, limit, domain.NormalizeLocale(locale))] = append([]domain.Message(nil), messages...)
+	return nil
+}
+
+func (m *MemoryCacheAndBroker) GetLatestForCharacter(_ context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64) ([]domain.Message, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	key := fmt.Sprintf("%s:%d:%s", roomID, limit, domain.NormalizeLocale(locale))
+	if characterID != "" || viewerStarTimestamp > 0 {
+		key = fmt.Sprintf("%s:%d:c%s:t%d:%s", roomID, limit, characterID, viewerStarTimestamp, domain.NormalizeLocale(locale))
+	}
+	msgs, ok := m.cache[key]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]domain.Message(nil), msgs...), true, nil
+}
+
+func (m *MemoryCacheAndBroker) PutLatestForCharacter(_ context.Context, roomID, characterID string, limit int, locale string, viewerStarTimestamp int64, messages []domain.Message, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%s:%d:%s", roomID, limit, domain.NormalizeLocale(locale))
+	if characterID != "" || viewerStarTimestamp > 0 {
+		key = fmt.Sprintf("%s:%d:c%s:t%d:%s", roomID, limit, characterID, viewerStarTimestamp, domain.NormalizeLocale(locale))
+	}
+	m.cache[key] = append([]domain.Message(nil), messages...)
 	return nil
 }
 

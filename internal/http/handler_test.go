@@ -1058,3 +1058,177 @@ func TestLocationStateAndVisualsCausalityAPI(t *testing.T) {
 		t.Fatalf("expected 1 causality-filtered visual without prompt, got %+v", visBody.Data)
 	}
 }
+
+func TestListMessagesCharacterIsolationAndDefaultLimit50(t *testing.T) {
+	h, repo := newTestHandler(3)
+	ctx := context.Background()
+
+	t1 := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}.ToTimestamp()
+	t2 := domain.StarTime{Year: 1105, Month: 1, Day: 1, Hour: 8, Minute: 0}.ToTimestamp()
+
+	for i := 1; i <= 55; i++ {
+		id := "01JCHARA000000000000000" + strconv.Itoa(100+i)
+		_ = repo.SaveMessage(ctx, domain.Message{
+			ID:            id,
+			RoomID:        "tavern-1",
+			SenderType:    domain.SenderUser,
+			SenderID:      "player-1",
+			SenderName:    domain.StrPtr("無名旅人"),
+			CharacterID:   "char-A",
+			Content:       "Char A message " + strconv.Itoa(i),
+			StarTimestamp: t1,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	_ = repo.SaveMessage(ctx, domain.Message{
+		ID:            "01JCHARB000000000000000999",
+		RoomID:        "tavern-1",
+		SenderType:    domain.SenderUser,
+		SenderID:      "player-1",
+		SenderName:    domain.StrPtr("無名旅人"),
+		CharacterID:   "char-B",
+		Content:       "Char B future message",
+		StarTimestamp: t2,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+
+	// Default limit is 50 and strictly isolates char-A
+	recA := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recA, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?character_id=char-A&locale=en", nil))
+	if recA.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recA.Code)
+	}
+	var respA domain.MessagesResponse
+	_ = json.Unmarshal(recA.Body.Bytes(), &respA)
+	if len(respA.Data) != 50 || !respA.Meta.HasMore || respA.Meta.NextCursor == nil {
+		t.Fatalf("expected 50 messages with has_more=true, got count=%d meta=%+v", len(respA.Data), respA.Meta)
+	}
+	for _, m := range respA.Data {
+		if m.CharacterID != "char-A" {
+			t.Fatalf("leaked non-char-A message: %+v", m)
+		}
+	}
+
+	// Second request hits character-scoped hot cache
+	recAHit := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recAHit, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?character_id=char-A&locale=en", nil))
+	var respAHit domain.MessagesResponse
+	_ = json.Unmarshal(recAHit.Body.Bytes(), &respAHit)
+	if !respAHit.Meta.CacheHit {
+		t.Fatalf("expected character-scoped cache hit")
+	}
+
+	// char-B request returns only char-B (separate cache key)
+	recB := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?character_id=char-B&locale=en", nil))
+	var respB domain.MessagesResponse
+	_ = json.Unmarshal(recB.Body.Bytes(), &respB)
+	if len(respB.Data) != 1 || respB.Data[0].CharacterID != "char-B" || respB.Meta.CacheHit {
+		t.Fatalf("expected isolated char-B miss with 1 message, got %+v", respB)
+	}
+
+	// Causality filter: char-B message at t2 is hidden if viewer_star_timestamp=t1
+	recBCapped := httptest.NewRecorder()
+	h.Routes().ServeHTTP(recBCapped, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?character_id=char-B&locale=en&viewer_star_timestamp="+strconv.FormatInt(t1, 10), nil))
+	var respBCapped domain.MessagesResponse
+	_ = json.Unmarshal(recBCapped.Body.Bytes(), &respBCapped)
+	if len(respBCapped.Data) != 0 {
+		t.Fatalf("expected 0 messages when viewer_star_timestamp < msg.star_timestamp, got %+v", respBCapped.Data)
+	}
+}
+
+func TestWebSocketMultiplexedCharacterSubscriptionsAndStreamCharacterID(t *testing.T) {
+	h, repo := newTestHandler(2)
+	ctx := context.Background()
+
+	tA := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	tB := domain.StarTime{Year: 1102, Month: 5, Day: 3, Hour: 14, Minute: 0}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-multi-A",
+		Name:                 "無名旅人",
+		CurrentStarTime:      &tA,
+		CurrentStarTimestamp: tA.ToTimestamp(),
+	})
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-multi-B",
+		Name:                 "無名旅人",
+		CurrentStarTime:      &tB,
+		CurrentStarTimestamp: tB.ToTimestamp(),
+	})
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1?locale=en&character_id=char-multi-A"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	var snap domain.WSEvent
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.ReadJSON(&snap); err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	if snap.CharacterID != "char-multi-A" {
+		t.Fatalf("expected initial snapshot for char-multi-A, got %+v", snap)
+	}
+
+	// Subscribe char-multi-B on the same single WS connection
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "character.subscribe",
+		CharacterID: "char-multi-B",
+	}); err != nil {
+		t.Fatalf("write character.subscribe: %v", err)
+	}
+
+	// Send user.message for char-multi-A and then immediately switch/sync to char-multi-B while A streams in background
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		CharacterID: "char-multi-A",
+		SenderID:    "player-1",
+		SenderName:  "無名旅人",
+		Content:     "Hello from A",
+	}); err != nil {
+		t.Fatalf("write user.message A: %v", err)
+	}
+	if err := conn.WriteJSON(domain.WSEvent{
+		Type:        "character.sync",
+		CharacterID: "char-multi-B",
+	}); err != nil {
+		t.Fatalf("write character.sync B: %v", err)
+	}
+
+	var sawStreamStartA, sawStreamDeltaA, sawStreamEndA, sawSceneB bool
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !(sawStreamStartA && sawStreamDeltaA && sawStreamEndA && sawSceneB) {
+		_ = conn.SetReadDeadline(deadline)
+		var evt domain.WSEvent
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("read multiplexed event: %v", err)
+		}
+		switch evt.Type {
+		case "message.stream.start":
+			if evt.CharacterID == "char-multi-A" {
+				sawStreamStartA = true
+			}
+		case "message.stream.delta":
+			if evt.CharacterID == "char-multi-A" {
+				sawStreamDeltaA = true
+			}
+		case "message.stream.end":
+			if evt.CharacterID == "char-multi-A" {
+				sawStreamEndA = true
+			}
+		case "scene.updated":
+			if evt.CharacterID == "char-multi-B" {
+				sawSceneB = true
+			}
+		}
+	}
+
+	if !sawStreamStartA || !sawStreamDeltaA || !sawStreamEndA || !sawSceneB {
+		t.Fatalf("expected all multiplexed events (startA=%v deltaA=%v endA=%v sceneB=%v)", sawStreamStartA, sawStreamDeltaA, sawStreamEndA, sawSceneB)
+	}
+}

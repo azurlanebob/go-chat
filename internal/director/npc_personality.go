@@ -435,14 +435,13 @@ func (d *SceneDirector) scheduleAnomalyBackstoryGeneration(
 			}
 
 			d.mu.Lock()
-			if room, ok := d.rooms[roomID]; ok {
+			d.updateRoomSessionsLocked(roomID, func(room *domain.RoomContext) {
 				for i := range room.NPCs {
 					if room.NPCs[i].ID == npcCopy.ID {
 						room.NPCs[i].Anomalies = append([]domain.NPCAnomaly(nil), npcCopy.Anomalies...)
 					}
 				}
-				d.rooms[roomID] = room
-			}
+			})
 			d.mu.Unlock()
 
 			if d.roomNPCRepo != nil {
