@@ -42,13 +42,23 @@ func (r *TiDBMessageRepository) Close() error {
 func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Message) error {
 	var sceneJSON []byte
 	var err error
-	if msg.SceneSnapshot != nil {
-		sceneJSON, err = json.Marshal(msg.SceneSnapshot)
+	snapCopy := msg.SceneSnapshot
+	if msg.BeatType != "" {
+		if snapCopy == nil {
+			snapCopy = &domain.SceneSnapshot{BeatType: msg.BeatType}
+		} else if snapCopy.BeatType == "" {
+			cp := *snapCopy
+			cp.BeatType = msg.BeatType
+			snapCopy = &cp
+		}
+	}
+	if snapCopy != nil {
+		sceneJSON, err = json.Marshal(snapCopy)
 		if err != nil {
 			return fmt.Errorf("marshal scene_snapshot: %w", err)
 		}
-		if msg.StarTimestamp == 0 && msg.SceneSnapshot.StarTimestamp > 0 {
-			msg.StarTimestamp = msg.SceneSnapshot.StarTimestamp
+		if msg.StarTimestamp == 0 && snapCopy.StarTimestamp > 0 {
+			msg.StarTimestamp = snapCopy.StarTimestamp
 		}
 	}
 
@@ -294,6 +304,9 @@ func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 		if len(sceneRaw) > 0 {
 			var snap domain.SceneSnapshot
 			if json.Unmarshal(sceneRaw, &snap) == nil {
+				if msg.BeatType == "" && snap.BeatType != "" {
+					msg.BeatType = snap.BeatType
+				}
 				msg.SceneSnapshot = &snap
 			}
 		}

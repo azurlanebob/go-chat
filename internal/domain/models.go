@@ -26,6 +26,13 @@ const (
 )
 
 const (
+	BeatNarrator   = "narrator"
+	BeatDialogue   = "dialogue"
+	BeatActionOnly = "action_only"
+	BeatInterrupt  = "interrupt"
+)
+
+const (
 	CardStatusConfirmed  = "confirmed"
 	CardStatusSuspected  = "suspected"
 	CardStatusHistorical = "historical"
@@ -47,6 +54,7 @@ type SceneSnapshot struct {
 	CalendarName         string            `json:"calendar_name,omitempty"`
 	CalendarYearOffset   int               `json:"calendar_year_offset,omitempty"`
 	LocalYear            int               `json:"local_year,omitempty"`
+	BeatType             string            `json:"beat_type,omitempty"`
 }
 
 type Message struct {
@@ -54,6 +62,7 @@ type Message struct {
 	WorldID            string         `json:"world_id,omitempty"`
 	RoomID             string         `json:"room_id"`
 	SenderType         SenderType     `json:"sender_type"`
+	BeatType           string         `json:"beat_type,omitempty"`
 	SenderID           string         `json:"sender_id"`
 	SenderName         *string        `json:"sender_name"`
 	CharacterID        string         `json:"character_id,omitempty"`
@@ -621,6 +630,7 @@ type WSEvent struct {
 	MessageID              string                   `json:"message_id,omitempty"`
 	MessageIDs             []string                 `json:"message_ids,omitempty"`
 	SenderType             SenderType               `json:"sender_type,omitempty"`
+	BeatType               string                   `json:"beat_type,omitempty"`
 	SenderID               string                   `json:"sender_id,omitempty"`
 	SenderName             string                   `json:"sender_name,omitempty"`
 	SenderAvatarURL        string                   `json:"sender_avatar_url,omitempty"`

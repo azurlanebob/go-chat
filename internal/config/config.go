@@ -34,10 +34,12 @@ type Config struct {
 	LLMAPIKey           string
 	LLMModel            string
 	LLMEndpoints        []LLMProviderEndpoint
-	LLMFallbackCooldown time.Duration
-	GeminiAPIKey        string
-	GeminiModel         string
-	MaxTurnsPerRound    int
+	LLMFallbackCooldown    time.Duration
+	GeminiAPIKey           string
+	GeminiModel            string
+	GeminiDecisionModel    string
+	GeminiDecisionsBaseURL string
+	MaxTurnsPerRound       int
 	AvatarProvider      string
 	ComfyUIBaseURL      string
 	ComfyUIClientID     string
@@ -149,10 +151,12 @@ func Load() Config {
 		LLMAPIKey:           primaryKey,
 		LLMModel:            primaryModel,
 		LLMEndpoints:        endpoints,
-		LLMFallbackCooldown: time.Duration(cooldownSec) * time.Second,
-		GeminiAPIKey:        strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:         getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
-		MaxTurnsPerRound:    maxTurns,
+		LLMFallbackCooldown:    time.Duration(cooldownSec) * time.Second,
+		GeminiAPIKey:           strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:            getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
+		GeminiDecisionModel:    getEnv("GEMINI_DECISION_MODEL", "gemini-decision-2"),
+		GeminiDecisionsBaseURL: strings.TrimRight(getEnv("GEMINI_DECISIONS_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"), "/"),
+		MaxTurnsPerRound:       maxTurns,
 		AvatarProvider:      strings.ToLower(getEnv("AVATAR_PROVIDER", "comfyui")),
 		ComfyUIBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("COMFYUI_BASE_URL")), "/"),
 		ComfyUIClientID:     getEnv("COMFYUI_CLIENT_ID", "storing-worker"),

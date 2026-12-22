@@ -16,12 +16,14 @@ import (
 // TurnSpec describes a single planned speaker turn (either scene narrator or an NPC).
 type TurnSpec struct {
 	SenderType  domain.SenderType
+	BeatType    BeatType
 	SenderID    string
 	SenderName  string
 	NPC         *domain.NPC
 	Speaker     *domain.PlayerCharacterContext
 	KnownFacts  []domain.NPCKnowledgeFact
 	PassiveNPCs []domain.NPC
+	FactNotes   []string
 }
 
 type worldPackContextKey struct{}
@@ -269,6 +271,9 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 				nsb.WriteString(fmt.Sprintf("\n%s公開可見外觀：%s", actorLabel, formatVisibilityProfileWithWorld(turn.Speaker, wp)))
 			}
 		}
+		if len(turn.FactNotes) > 0 {
+			nsb.WriteString("\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
+		}
 		nsb.WriteString("\n\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.")
 		return nsb.String()
 	}
@@ -329,7 +334,20 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 			turn.SenderName, turn.SenderName, actorLabel))
 	}
 
+	if len(turn.FactNotes) > 0 {
+		sb.WriteString("\n\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
+	}
+
 	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
+
+	if turn.BeatType == BeatTypeActionOnly {
+		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s clutches the lute and steps back*), with ZERO spoken dialogue.", turn.SenderName, turn.SenderName))
+		return sb.String()
+	}
+	if turn.BeatType == BeatTypeInterrupt {
+		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", turn.SenderName, turn.SenderName))
+		return sb.String()
+	}
 
 	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", turn.SenderName, turn.SenderName))
 	return sb.String()
@@ -716,6 +734,10 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 			text += fmt.Sprintf(" Nearby, %s pauses briefly, glancing toward the %s.", strings.Join(names, " and "), actorNoun)
 		}
 	default:
+		if turn.BeatType == BeatTypeActionOnly {
+			text = fmt.Sprintf("*%s shifts quietly and watches the scene without speaking.*", turn.SenderName)
+			break
+		}
 		lastLine := ""
 		if len(history) > 0 {
 			lastLine = history[len(history)-1].Content

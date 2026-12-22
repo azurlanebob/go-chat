@@ -1,0 +1,442 @@
+package director
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/azurlanebob/go-chat/internal/domain"
+)
+
+// SceneBeatOutput represents a single rendered beat returned by Layer 3 JSON scene_beats.
+type SceneBeatOutput struct {
+	BeatType        BeatType `json:"beat_type"`
+	SpeakerID       string   `json:"speaker_id"`
+	Action          string   `json:"action,omitempty"`
+	Dialogue        *string  `json:"dialogue"`
+	InternalThought string   `json:"internal_thought,omitempty"`
+}
+
+// SceneBeatsPayload wraps the structured Layer 3 multi-beat JSON array.
+type SceneBeatsPayload struct {
+	Beats []SceneBeatOutput `json:"beats"`
+}
+
+// KnowledgeGroup partitions beats by identical secret-knowledge signature so asymmetric
+// secrets never leak across NPCs in a shared LLM prompt.
+type KnowledgeGroup struct {
+	Signature string
+	Beats     []BeatPlan
+	KnownIDs  map[string]bool
+	Facts     []domain.NPCKnowledgeFact
+}
+
+// groupBeatsByKnowledgeAsymmetry analyzes whether participating NPCs have asymmetric
+// knowledge of the player's secrets (name, age/birth, origin, skills, passives, suspicion).
+// Returns partitioned groups and whether physical isolation (Track B) is required.
+func groupBeatsByKnowledgeAsymmetry(
+	beats []BeatPlan,
+	npcFacts map[string][]domain.NPCKnowledgeFact,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+) ([]KnowledgeGroup, bool) {
+	if len(beats) == 0 {
+		return nil, false
+	}
+
+	sigs := make(map[string]struct{})
+	beatSigs := make([]string, len(beats))
+	for i, b := range beats {
+		if b.BeatType == BeatTypeNarrator {
+			beatSigs[i] = "__narrator__"
+			continue
+		}
+		sig := knowledgeSignature(npcFacts[b.SpeakerID], speaker, wp)
+		beatSigs[i] = sig
+		sigs[sig] = struct{}{}
+	}
+
+	asymmetric := len(sigs) > 1
+	if !asymmetric {
+		var sharedFacts []domain.NPCKnowledgeFact
+		for _, b := range beats {
+			if b.BeatType != BeatTypeNarrator {
+				sharedFacts = npcFacts[b.SpeakerID]
+				break
+			}
+		}
+		return []KnowledgeGroup{{
+			Signature: "shared",
+			Beats:     beats,
+			Facts:     sharedFacts,
+		}}, false
+	}
+
+	// Preserve beat execution order while grouping contiguous or same-signature NPCs
+	groups := make([]KnowledgeGroup, 0, len(beats))
+	for i, b := range beats {
+		sig := beatSigs[i]
+		if len(groups) > 0 && groups[len(groups)-1].Signature == sig {
+			groups[len(groups)-1].Beats = append(groups[len(groups)-1].Beats, b)
+			continue
+		}
+		var facts []domain.NPCKnowledgeFact
+		if b.BeatType != BeatTypeNarrator {
+			facts = npcFacts[b.SpeakerID]
+		}
+		groups = append(groups, KnowledgeGroup{
+			Signature: sig,
+			Beats:     []BeatPlan{b},
+			Facts:     facts,
+		})
+	}
+	return groups, true
+}
+
+func knowledgeSignature(facts []domain.NPCKnowledgeFact, speaker *domain.PlayerCharacterContext, wp *domain.WorldPack) string {
+	if speaker == nil {
+		return "none"
+	}
+	fallbackActor := "無名旅人"
+	if wp != nil {
+		fallbackActor = wp.ActorFallbackLabel()
+	}
+	var tokens []string
+	for _, f := range facts {
+		tokens = append(tokens, strings.ToLower(strings.TrimSpace(f.FactCategory))+":"+strings.ToLower(strings.TrimSpace(f.FactContent)))
+	}
+	sort.Strings(tokens)
+	// Distinguish NPCs who know the player's hidden personal name vs those who do not
+	knowsRealName := false
+	if speaker.Name != "" && speaker.Name != fallbackActor {
+		for _, f := range facts {
+			if strings.Contains(strings.ToLower(f.FactContent), strings.ToLower(speaker.Name)) {
+				knowsRealName = true
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("name=%v|%s", knowsRealName, strings.Join(tokens, ";"))
+}
+
+// buildPublicBeatContext formats already-performed beats using ONLY public action/dialogue
+// (strictly stripping internal_thought and private knowledge).
+func buildPublicBeatContext(prior []SceneBeatOutput, beatNames map[string]string) string {
+	if len(prior) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("Earlier public beats in this same round (react naturally to these visible actions and words):\n")
+	for _, b := range prior {
+		name := beatNames[b.SpeakerID]
+		if name == "" {
+			name = b.SpeakerID
+		}
+		content := formatBeatCanonicalContent(b)
+		sb.WriteString(fmt.Sprintf("- [%s / %s]: %s\n", b.BeatType, name, content))
+	}
+	return sb.String()
+}
+
+func formatBeatCanonicalContent(b SceneBeatOutput) string {
+	action := strings.TrimSpace(b.Action)
+	dialogue := ""
+	if b.Dialogue != nil {
+		dialogue = strings.TrimSpace(*b.Dialogue)
+	}
+	if b.BeatType == BeatTypeActionOnly || dialogue == "" {
+		if action == "" {
+			return "*watches silently*"
+		}
+		if strings.HasPrefix(action, "*") && strings.HasSuffix(action, "*") {
+			return action
+		}
+		return "*" + action + "*"
+	}
+	if action != "" {
+		if !strings.HasPrefix(action, "*") {
+			action = "*" + action + "*"
+		}
+		return action + " " + dialogue
+	}
+	return dialogue
+}
+
+// sanitizeSecretLeakage ensures an uninformed NPC never outputs the player's unrevealed
+// real name or unrevealed hidden origin/skills.
+func sanitizeSecretLeakage(
+	text string,
+	facts []domain.NPCKnowledgeFact,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+) (string, bool) {
+	if speaker == nil || strings.TrimSpace(text) == "" {
+		return text, false
+	}
+	fallbackActor := "無名旅人"
+	actorLabelEN := "traveler"
+	if wp != nil {
+		fallbackActor = wp.ActorFallbackLabel()
+		if strings.TrimSpace(wp.DefaultOriginLabelEN) != "" {
+			actorLabelEN = strings.ToLower(wp.DefaultOriginLabelEN)
+		}
+	}
+
+	out := text
+	leaked := false
+
+	// 1. Protect hidden real name if this NPC has never learned it
+	if name := strings.TrimSpace(speaker.Name); name != "" && name != fallbackActor && len([]rune(name)) >= 2 {
+		known := false
+		for _, f := range facts {
+			if strings.Contains(strings.ToLower(f.FactContent), strings.ToLower(name)) {
+				known = true
+				break
+			}
+		}
+		if !known && containsTermSafe(strings.ToLower(out), strings.ToLower(name)) {
+			leaked = true
+			out = replaceCaseInsensitive(out, name, actorLabelEN)
+		}
+	}
+
+	return out, leaked
+}
+
+func replaceCaseInsensitive(text, target, replacement string) string {
+	if target == "" {
+		return text
+	}
+	lowerText := strings.ToLower(text)
+	lowerTarget := strings.ToLower(target)
+	var sb strings.Builder
+	idx := 0
+	for {
+		pos := strings.Index(lowerText[idx:], lowerTarget)
+		if pos < 0 {
+			sb.WriteString(text[idx:])
+			break
+		}
+		sb.WriteString(text[idx : idx+pos])
+		sb.WriteString(replacement)
+		idx = idx + pos + len(target)
+	}
+	return sb.String()
+}
+
+func (d *SceneDirector) generateSceneBeatsJSON(
+	ctx context.Context,
+	rc domain.RoomContext,
+	history []domain.Message,
+	beats []BeatPlan,
+	speaker *domain.PlayerCharacterContext,
+	npcFacts map[string][]domain.NPCKnowledgeFact,
+	layer1 Layer1Outcome,
+	priorPublic []SceneBeatOutput,
+	triggerReason string,
+	wp *domain.WorldPack,
+) ([]SceneBeatOutput, error) {
+	if d.completer == nil {
+		return nil, fmt.Errorf("completer unavailable")
+	}
+
+	beatNames := make(map[string]string, len(rc.NPCs)+1)
+	beatNames["narrator"] = "場景旁白"
+	for _, npc := range rc.NPCs {
+		beatNames[npc.ID] = npc.Name
+	}
+
+	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(rc, history, beats, speaker, npcFacts, layer1, priorPublic, beatNames, triggerReason, wp)
+
+	var lastErr error
+	attemptPrompt := userPrompt
+	for attempt := 0; attempt < 2; attempt++ {
+		raw, err := d.completer.Complete(ctx, sysPrompt, attemptPrompt)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := parseAndValidateSceneBeats(raw, beats)
+		if err == nil {
+			return parsed, nil
+		}
+		lastErr = err
+		attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
+	}
+	return nil, lastErr
+}
+
+func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutput, error) {
+	cleaned := extractJSONObject(raw)
+	if cleaned == "" {
+		return nil, fmt.Errorf("empty scene_beats json")
+	}
+	var payload SceneBeatsPayload
+	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
+		return nil, err
+	}
+	if len(payload.Beats) == 0 {
+		return nil, fmt.Errorf("scene_beats returned 0 beats")
+	}
+
+	allowedSpeakers := make(map[string]bool, len(planned))
+	for _, p := range planned {
+		allowedSpeakers[p.SpeakerID] = true
+	}
+
+	out := make([]SceneBeatOutput, 0, len(payload.Beats))
+	for i, b := range payload.Beats {
+		if !b.BeatType.IsValid() {
+			return nil, fmt.Errorf("beat[%d] invalid beat_type %q", i, b.BeatType)
+		}
+		if b.BeatType == BeatTypeNarrator {
+			b.SpeakerID = "narrator"
+		} else if !allowedSpeakers[b.SpeakerID] {
+			return nil, fmt.Errorf("beat[%d] unauthorized speaker_id %q", i, b.SpeakerID)
+		}
+		if b.BeatType == BeatTypeActionOnly {
+			b.Dialogue = nil
+			if strings.TrimSpace(b.Action) == "" {
+				return nil, fmt.Errorf("beat[%d] action_only requires non-empty action", i)
+			}
+		} else {
+			if (b.Dialogue == nil || strings.TrimSpace(*b.Dialogue) == "") && strings.TrimSpace(b.Action) == "" {
+				return nil, fmt.Errorf("beat[%d] requires dialogue or action", i)
+			}
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
+	rc domain.RoomContext,
+	history []domain.Message,
+	beats []BeatPlan,
+	speaker *domain.PlayerCharacterContext,
+	npcFacts map[string][]domain.NPCKnowledgeFact,
+	layer1 Layer1Outcome,
+	priorPublic []SceneBeatOutput,
+	beatNames map[string]string,
+	triggerReason string,
+	wp *domain.WorldPack,
+) (string, string) {
+	pack := resolveWorldPackPtr(wp)
+	sceneDesc := formatSceneDescWithWorld(rc.Scene, &pack)
+	actorLabel := pack.ActorFallbackLabel()
+	eraLabel := pack.CanonicalEraLabel()
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("You are the Layer 3 Multi-Character Scene Performer for %s.\n", fallbackStr(pack.DisplayName, "Storing")))
+	if strings.TrimSpace(pack.GenreRules.WorldPrompt) != "" {
+		sb.WriteString(fmt.Sprintf("World Lore: %s\n", strings.TrimSpace(pack.GenreRules.WorldPrompt)))
+	}
+	sb.WriteString(fmt.Sprintf("Current Scene (%s): %s\n", triggerReason, sceneDesc))
+
+	if len(layer1.FactNotes) > 0 {
+		sb.WriteString("\n[Layer 1 Deterministic Hard Rules — MUST OBEY]\n")
+		for _, note := range layer1.FactNotes {
+			sb.WriteString("- " + note + "\n")
+		}
+	}
+
+	if speaker != nil {
+		sb.WriteString("\n[Player Public Appearance ONLY — hidden name, age, class, and secrets MUST NOT be guessed or leaked]\n")
+		sb.WriteString(formatVisibilityProfileWithWorld(speaker, &pack) + "\n")
+	}
+
+	sb.WriteString("\n[Planned Beats & Per-Character Constraints]\n")
+	for i, b := range beats {
+		if b.BeatType == BeatTypeNarrator {
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write concise evocative English narration ONLY; NEVER speak for characters or leak hidden player names/traits.)\n",
+				i+1, b.BeatType, b.Cue))
+			continue
+		}
+		npc := b.NPC
+		if npc == nil {
+			continue
+		}
+		sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%q persona=%q style=%q goal=%q\n",
+			i+1, b.BeatType, npc.ID, npc.Name, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+		if npc.PersonalityProfile != nil {
+			sb.WriteString("   Personality: " + formatNPCPersonality(npc.PersonalityProfile) + "\n")
+		}
+		if thoughts := d.recentInternalThoughts(rc.RoomID, npc.ID); len(thoughts) > 0 {
+			sb.WriteString("   Recent private internal thoughts (backend-only continuity, NEVER speak aloud): " + strings.Join(thoughts, " | ") + "\n")
+		}
+		if speaker != nil {
+			facts := npcFacts[npc.ID]
+			if len(facts) == 0 {
+				sb.WriteString(fmt.Sprintf("   Known facts about %s (%s): NONE — do NOT reveal unknown real name, exact age, or hidden abilities.\n", actorLabel, eraLabel))
+			} else {
+				var factStrs []string
+				for _, f := range facts {
+					factStrs = append(factStrs, f.FactContent)
+				}
+				sb.WriteString(fmt.Sprintf("   Known facts about %s: %s\n", actorLabel, strings.Join(factStrs, "; ")))
+			}
+		}
+		if b.BeatType == BeatTypeActionOnly {
+			sb.WriteString("   Constraint: beat_type is \"action_only\" -> set \"dialogue\": null and write ONLY a vivid physical action in \"action\" (no spoken words).\n")
+		} else if b.BeatType == BeatTypeInterrupt {
+			sb.WriteString("   Constraint: beat_type is \"interrupt\" -> sharp immediate reaction/interruption grounded in character motivation.\n")
+		}
+	}
+
+	sb.WriteString(`
+[Output Format — Strict JSON ONLY, Canonical English]
+Output ONLY valid JSON:
+{
+  "beats": [
+    {
+      "beat_type": "narrator" | "dialogue" | "action_only" | "interrupt",
+      "speaker_id": "narrator" | "<exact npc speaker_id>",
+      "action": "optional brief English physical action without asterisks",
+      "dialogue": "spoken English dialogue (1-3 sentences), OR null when beat_type is action_only",
+      "internal_thought": "optional brief private inner thought (never shown to players)"
+    }
+  ]
+}
+All "action" and "dialogue" text MUST be in natural, evocative Canonical English.`)
+
+	var ub strings.Builder
+	if len(history) > 0 {
+		ub.WriteString(buildHistoryPromptWithWorld(history, &pack))
+	}
+	if pub := buildPublicBeatContext(priorPublic, beatNames); pub != "" {
+		ub.WriteString("\n" + pub)
+	}
+	return sb.String(), ub.String()
+}
+
+// recordInternalThought stores the latest 1–3 rounds of an NPC's private internal thought
+// strictly in backend memory (never sent to WebSocket clients or storybooks).
+func (d *SceneDirector) recordInternalThought(roomID, npcID, thought string) {
+	t := strings.TrimSpace(thought)
+	if roomID == "" || npcID == "" || t == "" {
+		return
+	}
+	key := roomID + "|" + npcID
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.internalThoughts == nil {
+		d.internalThoughts = make(map[string][]string)
+	}
+	list := append(d.internalThoughts[key], t)
+	if len(list) > 3 {
+		list = list[len(list)-3:]
+	}
+	d.internalThoughts[key] = list
+}
+
+func (d *SceneDirector) recentInternalThoughts(roomID, npcID string) []string {
+	key := roomID + "|" + npcID
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	list := d.internalThoughts[key]
+	if len(list) == 0 {
+		return nil
+	}
+	return append([]string(nil), list...)
+}

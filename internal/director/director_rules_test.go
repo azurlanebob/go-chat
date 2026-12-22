@@ -67,7 +67,7 @@ func TestGreetingFemaleElfQuestionAndEmptyLLMSpawnRecovery(t *testing.T) {
 	}
 }
 
-func TestAutoAdvanceOneMinuteEverySixMessages(t *testing.T) {
+func TestAutoAdvanceOneMinuteEveryThreeMessagesAllTypes(t *testing.T) {
 	repo := repository.NewMemoryMessageRepository()
 	mem := repository.NewMemoryCacheAndBroker()
 	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
@@ -87,42 +87,42 @@ func TestAutoAdvanceOneMinuteEverySixMessages(t *testing.T) {
 	}
 	defer unsub()
 
-	// Round 1 (1 user + 1 NPC = 2 msgs) -> still 18:30
+	// Round 1 (1 user + 1 NPC = 2 msgs) -> still 18:30 (count=2 < 3)
 	if _, err := d.HandleUserMessageWithCharacter(context.Background(), "tavern-1", "u1", "無名旅人", charID, nil, "今天風有點大。"); err != nil {
 		t.Fatalf("round 1 failed: %v", err)
 	}
-	// Round 2 (1 user + 1 NPC = 4 msgs) -> still 18:30
+	rcMid := d.GetOrDefaultRoom("tavern-1")
+	if rcMid.Scene.StarTime == nil || rcMid.Scene.StarTime.Minute != 30 {
+		t.Fatalf("expected minute 30 after 2 messages, got %+v", rcMid.Scene.StarTime)
+	}
+
+	// Round 2 (1 user + 1 NPC = 2 more msgs -> total 4 msgs) -> auto-advances to 18:31 (remainder 1)!
 	if _, err := d.HandleUserMessageWithCharacter(context.Background(), "tavern-1", "u1", "無名旅人", charID, nil, "桌上還有熱茶嗎？"); err != nil {
 		t.Fatalf("round 2 failed: %v", err)
 	}
-	rcMid := d.GetOrDefaultRoom("tavern-1")
-	if rcMid.Scene.StarTime == nil || rcMid.Scene.StarTime.Minute != 30 {
-		t.Fatalf("expected minute 30 after 4 messages, got %+v", rcMid.Scene.StarTime)
-	}
-
-	// Round 3 (1 user + 1 NPC = 6 msgs) -> auto-advances to 18:31!
+	// Round 3 (1 user + 1 NPC = 2 more msgs -> total 3 msgs since 18:31) -> auto-advances to 18:32!
 	if _, err := d.HandleUserMessageWithCharacter(context.Background(), "tavern-1", "u1", "無名旅人", charID, nil, "再坐一會兒好了。"); err != nil {
 		t.Fatalf("round 3 failed: %v", err)
 	}
 
 	rcEnd := d.GetOrDefaultRoom("tavern-1")
-	if rcEnd.Scene.StarTime == nil || rcEnd.Scene.StarTime.Hour != 18 || rcEnd.Scene.StarTime.Minute != 31 {
-		t.Fatalf("expected StarTime to advance to 18:31 after 6 messages, got %+v", rcEnd.Scene.StarTime)
+	if rcEnd.Scene.StarTime == nil || rcEnd.Scene.StarTime.Hour != 18 || rcEnd.Scene.StarTime.Minute != 32 {
+		t.Fatalf("expected StarTime to advance to 18:32 after 6 messages (1 min per 3 msgs), got %+v", rcEnd.Scene.StarTime)
 	}
 	charCtx, _ := repo.GetCharacterVisibility(context.Background(), charID)
-	if charCtx == nil || charCtx.CurrentStarTime == nil || charCtx.CurrentStarTime.Minute != 31 {
-		t.Fatalf("expected character StarTime to advance to 18:31, got %+v", charCtx)
+	if charCtx == nil || charCtx.CurrentStarTime == nil || charCtx.CurrentStarTime.Minute != 32 {
+		t.Fatalf("expected character StarTime to advance to 18:32, got %+v", charCtx)
 	}
 
 	var sawTickSceneUpdate bool
 	for len(ch) > 0 {
 		evt := <-ch
-		if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTime != nil && evt.Scene.StarTime.Minute == 31 {
+		if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTime != nil && evt.Scene.StarTime.Minute >= 31 {
 			sawTickSceneUpdate = true
 		}
 	}
 	if !sawTickSceneUpdate {
-		t.Fatalf("expected scene.updated event broadcasting 18:31 after 6 messages")
+		t.Fatalf("expected scene.updated event broadcasting micro-tick advance")
 	}
 }
 
