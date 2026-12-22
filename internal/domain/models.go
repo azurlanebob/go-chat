@@ -883,8 +883,35 @@ type WSEvent struct {
 	LLMProvider       string                   `json:"llm_provider,omitempty"`
 	LLMModel          string                   `json:"llm_model,omitempty"`
 	LLMFallback       bool                     `json:"llm_fallback,omitempty"`
+	TurnState         string                   `json:"turn_state,omitempty"`
+	TurnReason        string                   `json:"turn_reason,omitempty"`
 	CreatedAt         string                   `json:"created_at,omitempty"`
 	Error             string                   `json:"error,omitempty"`
+}
+
+const (
+	TurnStateThinking   = "thinking"
+	TurnStateWaitingGPU = "waiting_gpu"
+	TurnStateIdle       = "idle"
+)
+
+// LLMLogEntry stores a debug black-box trace for an LLM inference call.
+// Retained for 7 days in TiDB and never exposed via player-facing APIs.
+type LLMLogEntry struct {
+	ID           string         `json:"id"`
+	WorldID      string         `json:"world_id"`
+	RoomID       string         `json:"room_id,omitempty"`
+	RoleType     string         `json:"role_type"`
+	EntityID     string         `json:"entity_id,omitempty"`
+	Provider     string         `json:"provider"`
+	Model        string         `json:"model"`
+	PromptText   string         `json:"prompt_text,omitempty"`
+	RawResponse  string         `json:"raw_response,omitempty"`
+	ParseStatus  string         `json:"parse_status"`
+	ErrorMessage string         `json:"error_message,omitempty"`
+	DurationMs   int64          `json:"duration_ms"`
+	Meta         map[string]any `json:"meta,omitempty"`
+	CreatedAt    string         `json:"created_at"`
 }
 
 var (

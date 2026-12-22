@@ -413,7 +413,7 @@ func (d *SceneDirector) scheduleAnomalyBackstoryGeneration(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
+		tCtx, cancel := context.WithTimeout(bgCtx, d.effectiveLLMTimeout(12*time.Second))
 		defer cancel()
 
 		for _, npc := range candidates {
@@ -421,7 +421,7 @@ func (d *SceneDirector) scheduleAnomalyBackstoryGeneration(
 				return
 			}
 			sysPrompt, userPrompt := BuildAnomalyBackstoryPrompt(npc, &packCopy)
-			raw, err := d.completer.Complete(tCtx, sysPrompt, userPrompt)
+			raw, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
 			if err != nil {
 				if d.logger != nil {
 					d.logger.Warn("director.anomaly_backstory_fallback", "npc_id", npc.ID, "error", err.Error())

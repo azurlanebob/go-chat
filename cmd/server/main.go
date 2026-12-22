@@ -53,7 +53,8 @@ func main() {
 			cache, broker = mem, mem
 		} else {
 			defer store.Close()
-			logger.Info("redis_sentinel.connected", "master", cfg.RedisMasterName, "sentinels", cfg.RedisSentinelHosts)
+			store.SetVRAMLockKey(cfg.VRAMLockKey)
+			logger.Info("redis_sentinel.connected", "master", cfg.RedisMasterName, "sentinels", cfg.RedisSentinelHosts, "vram_lock_key", cfg.VRAMLockKey)
 			cache, broker = store, store
 		}
 	} else {
@@ -85,8 +86,27 @@ func main() {
 		logger.Info("tidb.not_configured_using_memory")
 	}
 
-	// 3. Multi-Provider LLM Streamer with automatic fallback & cooldown (e.g. Groq -> GPTProto -> OpenRouter)
-	var streamer director.LLMStreamer
+	// 3. Multi-Provider LLM Streamer with automatic fallback & cooldown (e.g. Groq -> OpenRouter -> Optional Cloud -> Local Ollama)
+	var (
+		streamer       director.LLMStreamer
+		ollamaProvider *director.OllamaProvider
+	)
+	if cfg.OllamaBaseURL != "" {
+		ollamaProvider = director.NewOllamaProvider(
+			cfg.OllamaBaseURL,
+			cfg.OllamaModel,
+			time.Duration(cfg.OllamaTimeoutSec)*time.Second,
+			logger,
+		)
+		if vramLocker, ok := cache.(director.VRAMLock); ok {
+			ollamaProvider.SetVRAMLock(
+				vramLocker,
+				time.Duration(cfg.VRAMLockTTLSec)*time.Second,
+				time.Duration(cfg.VRAMLockAcquireTimeoutSec)*time.Second,
+			)
+		}
+	}
+
 	switch cfg.LLMProvider {
 	case "gemini":
 		streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
@@ -95,24 +115,38 @@ func main() {
 		streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
 		logger.Info("llm.stub_streamer_enabled")
 	default:
-		if len(cfg.LLMEndpoints) > 0 {
-			chain := make([]director.NamedStreamer, 0, len(cfg.LLMEndpoints))
-			names := make([]string, 0, len(cfg.LLMEndpoints))
-			for _, ep := range cfg.LLMEndpoints {
+		chain := make([]director.NamedStreamer, 0, len(cfg.LLMEndpoints)+1)
+		names := make([]string, 0, len(cfg.LLMEndpoints)+1)
+		hasOllamaInChain := false
+		for _, ep := range cfg.LLMEndpoints {
+			if ep.Name == "ollama" && ollamaProvider != nil {
 				chain = append(chain, director.NamedStreamer{
-					Name:     ep.Name,
-					Model:    ep.Model,
-					Streamer: director.NewOpenAICompatibleStreamer(ep.BaseURL, ep.APIKey, ep.Model),
+					Name:     "ollama",
+					Model:    cfg.OllamaModel,
+					Streamer: ollamaProvider,
 				})
-				names = append(names, fmt.Sprintf("%s(%s)", ep.Name, ep.Model))
+				names = append(names, fmt.Sprintf("ollama(%s)", cfg.OllamaModel))
+				hasOllamaInChain = true
+				continue
 			}
-			if len(chain) == 1 {
-				streamer = chain[0].Streamer
-				logger.Info("llm.openai_compatible_enabled", "provider", chain[0].Name, "model", chain[0].Model)
-			} else {
-				streamer = director.NewFallbackStreamer(chain, cfg.LLMFallbackCooldown, logger)
-				logger.Info("llm.fallback_router_enabled", "chain", names, "cooldown_sec", int(cfg.LLMFallbackCooldown.Seconds()))
-			}
+			chain = append(chain, director.NamedStreamer{
+				Name:     ep.Name,
+				Model:    ep.Model,
+				Streamer: director.NewOpenAICompatibleStreamer(ep.BaseURL, ep.APIKey, ep.Model),
+			})
+			names = append(names, fmt.Sprintf("%s(%s)", ep.Name, ep.Model))
+		}
+		if ollamaProvider != nil && !hasOllamaInChain {
+			chain = append(chain, director.NamedStreamer{
+				Name:     "ollama",
+				Model:    cfg.OllamaModel,
+				Streamer: ollamaProvider,
+			})
+			names = append(names, fmt.Sprintf("ollama(%s)", cfg.OllamaModel))
+		}
+		if len(chain) > 0 {
+			streamer = director.NewFallbackStreamer(chain, cfg.LLMFallbackCooldown, logger)
+			logger.Info("llm.fallback_router_enabled", "chain", names, "cooldown_sec", int(cfg.LLMFallbackCooldown.Seconds()))
 		} else if cfg.GeminiAPIKey != "" {
 			streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
 			logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
@@ -142,7 +176,10 @@ func main() {
 		logger,
 	)
 	if vramLocker, ok := cache.(director.VRAMLock); ok && comfyGen.Configured() {
-		comfyGen.SetVRAMLock(vramLocker, time.Duration(cfg.ComfyUITimeoutSec+30)*time.Second)
+		comfyGen.SetVRAMLock(vramLocker, time.Duration(cfg.VRAMLockTTLSec)*time.Second)
+	}
+	if ollamaProvider != nil && comfyGen.Configured() {
+		comfyGen.SetOllamaUnloader(ollamaProvider)
 	}
 	workersGen := director.NewCloudflareWorkersAIGenerator(cfg.CloudflareAccountID, cfg.CloudflareAIToken, cfg.CloudflareAIModel)
 	r2Uploader := repository.NewCloudflareR2Uploader(cfg.CloudflareAccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2BucketName, cfg.R2PublicURL)

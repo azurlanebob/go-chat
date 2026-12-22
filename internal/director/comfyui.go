@@ -48,6 +48,11 @@ type VRAMLock interface {
 	AcquireVRAMLock(ctx context.Context, owner string, ttl time.Duration) (release func(context.Context) error, err error)
 }
 
+// OllamaUnloader evicts a loaded LLM from 16GB VRAM before ComfyUI renders an image.
+type OllamaUnloader interface {
+	UnloadModel(ctx context.Context) error
+}
+
 // ComfyUINodeIDs identifies the dynamic override node IDs inside a ComfyUI API workflow JSON.
 type ComfyUINodeIDs struct {
 	PositiveNodeID   string
@@ -66,9 +71,10 @@ type ComfyUIGenerator struct {
 	timeout      time.Duration
 	maxRetries   int
 	vramLockTTL  time.Duration
-	httpClient   *http.Client
-	vramLock     VRAMLock
-	logger       *slog.Logger
+	httpClient     *http.Client
+	vramLock       VRAMLock
+	ollamaUnloader OllamaUnloader
+	logger         *slog.Logger
 }
 
 func NewComfyUIGenerator(
@@ -114,6 +120,10 @@ func (g *ComfyUIGenerator) SetVRAMLock(lock VRAMLock, ttl time.Duration) {
 	if ttl > 0 {
 		g.vramLockTTL = ttl
 	}
+}
+
+func (g *ComfyUIGenerator) SetOllamaUnloader(unloader OllamaUnloader) {
+	g.ollamaUnloader = unloader
 }
 
 func (g *ComfyUIGenerator) SetHTTPClientForTest(client *http.Client) {
@@ -309,6 +319,13 @@ func (g *ComfyUIGenerator) GenerateAvatar(ctx context.Context, req AvatarGenerat
 				_ = release(relCtx)
 			}
 		}()
+		if g.ollamaUnloader != nil {
+			unloadCtx, unloadCancel := context.WithTimeout(ctx, 3*time.Second)
+			if uErr := g.ollamaUnloader.UnloadModel(unloadCtx); uErr != nil && g.logger != nil {
+				g.logger.Warn("comfyui.ollama_unload_failed_continuing", "error", uErr.Error())
+			}
+			unloadCancel()
+		}
 	}
 
 	var lastErr error
@@ -344,6 +361,13 @@ func (g *ComfyUIGenerator) executeOnce(ctx context.Context, workflow map[string]
 	if err != nil {
 		return AvatarGenerateResult{}, err
 	}
+	// Always release ComfyUI VRAM models after /prompt submission (even on poll/view failure)
+	// so Ollama fallback can reload cleanly onto 16GB VRAM.
+	defer func() {
+		freeCtx, freeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = g.FreeVRAM(freeCtx)
+		freeCancel()
+	}()
 
 	imgRef, err := g.pollHistoryForImage(runCtx, promptID, outputNodeID)
 	if err != nil {
@@ -357,11 +381,6 @@ func (g *ComfyUIGenerator) executeOnce(ctx context.Context, workflow map[string]
 	if !isValidImageBytes(imgBytes) {
 		return AvatarGenerateResult{}, fmt.Errorf("comfyui returned invalid or empty image payload (%d bytes)", len(imgBytes))
 	}
-
-	// Release ComfyUI VRAM models right after fetching image bytes so Ollama fallback can load cleanly on 16GB VRAM.
-	freeCtx, freeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = g.FreeVRAM(freeCtx)
-	freeCancel()
 
 	return AvatarGenerateResult{
 		ImageBytes:  imgBytes,

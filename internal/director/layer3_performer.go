@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
@@ -341,15 +342,23 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 
 	var lastErr error
 	attemptPrompt := userPrompt
+	callCtx := WithOllamaFormat(ctx, "json")
 	for attempt := 0; attempt < 2; attempt++ {
-		raw, err := d.completer.Complete(ctx, sysPrompt, attemptPrompt)
+		meta := &LLMCallMeta{}
+		attemptCtx := WithLLMCallMeta(callCtx, meta)
+		started := time.Now()
+		raw, err := d.completer.Complete(attemptCtx, sysPrompt, attemptPrompt)
+		elapsedMs := time.Since(started).Milliseconds()
 		if err != nil {
+			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, "", "error", err, elapsedMs)
 			return nil, err
 		}
 		parsed, err := parseAndValidateSceneBeats(raw, beats)
 		if err == nil {
+			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "ok", nil, elapsedMs)
 			return parsed, nil
 		}
+		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "parse_error", err, elapsedMs)
 		lastErr = err
 		attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
 	}

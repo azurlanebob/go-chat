@@ -60,7 +60,7 @@ Output JSON ONLY:
 
 	user := fmt.Sprintf("Current location: %s\nPlayer input: %s\nCanonical English: %s",
 		req.Room.Scene.Location, req.UserContent, req.CanonicalContent)
-	raw, err := e.Completer.Complete(ctx, sys, user)
+	raw, err := e.Completer.Complete(WithOllamaFormat(ctx, "json"), sys, user)
 	if err != nil {
 		return nil, err
 	}
@@ -558,7 +558,7 @@ func (d *SceneDirector) scheduleMajorEventNPCLazyEval(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(bgCtx, 20*time.Second)
+		tCtx, cancel := context.WithTimeout(bgCtx, d.effectiveLLMTimeout(20*time.Second))
 		defer cancel()
 
 		for _, npc := range rcCopy.NPCs {
@@ -612,16 +612,25 @@ Given a major world event at an anchored NPC's home location, output ONLY valid 
 {"short_term_goal":"concise Traditional Chinese immediate goal","location":"temporary nearby location name"}`, fallbackStr(wp.DisplayName, "Storing"))
 		usr := fmt.Sprintf("NPC: %s (%s), life_goal=%q\nLocation: %s became %s (%s)",
 			npc.Name, npc.RPGClass, npc.LifeGoal, loc.Name, ev.Status, ev.SummaryEN)
-		if raw, err := d.completer.Complete(ctx, sys, usr); err == nil {
+		meta := &LLMCallMeta{}
+		callCtx := WithLLMCallMeta(WithOllamaFormat(WithOllamaThink(ctx, true), "json"), meta)
+		started := time.Now()
+		raw, err := d.completer.Complete(callCtx, sys, usr)
+		elapsedMs := time.Since(started).Milliseconds()
+		if err == nil {
 			if cleaned := extractJSONObject(raw); cleaned != "" {
 				var parsed struct {
 					ShortTermGoal string `json:"short_term_goal"`
 					Location      string `json:"location"`
 				}
 				if json.Unmarshal([]byte(cleaned), &parsed) == nil && strings.TrimSpace(parsed.ShortTermGoal) != "" {
+					d.recordLLMLogFromMeta(wp.ID, "", "lazy_goal", npc.ID, meta, sys+"\n\n"+usr, raw, "ok", nil, elapsedMs)
 					return strings.TrimSpace(parsed.ShortTermGoal), fallbackStr(strings.TrimSpace(parsed.Location), loc.Name)
 				}
 			}
+			d.recordLLMLogFromMeta(wp.ID, "", "lazy_goal", npc.ID, meta, sys+"\n\n"+usr, raw, "parse_error", nil, elapsedMs)
+		} else {
+			d.recordLLMLogFromMeta(wp.ID, "", "lazy_goal", npc.ID, meta, sys+"\n\n"+usr, "", "error", err, elapsedMs)
 		}
 	}
 

@@ -39,6 +39,7 @@ type MemoryMessageRepository struct {
 	locations       map[string]domain.Location
 	entityStates    []domain.WorldEntityState
 	locationVisuals map[string][]domain.LocationVisual
+	llmLogs         []domain.LLMLogEntry
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
@@ -759,4 +760,28 @@ func (r *MemoryMessageRepository) FetchMessagesByCausality(_ context.Context, ro
 		}
 	}
 	return filtered, nil
+}
+
+func (r *MemoryMessageRepository) SaveLLMLog(_ context.Context, entry domain.LLMLogEntry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if entry.ID == "" {
+		entry.ID = domain.NewULID()
+	}
+	if entry.WorldID == "" {
+		entry.WorldID = domain.DefaultWorldID
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	r.llmLogs = append(r.llmLogs, entry)
+	return nil
+}
+
+func (r *MemoryMessageRepository) ListLLMLogs() []domain.LLMLogEntry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]domain.LLMLogEntry, len(r.llmLogs))
+	copy(out, r.llmLogs)
+	return out
 }

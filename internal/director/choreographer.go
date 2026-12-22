@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
@@ -458,18 +459,27 @@ func (d *SceneDirector) choreographWithCompleter(
 
 	var lastErr error
 	promptForAttempt := userPrompt
+	callCtx := WithOllamaFormat(WithOllamaThink(ctx, true), "json")
 	for attempt := 0; attempt < 2; attempt++ {
-		raw, err := d.completer.Complete(ctx, sysPrompt, promptForAttempt)
+		meta := &LLMCallMeta{}
+		attemptCtx := WithLLMCallMeta(callCtx, meta)
+		started := time.Now()
+		raw, err := d.completer.Complete(attemptCtx, sysPrompt, promptForAttempt)
+		elapsedMs := time.Since(started).Milliseconds()
 		if err != nil {
+			d.recordLLMLogFromMeta(fallbackStr(wp.ID, rc.WorldID), rc.RoomID, "gm_choreography", "", meta, sysPrompt+"\n\n"+promptForAttempt, "", "error", err, elapsedMs)
 			lastErr = err
 			break
 		}
 		plan, parseErr := parseChoreographyPlanJSON(raw)
 		if parseErr != nil {
+			d.recordLLMLogFromMeta(fallbackStr(wp.ID, rc.WorldID), rc.RoomID, "gm_choreography", "", meta, sysPrompt+"\n\n"+promptForAttempt, raw, "parse_error", parseErr, elapsedMs)
 			lastErr = parseErr
 		} else if valErr := ValidateChoreographyPlan(plan, present); valErr != nil {
+			d.recordLLMLogFromMeta(fallbackStr(wp.ID, rc.WorldID), rc.RoomID, "gm_choreography", "", meta, sysPrompt+"\n\n"+promptForAttempt, raw, "validation_error", valErr, elapsedMs)
 			lastErr = valErr
 		} else {
+			d.recordLLMLogFromMeta(fallbackStr(wp.ID, rc.WorldID), rc.RoomID, "gm_choreography", "", meta, sysPrompt+"\n\n"+promptForAttempt, raw, "ok", nil, elapsedMs)
 			plan.SpeakersDecided = true
 			plan.DecisionSource = "llm_choreographer"
 			return plan, true

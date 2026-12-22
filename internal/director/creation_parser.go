@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
@@ -167,16 +168,24 @@ func (d *SceneDirector) ParseCharacterCreation(ctx context.Context, req Characte
 		lastErr error
 	)
 	attemptPrompt := userPrompt
+	callCtx := WithOllamaFormat(ctx, "json")
 	for attempt := 0; attempt < 2; attempt++ {
-		raw, err := d.completer.Complete(ctx, sysPrompt, attemptPrompt)
+		meta := &LLMCallMeta{}
+		attemptCtx := WithLLMCallMeta(callCtx, meta)
+		started := time.Now()
+		raw, err := d.completer.Complete(attemptCtx, sysPrompt, attemptPrompt)
+		elapsedMs := time.Since(started).Milliseconds()
 		if err != nil {
+			d.recordLLMLogFromMeta(wp.ID, "", "creation_parser", "", meta, sysPrompt+"\n\n"+attemptPrompt, "", "error", err, elapsedMs)
 			return nil, fmt.Errorf("%w: %v", ErrLLMUnavailable, err)
 		}
 		p, err := parseRawLLMCreationJSON(raw)
 		if err == nil {
+			d.recordLLMLogFromMeta(wp.ID, "", "creation_parser", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "ok", nil, elapsedMs)
 			parsed = p
 			break
 		}
+		d.recordLLMLogFromMeta(wp.ID, "", "creation_parser", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "parse_error", err, elapsedMs)
 		lastErr = err
 		attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
 	}

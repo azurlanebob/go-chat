@@ -1558,3 +1558,56 @@ func containsStr(slice []string, target string) bool {
 	}
 	return false
 }
+
+// SaveLLMLog persists an LLM debug trace entry into TiDB llm_logs (pruned after 7 days by laravel-api).
+func (r *TiDBMessageRepository) SaveLLMLog(ctx context.Context, entry domain.LLMLogEntry) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	id := entry.ID
+	if id == "" {
+		id = domain.NewULID()
+	}
+	worldID := entry.WorldID
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	parseStatus := entry.ParseStatus
+	if parseStatus == "" {
+		parseStatus = "ok"
+	}
+	var metaJSON []byte
+	if len(entry.Meta) > 0 {
+		var err error
+		metaJSON, err = json.Marshal(entry.Meta)
+		if err != nil {
+			metaJSON = nil
+		}
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, entry.CreatedAt)
+	if err != nil {
+		createdAt = time.Now().UTC()
+	}
+
+	const q = `
+		INSERT INTO llm_logs (id, world_id, room_id, role_type, entity_id, provider, model, prompt_text, raw_response, parse_status, error_message, duration_ms, meta, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	_, err = r.db.ExecContext(ctx, q,
+		id,
+		worldID,
+		nullableStr(entry.RoomID),
+		fallbackStrRepo(entry.RoleType, "unknown"),
+		nullableStr(entry.EntityID),
+		fallbackStrRepo(entry.Provider, "unknown"),
+		fallbackStrRepo(entry.Model, "unknown"),
+		nullableStr(entry.PromptText),
+		nullableStr(entry.RawResponse),
+		parseStatus,
+		nullableStr(entry.ErrorMessage),
+		entry.DurationMs,
+		nullableBytes(metaJSON),
+		createdAt,
+	)
+	return err
+}

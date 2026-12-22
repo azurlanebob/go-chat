@@ -17,8 +17,9 @@ import (
 
 // RedisSentinelStore implements both HotCache and PubSubBroker backed by Redis Sentinel HA.
 type RedisSentinelStore struct {
-	client *redis.Client
-	logger *slog.Logger
+	client      *redis.Client
+	logger      *slog.Logger
+	vramLockKey string
 }
 
 func NewRedisSentinelStore(masterName string, sentinelAddrs []string, password string, logger *slog.Logger) (*RedisSentinelStore, error) {
@@ -39,14 +40,27 @@ func NewRedisSentinelStore(masterName string, sentinelAddrs []string, password s
 		return nil, fmt.Errorf("ping redis sentinel: %w", err)
 	}
 
-	return &RedisSentinelStore{client: client, logger: logger}, nil
+	return &RedisSentinelStore{client: client, logger: logger, vramLockKey: defaultVRAMLockKey}, nil
+}
+
+func (s *RedisSentinelStore) SetVRAMLockKey(key string) {
+	if key != "" {
+		s.vramLockKey = key
+	}
+}
+
+func (s *RedisSentinelStore) effectiveVRAMLockKey() string {
+	if s != nil && s.vramLockKey != "" {
+		return s.vramLockKey
+	}
+	return defaultVRAMLockKey
 }
 
 func (s *RedisSentinelStore) Close() error {
 	return s.client.Close()
 }
 
-const vramLockKey = "azurlane:vram:gpu_lock"
+const defaultVRAMLockKey = "lock:gpu:win11"
 
 var releaseVRAMLockScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -55,21 +69,63 @@ end
 return 0
 `)
 
-// AcquireVRAMLock acquires a distributed GPU/VRAM mutex in Redis Sentinel so local
-// ComfyUI rendering and local Ollama inference never contend for 16GB VRAM concurrently.
+var renewVRAMLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`)
+
+// AcquireVRAMLock acquires a distributed GPU/VRAM mutex in Redis Sentinel with automatic
+// TTL renewal heartbeat so local ComfyUI rendering and local Ollama inference strictly
+// maintain concurrency=1 across pods without premature expiry or deadlocks.
 func (s *RedisSentinelStore) AcquireVRAMLock(ctx context.Context, owner string, ttl time.Duration) (func(context.Context) error, error) {
 	if ttl <= 0 {
 		ttl = 210 * time.Second
 	}
+	lockKey := s.effectiveVRAMLockKey()
 	token := fmt.Sprintf("%s:%s", owner, domain.NewULID())
 	for {
-		ok, err := s.client.SetNX(ctx, vramLockKey, token, ttl).Result()
+		ok, err := s.client.SetNX(ctx, lockKey, token, ttl).Result()
 		if err != nil {
 			return nil, fmt.Errorf("redis setnx vram lock: %w", err)
 		}
 		if ok {
+			stopRenew := make(chan struct{})
+			renewDone := make(chan struct{})
+			renewInterval := ttl / 3
+			if renewInterval < 5*time.Second {
+				renewInterval = 5 * time.Second
+			}
+			ttlMs := ttl.Milliseconds()
+			go func() {
+				defer close(renewDone)
+				ticker := time.NewTicker(renewInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopRenew:
+						return
+					case <-ticker.C:
+						rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						_, rErr := renewVRAMLockScript.Run(rCtx, s.client, []string{lockKey}, token, ttlMs).Result()
+						cancel()
+						if rErr != nil && s.logger != nil {
+							s.logger.Warn("vram_lock.renew_failed", "key", lockKey, "error", rErr.Error())
+						}
+					}
+				}
+			}()
+
+			var once sync.Once
 			return func(relCtx context.Context) error {
-				return releaseVRAMLockScript.Run(relCtx, s.client, []string{vramLockKey}, token).Err()
+				var relErr error
+				once.Do(func() {
+					close(stopRenew)
+					<-renewDone
+					relErr = releaseVRAMLockScript.Run(relCtx, s.client, []string{lockKey}, token).Err()
+				})
+				return relErr
 			}, nil
 		}
 		select {

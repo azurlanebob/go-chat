@@ -63,6 +63,7 @@ type SceneDirector struct {
 	memRepo            repository.NPCMemoryRepository
 	economyRepo        repository.EconomyRepository
 	timelineRepo       repository.WorldTimelineRepository
+	llmLogRepo         repository.LLMLogRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -91,6 +92,7 @@ type SceneDirector struct {
 	roomLocales        map[string]map[string]string
 	pending            map[string]pendingTimeTurn
 	lastAutoTransition map[string]time.Time
+	activeTurns        map[string]bool
 	inFlightBackfill   map[string]bool
 	inFlightAvatar     map[string]bool
 	npcAvatarCooldown  map[string]time.Time
@@ -99,6 +101,8 @@ type SceneDirector struct {
 	avatarDailyCount   int
 	avatarQueue        chan avatarJob
 	avatarWorkerOnce   sync.Once
+	llmLogQueue        chan domain.LLMLogEntry
+	llmLogWorkerOnce   sync.Once
 	bgMu               sync.Mutex
 	bgCond             *sync.Cond
 	bgActive           int
@@ -151,6 +155,10 @@ func NewSceneDirector(
 	if tlr, ok := repo.(repository.WorldTimelineRepository); ok {
 		timelineRepo = tlr
 	}
+	var llmLogRepo repository.LLMLogRepository
+	if lr, ok := repo.(repository.LLMLogRepository); ok {
+		llmLogRepo = lr
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -182,6 +190,7 @@ func NewSceneDirector(
 		memRepo:            memRepo,
 		economyRepo:        economyRepo,
 		timelineRepo:       timelineRepo,
+		llmLogRepo:         llmLogRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -204,11 +213,13 @@ func NewSceneDirector(
 		roomLocales:        make(map[string]map[string]string),
 		pending:            make(map[string]pendingTimeTurn),
 		lastAutoTransition: make(map[string]time.Time),
+		activeTurns:        make(map[string]bool),
 		inFlightBackfill:   make(map[string]bool),
 		inFlightAvatar:     make(map[string]bool),
 		npcAvatarCooldown:  make(map[string]time.Time),
 		internalThoughts:   make(map[string][]string),
 		avatarQueue:        make(chan avatarJob, 64),
+		llmLogQueue:        make(chan domain.LLMLogEntry, 256),
 	}
 	d.bgCond = sync.NewCond(&d.bgMu)
 	return d
@@ -794,6 +805,12 @@ func (d *SceneDirector) HydrateSceneForViewer(ctx context.Context, scene domain.
 // updates anchored vs companion NPC presence, persists to TiDB/Redis, broadcasts scene.updated,
 // and triggers narrator + NPC reactions.
 func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next domain.SceneSnapshot, characterID string) ([]domain.Message, error) {
+	ctx, _, releaseTurn, ok := d.tryAcquireTurn(ctx, roomID, characterID)
+	if !ok {
+		return nil, ErrTurnInProgress
+	}
+	defer releaseTurn()
+
 	ctx, span := directorTracer.Start(ctx, "ws.scene_update", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 	span.SetAttributes(
@@ -897,6 +914,12 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	content string,
 	sourceLocale string,
 ) ([]domain.Message, error) {
+	ctx, _, releaseTurn, ok := d.tryAcquireTurn(ctx, roomID, characterID)
+	if !ok {
+		return nil, ErrTurnInProgress
+	}
+	defer releaseTurn()
+
 	srcLocale := domain.NormalizeLocale(sourceLocale)
 	ctx, span := directorTracer.Start(ctx, "ws.user_message", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
@@ -1224,7 +1247,7 @@ func (d *SceneDirector) scheduleBackgroundExtraction(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		timeoutCtx, cancel := context.WithTimeout(extractCtx, 20*time.Second)
+		timeoutCtx, cancel := context.WithTimeout(extractCtx, d.effectiveLLMTimeout(20*time.Second))
 		defer cancel()
 		d.runBackgroundExtraction(timeoutCtx, rc, userMsg, speakerCopy)
 	}()
@@ -1237,6 +1260,19 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	roomID string,
 	confirm domain.TimeAdvanceConfirmation,
 ) ([]domain.Message, error) {
+	charID := confirm.CharacterID
+	d.mu.RLock()
+	if pendingPeek, exists := d.pending[confirm.PendingID]; exists && charID == "" {
+		charID = pendingPeek.Confirmation.CharacterID
+	}
+	d.mu.RUnlock()
+
+	ctx, _, releaseTurn, ok := d.tryAcquireTurn(ctx, roomID, charID)
+	if !ok {
+		return nil, ErrTurnInProgress
+	}
+	defer releaseTurn()
+
 	d.mu.Lock()
 	pending, ok := d.pending[confirm.PendingID]
 	if ok {
@@ -1494,8 +1530,13 @@ func (d *SceneDirector) runBackgroundExtraction(
 	wp := d.resolveWorldPack(ctx, worldID)
 
 	sysPrompt, userPrompt := BuildExtractionPromptsWithWorld(speaker, rc, history, userMsg.Content, inRoomKnowledge, wp)
-	rawJSON, err := d.completer.Complete(ctx, sysPrompt, userPrompt)
+	meta := &LLMCallMeta{}
+	llmCtx := WithLLMCallMeta(WithOllamaFormat(ctx, "json"), meta)
+	started := time.Now()
+	rawJSON, err := d.completer.Complete(llmCtx, sysPrompt, userPrompt)
+	elapsedMs := time.Since(started).Milliseconds()
 	if err != nil {
+		d.recordLLMLogFromMeta(worldID, rc.RoomID, "extractor", speaker.ID, meta, sysPrompt+"\n\n"+userPrompt, "", "error", err, elapsedMs)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		if d.logger != nil {
@@ -1506,12 +1547,14 @@ func (d *SceneDirector) runBackgroundExtraction(
 
 	delta, err := ParseExtractionDelta(rawJSON)
 	if err != nil {
+		d.recordLLMLogFromMeta(worldID, rc.RoomID, "extractor", speaker.ID, meta, sysPrompt+"\n\n"+userPrompt, rawJSON, "parse_error", err, elapsedMs)
 		span.RecordError(err)
 		if d.logger != nil {
 			d.logger.Warn("director.extraction_parse_failed", "character_id", speaker.ID, "error", err.Error())
 		}
 		return
 	}
+	d.recordLLMLogFromMeta(worldID, rc.RoomID, "extractor", speaker.ID, meta, sysPrompt+"\n\n"+userPrompt, rawJSON, "ok", nil, elapsedMs)
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	updated, changes, addedFacts, hasChanges := ApplyExtractionDeltaWithKnowledge(speaker, delta, rc, userMsg.SenderID, now, wp, inRoomKnowledge)
@@ -2348,6 +2391,7 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 
 		firstChunk := true
+		turnStarted := time.Now()
 		fullContent, err := d.streamer.StreamTurn(turnCtx, *rc, history, turn, reason, func(chunk string) error {
 			evt := domain.WSEvent{
 				Type:        "message.stream.delta",
@@ -2409,6 +2453,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			return nil
 		})
 		if err != nil {
+			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, string(turn.SenderType), turn.SenderID, turnMeta, "", fullContent, "error", err, time.Since(turnStarted).Milliseconds())
 			turnSpan.RecordError(err)
 			turnSpan.SetStatus(codes.Error, err.Error())
 			turnSpan.End()
@@ -2426,6 +2471,7 @@ func (d *SceneDirector) executeSequentialTurns(
 		if turn.SenderType == domain.SenderNPC {
 			fullContent, _ = sanitizeSecretLeakage(fullContent, turn.KnownFacts, speaker, wp)
 		}
+		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, string(turn.SenderType), turn.SenderID, turnMeta, "", fullContent, "ok", nil, time.Since(turnStarted).Milliseconds())
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
 		turnSpan.End()
 
@@ -3434,8 +3480,11 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 		if timeout <= 0 {
 			timeout = 2 * time.Second
 		}
+		if timeout >= 2*time.Second {
+			timeout = d.effectiveLLMTimeout(timeout)
+		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
-		rawJSON, err := d.completer.Complete(tCtx, sysPrompt, userPrompt)
+		rawJSON, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
 		cancel()
 		if err != nil {
 			if d.logger != nil {
@@ -3555,7 +3604,7 @@ func (d *SceneDirector) translateWithFallbackWorld(ctx context.Context, text, sr
 	if t == nil || strings.TrimSpace(text) == "" {
 		return text
 	}
-	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(15*time.Second))
 	defer cancel()
 	translated, err := translateTextWithWorld(tCtx, t, text, srcLocale, dstLocale, wp)
 	if err != nil {
@@ -3602,7 +3651,7 @@ func (d *SceneDirector) translateToLocalesWithWorld(
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
-			tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(15*time.Second))
 			defer cancel()
 			tr, err := translateTextWithWorld(tCtx, t, text, srcLocale, target, wp)
 			if err != nil {
@@ -3738,7 +3787,7 @@ func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Mes
 	go func() {
 		defer d.finishBgTask()
 		defer d.releaseBackfillBatch(roomID, locale, pending)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), d.effectiveLLMTimeout(30*time.Second))
 		defer cancel()
 		d.backfillTranslations(ctx, roomID, pending, locale)
 	}()
@@ -3758,7 +3807,7 @@ func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []str
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), d.effectiveLLMTimeout(30*time.Second))
 		defer cancel()
 		msgs, err := d.transRepo.GetMessagesByIDs(ctx, msgIDs)
 		if err != nil || len(msgs) == 0 {
@@ -3850,7 +3899,7 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 			srcForTrans = "auto"
 		}
 		wp := d.resolveWorldPack(ctx, fallbackStr(m.WorldID, roomWorldID))
-		tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
 		tr, err := translateTextWithWorld(tCtx, t, canonical, srcForTrans, locale, wp)
 		cancel()
 		if err != nil {
@@ -3951,7 +4000,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(checkCtx, 15*time.Second)
+		tCtx, cancel := context.WithTimeout(checkCtx, d.effectiveLLMTimeout(15*time.Second))
 		defer cancel()
 
 		// 1. Check all present NPCs for missing initial avatars (initial_spawn / lazy backfill)
@@ -3990,8 +4039,8 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 			delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
 		} else {
 			sysPrompt, userPrompt := BuildAvatarChangePromptsWithWorld(rcCopy, roundText, &packCopy)
-			llmCtx, llmCancel := context.WithTimeout(tCtx, 8*time.Second)
-			rawJSON, err := d.completer.Complete(llmCtx, sysPrompt, userPrompt)
+			llmCtx, llmCancel := context.WithTimeout(tCtx, d.effectiveLLMTimeout(8*time.Second))
+			rawJSON, err := d.completer.Complete(WithOllamaFormat(llmCtx, "json"), sysPrompt, userPrompt)
 			llmCancel()
 			if err == nil {
 				if parsed, pErr := ParseAvatarChangeDelta(rawJSON); pErr == nil {

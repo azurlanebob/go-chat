@@ -104,7 +104,7 @@ func (e *DefaultAssetActionExtractor) extractWithLLM(ctx context.Context, req As
 	sb.WriteString(`{"op":"transfer_currency","from_owner_type":"character","from_owner_id":"char-id","to_owner_type":"npc","to_owner_id":"npc-id","currency_id":"orion_standard","amount_base_units":10,"item_query":"","template_code":"","quantity":1,"is_consume":false,"placement_state":"","placement_note":"","emotion_tag":""}`)
 
 	userPrompt := fmt.Sprintf("Player input: %s\nCanonical English: %s", req.UserContent, req.CanonicalContent)
-	raw, err := e.Completer.Complete(ctx, sb.String(), userPrompt)
+	raw, err := e.Completer.Complete(WithOllamaFormat(ctx, "json"), sb.String(), userPrompt)
 	if err != nil {
 		return nil, err
 	}

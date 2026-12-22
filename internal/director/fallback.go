@@ -54,11 +54,26 @@ type LLMStatusReporter interface {
 	StatusSnapshot() domain.LLMStatusSnapshot
 }
 
-// LLMCallMeta carries the resolved provider/model for a single StreamTurn or Complete call via context.
+// LLMCallStats holds inference response and hardware metrics captured during a provider call.
+type LLMCallStats struct {
+	RawResponse           string
+	DurationMs            int64
+	TotalDurationNs       int64
+	LoadDurationNs        int64
+	PromptEvalDurationNs  int64
+	PromptEvalCachedCount int
+	PromptEvalCount       int
+	EvalCount             int
+	Think                 bool
+}
+
+// LLMCallMeta carries the resolved provider/model, prompt, and metrics for a single StreamTurn or Complete call via context.
 type LLMCallMeta struct {
 	Provider     string
 	Model        string
 	FallbackUsed bool
+	PromptText   string
+	Stats        LLMCallStats
 }
 
 type llmCallMetaKey struct{}
@@ -67,11 +82,31 @@ func WithLLMCallMeta(ctx context.Context, meta *LLMCallMeta) context.Context {
 	return context.WithValue(ctx, llmCallMetaKey{}, meta)
 }
 
+func LLMCallMetaFromContext(ctx context.Context) *LLMCallMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(llmCallMetaKey{}).(*LLMCallMeta)
+	return meta
+}
+
 func recordLLMCallMeta(ctx context.Context, provider, model string, fallbackUsed bool) {
-	if meta, ok := ctx.Value(llmCallMetaKey{}).(*LLMCallMeta); ok && meta != nil {
+	if meta := LLMCallMetaFromContext(ctx); meta != nil {
 		meta.Provider = provider
 		meta.Model = model
 		meta.FallbackUsed = fallbackUsed
+	}
+}
+
+func recordLLMCallPrompt(ctx context.Context, prompt string) {
+	if meta := LLMCallMetaFromContext(ctx); meta != nil {
+		meta.PromptText = prompt
+	}
+}
+
+func recordLLMCallStats(ctx context.Context, stats LLMCallStats) {
+	if meta := LLMCallMetaFromContext(ctx); meta != nil {
+		meta.Stats = stats
 	}
 }
 
