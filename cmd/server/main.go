@@ -176,6 +176,7 @@ func main() {
 	}
 
 	handler := httpapi.NewHandler(hotPathSvc, sceneDirector, broker, logger)
+	handler.SetInternalToken(cfg.InternalAPIToken)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

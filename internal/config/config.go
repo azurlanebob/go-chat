@@ -56,6 +56,7 @@ type Config struct {
 	NewRelicLicenseKey  string
 	OtelEndpoint        string
 	ServiceName         string
+	InternalAPIToken    string
 }
 
 func Load() Config {
@@ -173,6 +174,7 @@ func Load() Config {
 		NewRelicLicenseKey:  strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
 		OtelEndpoint:        strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
 		ServiceName:         getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),
+		InternalAPIToken:    strings.TrimSpace(os.Getenv("INTERNAL_API_TOKEN")),
 	}
 }
 

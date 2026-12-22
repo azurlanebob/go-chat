@@ -925,6 +925,10 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if senderName == "" {
 		senderName = wp.ActorFallbackLabel()
 	}
+	// Canonical Rule §2.1 & §3.1: self-chosen personal names remain 100% hidden until disclosed to NPCs.
+	if speaker != nil && speaker.ID != "" {
+		senderName = d.resolvePublicSenderLabel(ctx, rc, speaker, senderName, wp)
+	}
 
 	// Bind scene StarTime to the active character's personal timeline if available
 	cal := calendarForSceneWithWorld(rc.Scene, wp)
@@ -1510,7 +1514,7 @@ func (d *SceneDirector) runBackgroundExtraction(
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	updated, changes, addedFacts, hasChanges := ApplyExtractionDeltaWithWorld(speaker, delta, rc, userMsg.SenderID, now, wp)
+	updated, changes, addedFacts, hasChanges := ApplyExtractionDeltaWithKnowledge(speaker, delta, rc, userMsg.SenderID, now, wp, inRoomKnowledge)
 	if !hasChanges {
 		return
 	}
@@ -1549,6 +1553,42 @@ func (d *SceneDirector) runBackgroundExtraction(
 		NPCKnowledgeAdded: persistedFacts,
 		CreatedAt:         now,
 	})
+}
+
+func (d *SceneDirector) resolvePublicSenderLabel(
+	ctx context.Context,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	requestedName string,
+	wp *domain.WorldPack,
+) string {
+	fallback := wp.ActorFallbackLabel()
+	if speaker == nil || speaker.ID == "" {
+		return fallbackStr(requestedName, fallback)
+	}
+	trimmed := strings.TrimSpace(requestedName)
+	if trimmed == "" || trimmed == fallback {
+		return fallback
+	}
+	// Only expose a personal name as public sender_name if at least one active NPC in the room has learned it
+	if d.knowledgeRepo != nil {
+		asOfTs := rc.Scene.StarTimestamp
+		if asOfTs <= 0 && speaker.CurrentStarTimestamp > 0 {
+			asOfTs = speaker.CurrentStarTimestamp
+		}
+		for _, npc := range rc.ActiveNPCs() {
+			facts, err := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, wp.ID, npc.ID, speaker.ID, asOfTs)
+			if err != nil {
+				continue
+			}
+			for _, f := range facts {
+				if strings.Contains(strings.ToLower(f.FactContent), strings.ToLower(trimmed)) {
+					return trimmed
+				}
+			}
+		}
+	}
+	return fallback
 }
 
 func (d *SceneDirector) resolveSpeakerContext(

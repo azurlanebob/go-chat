@@ -229,6 +229,18 @@ func ApplyExtractionDeltaWithWorld(
 	nowRFC3339 string,
 	wp *domain.WorldPack,
 ) (*domain.PlayerCharacterContext, []domain.CharacterCardChange, []domain.NPCKnowledgeFact, bool) {
+	return ApplyExtractionDeltaWithKnowledge(char, delta, room, senderID, nowRFC3339, wp, nil)
+}
+
+func ApplyExtractionDeltaWithKnowledge(
+	char *domain.PlayerCharacterContext,
+	delta *ExtractionDelta,
+	room domain.RoomContext,
+	senderID string,
+	nowRFC3339 string,
+	wp *domain.WorldPack,
+	inRoomKnowledge map[string][]domain.NPCKnowledgeFact,
+) (*domain.PlayerCharacterContext, []domain.CharacterCardChange, []domain.NPCKnowledgeFact, bool) {
 	if char == nil || delta == nil || delta.Skip {
 		return char, nil, nil, false
 	}
@@ -263,7 +275,7 @@ func ApplyExtractionDeltaWithWorld(
 	// 1. Handle claimed name (append-only; conflicting names become suspected)
 	claimedName := strings.TrimSpace(delta.ClaimedName)
 	if claimedName != "" && claimedName != actorFallback {
-		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, actorFallback, room, senderID, nowRFC3339, starTimePtr, starTs)
+		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, actorFallback, room, senderID, nowRFC3339, starTimePtr, starTs, inRoomKnowledge)
 		if changed {
 			cardChanged = true
 		}
@@ -448,13 +460,15 @@ func applyClaimedName(
 	senderID, nowRFC3339 string,
 	starTime *domain.StarTime,
 	starTs int64,
+	inRoomKnowledge map[string][]domain.NPCKnowledgeFact,
 ) (bool, []domain.CharacterCardChange, []domain.NPCKnowledgeFact) {
 	var changes []domain.CharacterCardChange
 	var facts []domain.NPCKnowledgeFact
 
 	for _, existing := range char.IdentityCard.Names {
 		if strings.EqualFold(existing.Value, claimedName) {
-			// Same name already recorded on card; still let in-room NPCs learn it if disclosed
+			// Same name already recorded on card (including hidden self-chosen birth name from creation);
+			// still let in-room NPCs learn it now that it was disclosed!
 			facts = append(facts, buildRoomNPCFacts(
 				room,
 				char.ID,
@@ -505,7 +519,7 @@ func applyClaimedName(
 		return true, changes, facts
 	}
 
-	// Conflicting name claimed! Keep ALL names and mark ambiguous ones as suspected.
+	// Conflicting name claimed on character card! Keep ALL names and mark ambiguous ones as suspected.
 	for i := range char.IdentityCard.Names {
 		if char.IdentityCard.Names[i].Status == domain.CardStatusConfirmed {
 			char.IdentityCard.Names[i].Status = domain.CardStatusSuspected
@@ -530,41 +544,70 @@ func applyClaimedName(
 		Action:  "suspected",
 		Status:  domain.CardStatusSuspected,
 	})
-	facts = append(facts, buildRoomNPCFacts(
-		room,
-		char.ID,
-		"identity",
-		fmt.Sprintf("對在場眾人自稱名為「%s」", claimedName),
-		"self_disclosed",
-		senderID,
-		claimedName,
-		nowRFC3339,
-		starTime,
-		starTs,
-		true,
-	)...)
+
+	// Per-NPC isolation: an NPC only suspects a contradiction if THAT NPC already knew a different name!
+	// If the prior name was a hidden self-chosen birth name from character creation, uninformed NPCs
+	// treat the claimed name as the first name they ever heard (not a contradiction).
+	hasPriorCardNameDisclosed := func(npcID string) bool {
+		if inRoomKnowledge == nil {
+			// When called without per-NPC knowledge context (legacy helper), preserve prior behavior
+			// unless the only recorded name is explicitly marked as hidden from character creation.
+			for _, existing := range char.IdentityCard.Names {
+				if !strings.EqualFold(existing.Value, claimedName) && !strings.Contains(existing.Note, "隱藏") {
+					return true
+				}
+			}
+			return false
+		}
+		for _, f := range inRoomKnowledge[npcID] {
+			if f.FactCategory == "identity" && (strings.Contains(f.FactContent, "名") || strings.Contains(f.FactContent, "自稱")) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, npc := range room.NPCs {
 		if !npc.IsPresentInScene() {
 			continue
 		}
-		suspLevel := npc.PersonalityProfile.EffectiveSuspicion()
-		if suspLevel >= 30 {
-			facts = append(facts, domain.NPCKnowledgeFact{
-				ID:                   domain.NewULID(),
-				WorldID:              room.WorldID,
-				NPCID:                npc.ID,
-				TargetCharID:         char.ID,
-				FactCategory:         "suspicion",
-				FactContent:          fmt.Sprintf("角色報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
-				SourceType:           "observed",
-				SourceActorID:        npc.ID,
-				SourceActorName:      npc.Name,
-				RoomID:               room.RoomID,
-				LearnedAt:            nowRFC3339,
-				LearnedStarTime:      starTime,
-				LearnedStarTimestamp: starTs,
-				IsSuspected:          true,
-			})
+		npcKnowsConflict := hasPriorCardNameDisclosed(npc.ID)
+		facts = append(facts, domain.NPCKnowledgeFact{
+			ID:                   domain.NewULID(),
+			WorldID:              room.WorldID,
+			NPCID:                npc.ID,
+			TargetCharID:         char.ID,
+			FactCategory:         "identity",
+			FactContent:          fmt.Sprintf("對在場眾人自稱名為「%s」", claimedName),
+			SourceType:           "self_disclosed",
+			SourceActorID:        senderID,
+			SourceActorName:      claimedName,
+			RoomID:               room.RoomID,
+			LearnedAt:            nowRFC3339,
+			LearnedStarTime:      starTime,
+			LearnedStarTimestamp: starTs,
+			IsSuspected:          npcKnowsConflict,
+		})
+		if npcKnowsConflict {
+			suspLevel := npc.PersonalityProfile.EffectiveSuspicion()
+			if suspLevel >= 30 {
+				facts = append(facts, domain.NPCKnowledgeFact{
+					ID:                   domain.NewULID(),
+					WorldID:              room.WorldID,
+					NPCID:                npc.ID,
+					TargetCharID:         char.ID,
+					FactCategory:         "suspicion",
+					FactContent:          fmt.Sprintf("角色報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
+					SourceType:           "observed",
+					SourceActorID:        npc.ID,
+					SourceActorName:      npc.Name,
+					RoomID:               room.RoomID,
+					LearnedAt:            nowRFC3339,
+					LearnedStarTime:      starTime,
+					LearnedStarTimestamp: starTs,
+					IsSuspected:          true,
+				})
+			}
 		}
 	}
 	return true, changes, facts
