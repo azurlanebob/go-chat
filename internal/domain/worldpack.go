@@ -143,18 +143,30 @@ type VisualKeywordPair struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
+// ComfyUINodeConfig maps logical prompt/dimension/seed/output slots to ComfyUI API workflow node IDs.
+type ComfyUINodeConfig struct {
+	PositiveNodeID   string `json:"positive_node_id,omitempty"`
+	NegativeNodeID   string `json:"negative_node_id,omitempty"`
+	DimensionsNodeID string `json:"dimensions_node_id,omitempty"`
+	SeedNodeID       string `json:"seed_node_id,omitempty"`
+	OutputNodeID     string `json:"output_node_id,omitempty"`
+}
+
 // WorldVisualPipeline holds ComfyUI / Workers AI portrait prompt templates and style guardrails.
 type VisualPipelineConfig struct {
-	WorkflowTemplate        string              `json:"workflow_template"`
-	StyleLabel              string              `json:"style_label"`
-	BasePositive            string              `json:"base_positive"`
-	BaseNegative            string              `json:"base_negative"`
-	PortraitPrefixEN        string              `json:"portrait_prefix_en"`
-	DefaultFallbackSubjectEN string             `json:"default_fallback_subject_en"`
-	DefaultAttireEN         string              `json:"default_attire_en"`
-	AppearanceTraitKeywords []VisualKeywordPair `json:"appearance_trait_keywords"`
-	AvatarChangeClues       []string            `json:"avatar_change_clues"`
-	AvatarChangeDeltas      []VisualKeywordPair `json:"avatar_change_deltas"`
+	WorkflowTemplate         string              `json:"workflow_template"`
+	WorkflowAPIJSON          map[string]any      `json:"workflow_api_json,omitempty"`
+	ComfyUINodes             *ComfyUINodeConfig  `json:"comfyui_nodes,omitempty"`
+	StyleLabel               string              `json:"style_label"`
+	BasePositive             string              `json:"base_positive"`
+	BaseNegative             string              `json:"base_negative"`
+	PortraitPrefixEN         string              `json:"portrait_prefix_en"`
+	DefaultFallbackSubjectEN string              `json:"default_fallback_subject_en"`
+	DefaultAttireEN          string              `json:"default_attire_en"`
+	AppearanceTraitKeywords  []VisualKeywordPair `json:"appearance_trait_keywords"`
+	SceneTraitKeywords       []VisualKeywordPair `json:"scene_trait_keywords,omitempty"`
+	AvatarChangeClues        []string            `json:"avatar_change_clues"`
+	AvatarChangeDeltas       []VisualKeywordPair `json:"avatar_change_deltas"`
 }
 
 // WorldPack is the complete, genre-agnostic configuration bundle for a game world.

@@ -3230,7 +3230,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
 
 	// Avoid duplicate initial_spawn or identical timestamp+delta entry
@@ -3273,10 +3273,14 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	visualPrompt := BuildAvatarVisualPromptWithWorld(seedPrompt, deltaForPrompt, wp)
 
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
-		NPCID:  job.NPC.ID,
-		Prompt: visualPrompt,
-		Seed:   visualSeed,
-		Steps:  4,
+		NPCID:            job.NPC.ID,
+		Prompt:           visualPrompt,
+		NegativePrompt:   wp.VisualPipeline.BaseNegative,
+		Preset:           VisualPresetAvatar,
+		Seed:             visualSeed,
+		Steps:            4,
+		WorkflowTemplate: wp.VisualPipeline.WorkflowTemplate,
+		VisualPipeline:   &wp.VisualPipeline,
 	})
 	if err != nil {
 		d.refundDailyAvatarQuota()

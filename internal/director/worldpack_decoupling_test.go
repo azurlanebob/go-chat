@@ -183,7 +183,7 @@ func buildStarshipSciFiWorldPack() domain.WorldPack {
 		VisualPipeline: domain.VisualPipelineConfig{
 			WorkflowTemplate:         "realistic_scifi_photography_sdxl",
 			StyleLabel:               "Realistic Sci-Fi Photography",
-			BasePositive:             "realistic cinematic sci-fi film still, 35mm anamorphic lens, cold starship bridge lighting, detailed metallic armor fabric",
+			BasePositive:             "realistic cinematic sci-fi film still, 35mm anamorphic framing, cold starship bridge lighting, detailed metallic armor fabric",
 			BaseNegative:             "medieval, fantasy sword, painterly oil, cartoon, anime, watermark",
 			PortraitPrefixEN:         "realistic cinematic sci-fi photograph portrait of a",
 			DefaultFallbackSubjectEN: "realistic cinematic sci-fi photograph portrait of a starship crewmember",

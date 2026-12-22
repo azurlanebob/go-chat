@@ -1,0 +1,131 @@
+{
+  "64": {
+    "inputs": {
+      "ckpt_name": "AAM_XL_Anime_Mix.safetensors"
+    },
+    "class_type": "CheckpointLoaderSimple",
+    "_meta": {
+      "title": "Load Checkpoint"
+    }
+  },
+  "2329191132348737": {
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "Empty Latent Image"
+    }
+  },
+  "3780610945182054": {
+    "inputs": {
+      "loras.0.lora_name": "MedievalArmor_v2.safetensors",
+      "loras.0.strength": 0.6,
+      "loras.0.enabled": true,
+      "loras.1.lora_name": "DarkestDnDKrea2Raw.safetensors",
+      "loras.1.strength": 1.0,
+      "loras.1.enabled": true,
+      "loras.2.lora_name": "Storybook_Folk_Art_Krea2.safetensors",
+      "loras.2.strength": 1.0,
+      "loras.2.enabled": true,
+      "loras.3.lora_name": "mature body.safetensors",
+      "loras.3.strength": 1.0,
+      "loras.3.enabled": true,
+      "model": [
+        "64",
+        0
+      ]
+    },
+    "class_type": "LoadLoraModel",
+    "_meta": {
+      "title": "Load LoRA (Model)"
+    }
+  },
+  "104064316569516": {
+    "inputs": {
+      "text": "raw photo, realistic skin texture, natural overcast light, shallow depth of field, cinematic lighting, film grain, ultra detailed, weathered materials, medieval era, historical setting",
+      "clip": [
+        "64",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Positive)"
+    }
+  },
+  "3780610945182051": {
+    "inputs": {
+      "text": "camera, lens, photography equipment, DSLR, modern, contemporary, modern clothing, modern architecture, electricity, wires, cars, plastic, metal pipes, glass windows, sunglasses, watch, smartphone, sci-fi, neon, 3d render, cgi, illustration, painting, oil painting, painterly, anime, cartoon, doll, plastic skin, smooth skin, worst quality, low quality, blurry, bad anatomy, deformed hands, extra fingers, text, watermark, signature",
+      "clip": [
+        "64",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Negative)"
+    }
+  },
+  "1251745347406346": {
+    "inputs": {
+      "seed": 483350718830578,
+      "steps": 25,
+      "cfg": 6.0,
+      "sampler_name": "euler_ancestral",
+      "scheduler": "normal",
+      "denoise": 1.0,
+      "model": [
+        "3780610945182054",
+        0
+      ],
+      "positive": [
+        "104064316569516",
+        0
+      ],
+      "negative": [
+        "3780610945182051",
+        0
+      ],
+      "latent_image": [
+        "2329191132348737",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "1669659516478091": {
+    "inputs": {
+      "samples": [
+        "1251745347406346",
+        0
+      ],
+      "vae": [
+        "64",
+        2
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "3780610945182053": {
+    "inputs": {
+      "filename_prefix": "Storing_",
+      "images": [
+        "1669659516478091",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  }
+}
