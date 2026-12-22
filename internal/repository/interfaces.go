@@ -152,3 +152,14 @@ type WorldTimelineRepository interface {
 type LLMLogRepository interface {
 	SaveLLMLog(ctx context.Context, entry domain.LLMLogEntry) error
 }
+
+// StorybookRepository persists auto-segmented story chapters, async generated titles,
+// and multi-perspective story_participants indexes without duplicating message content.
+type StorybookRepository interface {
+	GetLatestChapter(ctx context.Context, worldID, roomID, characterID string) (*domain.Chapter, error)
+	CreateChapter(ctx context.Context, chapter domain.Chapter) error
+	UpdateChapterEnd(ctx context.Context, chapterID string, endStarTs int64) error
+	UpdateChapterTitle(ctx context.Context, chapterID, titleCanonical string, translations map[string]string, titleStatus string) error
+	SaveStoryParticipants(ctx context.Context, participants []domain.StoryParticipant) error
+	ListChapterMessages(ctx context.Context, chapterID string, limit int) ([]domain.Message, error)
+}

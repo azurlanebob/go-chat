@@ -3,6 +3,7 @@ package director_test
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -152,6 +153,7 @@ func TestDynamicNPCSpawningGuardrailsAndEngagement(t *testing.T) {
 }
 
 type scriptCompleter struct {
+	mu    sync.Mutex
 	delay time.Duration
 	resp  string
 	err   error
@@ -159,7 +161,9 @@ type scriptCompleter struct {
 }
 
 func (s *scriptCompleter) Complete(ctx context.Context, _, _ string) (string, error) {
+	s.mu.Lock()
 	s.calls++
+	s.mu.Unlock()
 	if s.delay > 0 {
 		select {
 		case <-time.After(s.delay):
@@ -168,6 +172,12 @@ func (s *scriptCompleter) Complete(ctx context.Context, _, _ string) (string, er
 		}
 	}
 	return s.resp, s.err
+}
+
+func (s *scriptCompleter) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
 }
 
 type spyNarratorStreamer struct {
@@ -243,14 +253,15 @@ func TestSceneDirectorCooldownTimeoutAndPassiveNPCNarration(t *testing.T) {
 	}
 
 	// 3. Message within cooldown does NOT invoke transition LLM again, but still allows engaging the passive farmer!
-	callsBefore := good.calls
+	d.WaitBackgroundTasks()
+	callsBefore := good.Calls()
 	streamer.turns = nil
 	msgs2, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我走過去向農夫問路：請問這裡往森林怎麼走？")
 	if err != nil {
 		t.Fatalf("engagement message failed: %v", err)
 	}
-	if good.calls != callsBefore {
-		t.Fatalf("expected cooldown to prevent extra transition LLM call (before=%d after=%d)", callsBefore, good.calls)
+	if good.Calls() != callsBefore {
+		t.Fatalf("expected cooldown to prevent extra transition LLM call (before=%d after=%d)", callsBefore, good.Calls())
 	}
 	var farmerSpoke bool
 	for _, m := range msgs2 {

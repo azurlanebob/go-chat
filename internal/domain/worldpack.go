@@ -9,12 +9,14 @@ const DefaultWorldID = "world_medieval"
 
 // WorldRace defines an allowed race/species in a WorldPack with English baseline and localized descriptions.
 type WorldRace struct {
-	Key               string            `json:"key"`
-	Label             string            `json:"label"`
-	Translations      map[string]string `json:"translations,omitempty"`
-	PublicDescription string            `json:"public_description,omitempty"`
-	VisualTraits      string            `json:"visual_traits,omitempty"`
-	VisualPromptEN    string            `json:"visual_prompt_en,omitempty"`
+	Key                  string            `json:"key"`
+	Label                string            `json:"label"`
+	Translations         map[string]string `json:"translations,omitempty"`
+	PublicDescription    string            `json:"public_description,omitempty"`
+	VisualTraits         string            `json:"visual_traits,omitempty"`
+	VisualPromptEN       string            `json:"visual_prompt_en,omitempty"`
+	NaturalLifespanYears int               `json:"natural_lifespan_years,omitempty"`
+	LifespanVariancePct  int               `json:"lifespan_variance_pct,omitempty"`
 }
 
 // DisplayName returns the localized label if available, falling back to Label or Key.
@@ -66,6 +68,8 @@ type WorldDefaultNPC struct {
 	ID                   string                  `json:"id"`
 	Name                 string                  `json:"name"`
 	Race                 string                  `json:"race"`
+	AgeAtSpawn           int                     `json:"age_at_spawn,omitempty"`
+	NaturalLifespanYears int                     `json:"natural_lifespan_years,omitempty"`
 	RPGClass             string                  `json:"rpg_class"`
 	AvatarURL            string                  `json:"avatar_url"`
 	PersonaPrompt        string                  `json:"persona_prompt"`
@@ -212,6 +216,30 @@ func (w WorldPack) FindRace(race string) (WorldRace, bool) {
 		}
 	}
 	return WorldRace{}, false
+}
+
+// LifespanRangeForRace returns the configured base lifespan and ±variance min/max years for a race.
+func (w WorldPack) LifespanRangeForRace(race string) (baseYears int, minYears int, maxYears int) {
+	baseYears = 100
+	variancePct := 20
+	if r, ok := w.FindRace(race); ok {
+		if r.NaturalLifespanYears > 0 {
+			baseYears = r.NaturalLifespanYears
+		}
+		if r.LifespanVariancePct > 0 {
+			variancePct = r.LifespanVariancePct
+		}
+	}
+	delta := (baseYears * variancePct) / 100
+	if delta < 1 {
+		delta = 1
+	}
+	minYears = baseYears - delta
+	if minYears < 20 {
+		minYears = 20
+	}
+	maxYears = baseYears + delta
+	return baseYears, minYears, maxYears
 }
 
 // RaceVisualTraits returns the world-configured visual description for a race.
@@ -370,6 +398,7 @@ func (w WorldPack) BuildDefaultRoomBaseline(roomID string) RoomBaseline {
 // BuildDefaultNPCs instantiates domain.NPC slices from the WorldPack's default_npcs template.
 func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 	out := make([]NPC, 0, len(w.GenreRules.DefaultNPCs))
+	defaultStartTs := w.DefaultStartTime().ToTimestamp()
 	for _, tpl := range w.GenreRules.DefaultNPCs {
 		var prof *NPCPersonalityProfile
 		if tpl.PersonalityProfile != nil {
@@ -385,26 +414,43 @@ func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 		if isCompanion {
 			loc = sceneLocation
 		}
+		race := fallbackNonEmpty(tpl.Race, w.DefaultRaceLabel())
+		baseLifespan, _, _ := w.LifespanRangeForRace(race)
+		lifespan := tpl.NaturalLifespanYears
+		if lifespan <= 0 {
+			lifespan = baseLifespan
+		}
+		age := tpl.AgeAtSpawn
+		if age <= 0 {
+			age = 30
+		}
+		birthTs := defaultStartTs - int64(age)*MinutesPerYear
+		expectedDeathTs := birthTs + int64(lifespan)*MinutesPerYear
+
 		out = append(out, NPC{
-			ID:                   tpl.ID,
-			WorldID:              w.ID,
-			Name:                 tpl.Name,
-			Race:                 fallbackNonEmpty(tpl.Race, w.DefaultRaceLabel()),
-			RPGClass:             fallbackNonEmpty(tpl.RPGClass, w.OriginFallbackLabel()),
-			AvatarURL:            tpl.AvatarURL,
-			PersonaPrompt:        tpl.PersonaPrompt,
-			SpeakingStyle:        tpl.SpeakingStyle,
-			LifeGoal:             tpl.LifeGoal,
-			Mobility:             fallbackNonEmpty(tpl.Mobility, NPCMobilityAnchored),
-			HomeLocation:         home,
-			AppearanceSummary:    tpl.AppearanceSummary,
-			AppearanceSeedPrompt: tpl.AppearanceSeedPrompt,
-			VisualSeed:           tpl.VisualSeed,
-			Location:             loc,
-			IsActive:             present,
-			IsEngaged:            present,
-			Mood:                 fallbackNonEmpty(tpl.Mood, "平靜"),
-			PersonalityProfile:   prof,
+			ID:                         tpl.ID,
+			WorldID:                    w.ID,
+			Name:                       tpl.Name,
+			Race:                       race,
+			AgeAtSpawn:                 age,
+			BirthStarTimestamp:         birthTs,
+			NaturalLifespanYears:       lifespan,
+			ExpectedDeathStarTimestamp: expectedDeathTs,
+			RPGClass:                   fallbackNonEmpty(tpl.RPGClass, w.OriginFallbackLabel()),
+			AvatarURL:                  tpl.AvatarURL,
+			PersonaPrompt:              tpl.PersonaPrompt,
+			SpeakingStyle:              tpl.SpeakingStyle,
+			LifeGoal:                   tpl.LifeGoal,
+			Mobility:                   fallbackNonEmpty(tpl.Mobility, NPCMobilityAnchored),
+			HomeLocation:               home,
+			AppearanceSummary:          tpl.AppearanceSummary,
+			AppearanceSeedPrompt:       tpl.AppearanceSeedPrompt,
+			VisualSeed:                 tpl.VisualSeed,
+			Location:                   loc,
+			IsActive:                   present,
+			IsEngaged:                  present,
+			Mood:                       fallbackNonEmpty(tpl.Mood, "平靜"),
+			PersonalityProfile:         prof,
 		})
 	}
 	return out

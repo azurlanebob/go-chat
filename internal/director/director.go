@@ -64,6 +64,7 @@ type SceneDirector struct {
 	economyRepo        repository.EconomyRepository
 	timelineRepo       repository.WorldTimelineRepository
 	llmLogRepo         repository.LLMLogRepository
+	storybookRepo      repository.StorybookRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -159,6 +160,10 @@ func NewSceneDirector(
 	if lr, ok := repo.(repository.LLMLogRepository); ok {
 		llmLogRepo = lr
 	}
+	var storybookRepo repository.StorybookRepository
+	if sr, ok := repo.(repository.StorybookRepository); ok {
+		storybookRepo = sr
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -191,6 +196,7 @@ func NewSceneDirector(
 		economyRepo:        economyRepo,
 		timelineRepo:       timelineRepo,
 		llmLogRepo:         llmLogRepo,
+		storybookRepo:      storybookRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -343,10 +349,19 @@ func (d *SceneDirector) SetTransitionTimeout(t time.Duration) {
 
 // SetCompleter overrides the non-streaming LLM completer used for background character extraction.
 func (d *SceneDirector) SetCompleter(c LLMCompleter) {
+	d.mu.Lock()
 	d.completer = c
+	d.mu.Unlock()
 	if c != nil && d.getTranslator() == nil {
 		d.SetTranslator(NewLLMTranslator(c, d.logger))
 	}
+}
+
+func (d *SceneDirector) getCompleter() LLMCompleter {
+	d.mu.RLock()
+	c := d.completer
+	d.mu.RUnlock()
+	return c
 }
 
 // SetDecisionClassifier configures the fast discrete round classifier (e.g., Gemini Decision 2).
@@ -979,11 +994,18 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	// Fuzzy time description: save user message, emit confirmation card, and pause narrator/NPC responses!
 	if intent.Kind == TimeIntentFuzzy {
 		sceneCopy := rc.Scene
+		fuzzyChapter := d.ResolveAndTrackChapter(ctx, rc, speaker, false, wp)
+		fuzzyChapterID := ""
+		if fuzzyChapter != nil {
+			fuzzyChapterID = fuzzyChapter.ID
+		}
 		userMsg := domain.Message{
 			ID:              domain.NewULID(),
 			WorldID:         wp.ID,
 			RoomID:          roomID,
+			ChapterID:       fuzzyChapterID,
 			SenderType:      domain.SenderUser,
+			EntryType:       domain.EntryTypeDialogue,
 			SenderID:        senderID,
 			SenderName:      domain.StrPtr(senderName),
 			CharacterID:     characterID,
@@ -997,6 +1019,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 			return nil, err
 		}
+		d.recordMessageParticipants(ctx, userMsg, rc, speaker, false)
 		userTranslations := d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
@@ -1185,11 +1208,18 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	}
 
 	sceneCopy := rc.Scene
+	activeChapter := d.ResolveAndTrackChapter(ctx, rc, speaker, false, wp)
+	activeChapterID := ""
+	if activeChapter != nil {
+		activeChapterID = activeChapter.ID
+	}
 	userMsg := domain.Message{
 		ID:              domain.NewULID(),
 		WorldID:         wp.ID,
 		RoomID:          roomID,
+		ChapterID:       activeChapterID,
 		SenderType:      domain.SenderUser,
+		EntryType:       domain.EntryTypeDialogue,
 		SenderID:        senderID,
 		SenderName:      domain.StrPtr(senderName),
 		CharacterID:     characterID,
@@ -1816,6 +1846,12 @@ func (d *SceneDirector) runRoundWithChoreography(
 	if len(timelineNotes) > 0 {
 		layer1.FactNotes = append(timelineNotes, layer1.FactNotes...)
 	}
+	isMajorWorldEvent := layer1.WorldStateUpdated && layer1.UpdatedEntityState != nil && layer1.UpdatedEntityState.IsMajorEvent
+	isNoReply := len(layer1.AllowedBeats) == 0
+	activeChapter := d.ResolveAndTrackChapter(ctx, rc, speaker, isMajorWorldEvent, wp)
+	if len(history) > 0 && history[len(history)-1].SenderType == domain.SenderUser {
+		d.recordMessageParticipants(ctx, history[len(history)-1], rc, speaker, isNoReply)
+	}
 	if layer1.NotifyAssetsUpdated && d.economyRepo != nil && speaker != nil && speaker.ID != "" {
 		if assetsPayload, aErr := BuildCharacterAssetsPayload(ctx, d.economyRepo, wp.ID, speaker.ID); aErr == nil && assetsPayload != nil {
 			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
@@ -1944,7 +1980,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 				allOK = false
 				// Degrade remaining beats safely to sequential StreamTurn
 				remTurns := d.buildTurnSpecsWithContext(ctx, rc, grp.Beats, speaker, npcFacts, npcRels, npcMems, passive, layer1.FactNotes, wp.ID)
-				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, effectiveHistory, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, effectiveHistory, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 				if seqErr != nil {
 					return append(generated, seqMsgs...), seqErr
 				}
@@ -1986,7 +2022,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 					bp = BeatPlan{BeatType: BeatTypeNarrator, SpeakerID: "narrator", SpeakerName: "場景旁白"}
 				}
 				canonicalText := formatBeatCanonicalContent(bo)
-				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, canonicalText, speaker, cal, skipAutoTick, wp)
+				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, canonicalText, speaker, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 				if pErr != nil {
 					return generated, pErr
 				}
@@ -2003,7 +2039,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 	}
 
 	turns := d.buildTurnSpecsWithContext(ctx, rc, layer1.AllowedBeats, speaker, npcFacts, npcRels, npcMems, passive, layer1.FactNotes, wp.ID)
-	generated, err = d.executeSequentialTurns(ctx, &rc, effectiveHistory, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, wp)
+	generated, err = d.executeSequentialTurns(ctx, &rc, effectiveHistory, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 	if err != nil {
 		return generated, err
 	}
@@ -2168,6 +2204,8 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	speaker *domain.PlayerCharacterContext,
 	cal domain.CalendarConfig,
 	skipAutoTick bool,
+	activeChapter *domain.Chapter,
+	isMajorWorldEvent bool,
 	wp *domain.WorldPack,
 ) (domain.Message, error) {
 	msgID := domain.NewULID()
@@ -2263,10 +2301,15 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	if senderAvatarURL != "" {
 		senderAvatarPtr = domain.StrPtr(senderAvatarURL)
 	}
+	chapID := ""
+	if activeChapter != nil {
+		chapID = activeChapter.ID
+	}
 	completed := domain.Message{
 		ID:               msgID,
 		WorldID:          wp.ID,
 		RoomID:           rc.RoomID,
+		ChapterID:        chapID,
 		SenderType:       senderType,
 		BeatType:         string(beatType),
 		SenderID:         senderID,
@@ -2280,10 +2323,12 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		StarTimestamp:    sceneCopy.StarTimestamp,
 		CreatedAt:        now,
 	}
+	completed.EntryType = domain.ResolveEntryType(completed, isMajorWorldEvent)
 
 	if err := d.repo.SaveMessage(ctx, completed); err != nil {
 		return domain.Message{}, err
 	}
+	d.recordMessageParticipants(ctx, completed, *rc, speaker, false)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
 	}
@@ -2326,6 +2371,8 @@ func (d *SceneDirector) executeSequentialTurns(
 	asOfStarTs int64,
 	cal domain.CalendarConfig,
 	skipAutoTick bool,
+	activeChapter *domain.Chapter,
+	isMajorWorldEvent bool,
 	wp *domain.WorldPack,
 ) ([]domain.Message, error) {
 	generated := make([]domain.Message, 0, len(turns))
@@ -2544,10 +2591,15 @@ func (d *SceneDirector) executeSequentialTurns(
 		if senderAvatarURL != "" {
 			senderAvatarPtr = domain.StrPtr(senderAvatarURL)
 		}
+		chapID := ""
+		if activeChapter != nil {
+			chapID = activeChapter.ID
+		}
 		completed := domain.Message{
 			ID:               msgID,
 			WorldID:          wp.ID,
 			RoomID:           rc.RoomID,
+			ChapterID:        chapID,
 			SenderType:       turn.SenderType,
 			BeatType:         string(turn.BeatType),
 			SenderID:         turn.SenderID,
@@ -2561,6 +2613,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			StarTimestamp:    sceneCopy.StarTimestamp,
 			CreatedAt:        now,
 		}
+		completed.EntryType = domain.ResolveEntryType(completed, isMajorWorldEvent)
 
 		saveCtx, saveSpan := directorTracer.Start(ctx, "tidb.save_message")
 		saveSpan.SetAttributes(attribute.String("db.system", "mysql"), attribute.String("db.operation", "INSERT"), attribute.String("db.sql.table", "chat_messages"))
@@ -2571,6 +2624,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			return generated, err
 		}
 		saveSpan.End()
+		d.recordMessageParticipants(ctx, completed, *rc, speaker, false)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
 		}

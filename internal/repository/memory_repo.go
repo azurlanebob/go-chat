@@ -36,10 +36,12 @@ type MemoryMessageRepository struct {
 	wallets         map[string]domain.Wallet
 	itemTemplates   map[string]domain.ItemTemplate
 	inventories     map[string]domain.InventoryItem
-	locations       map[string]domain.Location
-	entityStates    []domain.WorldEntityState
-	locationVisuals map[string][]domain.LocationVisual
-	llmLogs         []domain.LLMLogEntry
+	locations         map[string]domain.Location
+	entityStates      []domain.WorldEntityState
+	locationVisuals   map[string][]domain.LocationVisual
+	llmLogs           []domain.LLMLogEntry
+	chapters          map[string]domain.Chapter
+	storyParticipants map[string]domain.StoryParticipant
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
@@ -63,8 +65,10 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		wallets:         make(map[string]domain.Wallet),
 		itemTemplates:   make(map[string]domain.ItemTemplate),
 		inventories:     make(map[string]domain.InventoryItem),
-		locations:       make(map[string]domain.Location),
-		locationVisuals: make(map[string][]domain.LocationVisual),
+		locations:         make(map[string]domain.Location),
+		locationVisuals:   make(map[string][]domain.LocationVisual),
+		chapters:          make(map[string]domain.Chapter),
+		storyParticipants: make(map[string]domain.StoryParticipant),
 		npcAvatars: map[string][]domain.NPCAvatar{
 			"npc-innkeeper": {
 				{
