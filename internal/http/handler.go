@@ -57,6 +57,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /v1/rooms/{roomId}/messages", h.handleListMessages)
 	mux.HandleFunc("GET /v1/npcs/{npcId}/avatars", h.handleListNPCAvatars)
+	mux.HandleFunc("GET /v1/locations/{locationId}/visuals", h.handleListLocationVisuals)
+	mux.HandleFunc("GET /v1/locations/{locationId}/state", h.handleGetLocationState)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
 	return corsMiddleware(otelHTTPMiddleware(mux))
 }
@@ -230,6 +232,103 @@ func (h *Handler) handleListNPCAvatars(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) handleListLocationVisuals(w http.ResponseWriter, r *http.Request) {
+	locationID := r.PathValue("locationId")
+	worldID := strings.TrimSpace(r.URL.Query().Get("world_id"))
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var asOfTs int64
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		parsed, err := strconv.ParseInt(rawTs, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": "The as_of_star_timestamp field must be a non-negative integer.",
+			})
+			return
+		}
+		asOfTs = parsed
+	}
+
+	visuals, err := h.hotPath.ListLocationVisuals(r.Context(), worldID, locationID, asOfTs)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if visuals == nil {
+		visuals = []domain.LocationVisual{}
+	}
+	var activeURL *string
+	if len(visuals) > 0 {
+		u := visuals[len(visuals)-1].ImageURL
+		activeURL = &u
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": visuals,
+		"meta": map[string]any{
+			"world_id":             worldID,
+			"location_id":          locationID,
+			"as_of_star_timestamp": asOfTs,
+			"active_visual_url":    activeURL,
+		},
+	})
+}
+
+func (h *Handler) handleGetLocationState(w http.ResponseWriter, r *http.Request) {
+	locationID := r.PathValue("locationId")
+	worldID := strings.TrimSpace(r.URL.Query().Get("world_id"))
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	locale := domain.NormalizeLocale(r.URL.Query().Get("locale"))
+	if r.URL.Query().Get("locale") == "" {
+		locale = domain.DefaultLocale
+	}
+	var asOfTs int64
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		parsed, err := strconv.ParseInt(rawTs, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": "The as_of_star_timestamp field must be a non-negative integer.",
+			})
+			return
+		}
+		asOfTs = parsed
+	}
+
+	loc, status, summary, visualURL, objs, err := h.hotPath.GetLocationState(r.Context(), worldID, locationID, asOfTs, locale)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if loc == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"message": "Location not found.", "code": "LOCATION_NOT_FOUND"})
+		return
+	}
+	if objs == nil {
+		objs = []domain.VisibleLocationObject{}
+	}
+	var visPtr *string
+	if visualURL != "" {
+		visPtr = &visualURL
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"location":        loc,
+			"status":          status,
+			"summary":         summary,
+			"visual_url":      visPtr,
+			"visible_objects": objs,
+		},
+		"meta": map[string]any{
+			"world_id":             worldID,
+			"location_id":          locationID,
+			"as_of_star_timestamp": asOfTs,
+			"locale":               locale,
+		},
+	})
+}
+
 func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("roomId")
 	conn, err := h.upgrader.Upgrade(w, r, nil)
@@ -331,7 +430,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		RoomID:          roomID,
 		Locale:          initialLocale,
 		CharacterID:     connCharID,
-		Scene:           &sceneCopy,
+		Scene:           func() *domain.SceneSnapshot { s := h.director.HydrateSceneForViewer(ctx, sceneCopy, initViewerTs, initialLocale); return &s }(),
 		NPCs:            h.director.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), initViewerTs),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		LLM:             h.director.LLMStatus(),
@@ -358,7 +457,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs)
+			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs, getConnLocale())
 			if !send {
 				continue
 			}
@@ -436,7 +535,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	<-writerDone
 }
 
-func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt domain.WSEvent, viewerStarTs int64) (domain.WSEvent, bool) {
+func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt domain.WSEvent, viewerStarTs int64, viewerLocale ...string) (domain.WSEvent, bool) {
+	loc := domain.DefaultLocale
+	if len(viewerLocale) > 0 && viewerLocale[0] != "" {
+		loc = viewerLocale[0]
+	}
 	out := evt
 	switch evt.Type {
 	case "npc.avatar.updated":
@@ -450,13 +553,31 @@ func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt 
 		}
 		return out, true
 
+	case "location.visual.updated":
+		if viewerStarTs > 0 && evt.EffectiveStarTimestamp > viewerStarTs {
+			return out, false
+		}
+		if evt.LocationVisual != nil {
+			visCopy := *evt.LocationVisual
+			visCopy.VisualPrompt = ""
+			visCopy.VisualSeed = 0
+			out.LocationVisual = &visCopy
+		}
+		return out, true
+
 	case "scene.snapshot", "scene.updated":
 		effectiveTs := viewerStarTs
 		if effectiveTs <= 0 && evt.Scene != nil && evt.Scene.StarTimestamp > 0 {
 			effectiveTs = evt.Scene.StarTimestamp
 		}
-		if len(evt.NPCs) > 0 && d != nil {
-			out.NPCs = d.ProjectRoomNPCsForViewer(ctx, evt.NPCs, effectiveTs)
+		if d != nil {
+			if evt.Scene != nil {
+				hydrated := d.HydrateSceneForViewer(ctx, *evt.Scene, effectiveTs, loc)
+				out.Scene = &hydrated
+			}
+			if len(evt.NPCs) > 0 {
+				out.NPCs = d.ProjectRoomNPCsForViewer(ctx, evt.NPCs, effectiveTs)
+			}
 		}
 		return out, true
 

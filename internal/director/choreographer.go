@@ -680,6 +680,9 @@ func hasCommotionOrCombatCue(content string) bool {
 }
 
 func looksLikeAssetOrWorldAction(content string) bool {
+	if looksLikeWorldTimelineAction(content) {
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(content))
 	if lower == "" {
 		return false
