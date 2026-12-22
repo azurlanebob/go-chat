@@ -29,11 +29,16 @@ type pendingTimeTurn struct {
 }
 
 type avatarJob struct {
+	Kind                   string // "npc_avatar" (default) | "location_visual"
 	RoomID                 string
 	WorldID                string
 	NPC                    domain.NPC
 	TriggerReason          string
 	AppearanceDelta        string
+	Location               domain.Location
+	LocationStatus         string
+	EntityStateID          string
+	SceneSnapshot          domain.SceneSnapshot
 	EffectiveStarTime      domain.StarTime
 	EffectiveStarTimestamp int64
 	SourceMessageID        string
@@ -57,6 +62,7 @@ type SceneDirector struct {
 	relRepo            repository.NPCRelationshipRepository
 	memRepo            repository.NPCMemoryRepository
 	economyRepo        repository.EconomyRepository
+	timelineRepo       repository.WorldTimelineRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -73,9 +79,10 @@ type SceneDirector struct {
 	maxTurnsPerRound   int
 	transitionCooldown time.Duration
 	transitionTimeout  time.Duration
-	avatarDailyLimit   int
-	avatarCooldown     time.Duration
-	logger             *slog.Logger
+	avatarDailyLimit       int
+	avatarCooldown         time.Duration
+	locationVisualsEnabled bool
+	logger                 *slog.Logger
 
 	mu                 sync.RWMutex
 	rooms              map[string]domain.RoomContext
@@ -140,6 +147,10 @@ func NewSceneDirector(
 	if er, ok := repo.(repository.EconomyRepository); ok {
 		economyRepo = er
 	}
+	var timelineRepo repository.WorldTimelineRepository
+	if tlr, ok := repo.(repository.WorldTimelineRepository); ok {
+		timelineRepo = tlr
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -170,6 +181,7 @@ func NewSceneDirector(
 		relRepo:            relRepo,
 		memRepo:            memRepo,
 		economyRepo:        economyRepo,
+		timelineRepo:       timelineRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -177,7 +189,7 @@ func NewSceneDirector(
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
-		gatekeeper:         NewDefaultLayer1Gatekeeper(economyRepo, &DefaultAssetActionExtractor{Completer: completer}),
+		gatekeeper:         NewDefaultLayer1GatekeeperWithTimeline(economyRepo, &DefaultAssetActionExtractor{Completer: completer}, timelineRepo, &DefaultWorldActionExtractor{Completer: completer}),
 		insightChecker:     domain.DefaultInsightUnlockChecker{},
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
@@ -227,6 +239,13 @@ func (d *SceneDirector) SetAvatarPipeline(gen AvatarGenerator, uploader reposito
 			go d.runAvatarWorker()
 		})
 	}
+}
+
+// SetLocationVisualsEnabled toggles Layer 4 append-only location_visuals image generation.
+func (d *SceneDirector) SetLocationVisualsEnabled(enabled bool) {
+	d.mu.Lock()
+	d.locationVisualsEnabled = enabled
+	d.mu.Unlock()
 }
 
 // RegisterConnectionLocale records a WebSocket client's active locale in both memory and Redis.
@@ -623,6 +642,11 @@ func (d *SceneDirector) GetOrDefaultRoomForWorld(roomID, worldID string) domain.
 		NPCs:            npcs,
 		LocationHistory: []string{snap.Location},
 	}
+	if d.timelineRepo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		d.hydrateSceneTimelineForViewer(ctx, &defaultRoom, defaultRoom.Scene.StarTimestamp, domain.DefaultLocale, wp)
+		cancel()
+	}
 
 	d.mu.Lock()
 	d.rooms[roomID] = defaultRoom.Clone()
@@ -727,6 +751,8 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 			d.mu.Unlock()
 		}
 	}
+	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
 		Type:            "scene.updated",
@@ -738,6 +764,30 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
 	return sceneCopy
+}
+
+func (d *SceneDirector) primaryRoomLocale(roomID string) string {
+	locales := d.ActiveRoomLocales(context.Background(), roomID)
+	for _, loc := range locales {
+		if loc != "" {
+			return loc
+		}
+	}
+	return "zh-TW"
+}
+
+// HydrateSceneForViewer returns a causality-safe copy of SceneSnapshot hydrated for viewerStarTs and viewerLocale.
+func (d *SceneDirector) HydrateSceneForViewer(ctx context.Context, scene domain.SceneSnapshot, viewerStarTs int64, viewerLocale string) domain.SceneSnapshot {
+	if d.timelineRepo == nil {
+		return scene
+	}
+	rc := domain.RoomContext{
+		WorldID: fallbackStr(scene.WorldID, domain.DefaultWorldID),
+		Scene:   scene,
+	}
+	wp := d.resolveWorldPack(ctx, rc.WorldID)
+	d.hydrateSceneTimelineForViewer(ctx, &rc, viewerStarTs, viewerLocale, wp)
+	return rc.Scene
 }
 
 // UpdateScene mutates room/character scene state (location/weather/star_time/calendar/atmosphere),
@@ -804,6 +854,8 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		}
 	}
 	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
 	d.persistRoomContext(ctx, rc.Clone(), nil)
 
 	sceneCopy := rc.Scene
@@ -1666,6 +1718,8 @@ func (d *SceneDirector) runRoundWithChoreography(
 	} else if rc.Scene.StarTimestamp > 0 {
 		asOfStarTs = rc.Scene.StarTimestamp
 	}
+	timelineNotes := d.hydrateSceneTimelineForViewer(ctx, &rc, asOfStarTs, d.primaryRoomLocale(rc.RoomID), wp)
+	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
 
 	var (
 		recentDesc []domain.Message
@@ -1716,6 +1770,9 @@ func (d *SceneDirector) runRoundWithChoreography(
 
 	// Run Layer 1 deterministic validation & causality/ownership guardrails
 	layer1 := d.getGatekeeper().ValidateRound(ctx, plan, decision, rc, speaker, wp, userContent, canonicalContent)
+	if len(timelineNotes) > 0 {
+		layer1.FactNotes = append(timelineNotes, layer1.FactNotes...)
+	}
 	if layer1.NotifyAssetsUpdated && d.economyRepo != nil && speaker != nil && speaker.ID != "" {
 		if assetsPayload, aErr := BuildCharacterAssetsPayload(ctx, d.economyRepo, wp.ID, speaker.ID); aErr == nil && assetsPayload != nil {
 			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
@@ -1726,6 +1783,31 @@ func (d *SceneDirector) runRoundWithChoreography(
 				StarTimestamp: rc.Scene.StarTimestamp,
 				CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 			})
+		}
+		d.hydrateSceneTimelineForViewer(ctx, &rc, asOfStarTs, d.primaryRoomLocale(rc.RoomID), wp)
+	}
+	if layer1.WorldStateUpdated {
+		d.hydrateSceneTimelineForViewer(ctx, &rc, asOfStarTs, d.primaryRoomLocale(rc.RoomID), wp)
+		d.mu.Lock()
+		d.rooms[rc.RoomID] = rc.Clone()
+		d.mu.Unlock()
+		sceneCopy := rc.Scene
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:            "scene.updated",
+			RoomID:          rc.RoomID,
+			CharacterID:     speakerIDOrEmpty(speaker),
+			Scene:           &sceneCopy,
+			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), asOfStarTs),
+			LocationHistory: append([]string(nil), rc.LocationHistory...),
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+		})
+		if layer1.UpdatedEntityState != nil {
+			if layer1.UpdatedEntityState.IsMajorEvent {
+				d.scheduleMajorEventNPCLazyEval(ctx, rc, layer1.ResolvedLocation, layer1.UpdatedEntityState, wp)
+			}
+			if IsMajorVisualStatusChange(layer1.UpdatedEntityState.Status) {
+				d.scheduleLocationVisualCheck(ctx, rc, layer1.UpdatedEntityState.Status, layer1.UpdatedEntityState.ID, layer1.UpdatedEntityState.SourceMessageID, true, wp)
+			}
 		}
 	}
 	if len(layer1.AllowedBeats) == 0 {
@@ -3961,6 +4043,38 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 }
 
 func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
+	if job.Kind == "location_visual" {
+		if job.Location.ID == "" {
+			return false
+		}
+		flightKey := fmt.Sprintf("loc|%s|%s|%d", job.Location.ID, job.LocationStatus, job.EffectiveStarTimestamp)
+		d.mu.Lock()
+		if d.inFlightAvatar == nil {
+			d.inFlightAvatar = make(map[string]bool)
+		}
+		if d.inFlightAvatar[flightKey] {
+			d.mu.Unlock()
+			return false
+		}
+		if !d.hasDailyAvatarQuotaLocked() {
+			d.mu.Unlock()
+			return false
+		}
+		d.inFlightAvatar[flightKey] = true
+		d.mu.Unlock()
+
+		d.startBgTask()
+		select {
+		case d.avatarQueue <- job:
+			return true
+		default:
+			d.mu.Lock()
+			delete(d.inFlightAvatar, flightKey)
+			d.mu.Unlock()
+			d.finishBgTask()
+			return false
+		}
+	}
 	if job.NPC.ID == "" {
 		return false
 	}
@@ -4016,6 +4130,17 @@ func (d *SceneDirector) runAvatarWorker() {
 
 func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	defer d.finishBgTask()
+
+	if job.Kind == "location_visual" {
+		flightKey := fmt.Sprintf("loc|%s|%s|%d", job.Location.ID, job.LocationStatus, job.EffectiveStarTimestamp)
+		defer func() {
+			d.mu.Lock()
+			delete(d.inFlightAvatar, flightKey)
+			d.mu.Unlock()
+		}()
+		d.processLocationVisualJob(job)
+		return
+	}
 
 	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
 	defer func() {

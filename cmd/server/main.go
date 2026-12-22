@@ -157,6 +157,7 @@ func main() {
 	if (primaryGen != nil || fallbackGen != nil) && r2Uploader.Configured() {
 		avatarGen := director.NewFallbackAvatarGenerator(cfg.AvatarProvider, primaryGen, fallbackGen, logger)
 		sceneDirector.SetAvatarPipeline(avatarGen, r2Uploader, cfg.AvatarDailyLimit, time.Duration(cfg.AvatarCooldownSec)*time.Second)
+		sceneDirector.SetLocationVisualsEnabled(true)
 		logger.Info("avatar.pipeline_enabled",
 			"provider", cfg.AvatarProvider,
 			"comfyui_configured", comfyGen.Configured(),

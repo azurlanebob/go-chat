@@ -132,3 +132,18 @@ type EconomyRepository interface {
 	TransferItemACID(ctx context.Context, req ItemTransferRequest) (*ItemTransferResult, error)
 	ConsumeOrUseItemACID(ctx context.Context, req ItemUseRequest) (*ItemUseResult, error)
 }
+
+// WorldTimelineRepository persists locations, append-only world_entity_states with bidirectional
+// Star Calendar causality enforcement, and append-only location_visuals.
+type WorldTimelineRepository interface {
+	ResolveOrCreateLocation(ctx context.Context, worldID, locationName, regionID string, starTs int64, wp *domain.WorldPack) (*domain.Location, error)
+	GetLocationByID(ctx context.Context, worldID, locationID string) (*domain.Location, error)
+	UpdateLocationVisualSeed(ctx context.Context, worldID, locationID, seedPrompt string, visualSeed int64) error
+	GetEntityStateAt(ctx context.Context, worldID, entityType, entityID string, asOfStarTs int64) (*domain.WorldEntityState, error)
+	ListEntityStatesAfter(ctx context.Context, worldID, entityType, entityID string, afterStarTs int64) ([]domain.WorldEntityState, error)
+	ListLocationObjectsAt(ctx context.Context, worldID, locationID string, asOfStarTs int64, limit int) ([]domain.VisibleLocationObject, error)
+	ApplyEntityStateTransitionACID(ctx context.Context, req EntityStateTransitionRequest) (*EntityStateTransitionResult, error)
+	ListLocationVisuals(ctx context.Context, worldID, locationID string, maxStarTs int64) ([]domain.LocationVisual, error)
+	AppendLocationVisual(ctx context.Context, vis domain.LocationVisual) error
+	ListNPCGoalStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error)
+}

@@ -16,12 +16,13 @@ var tracer = otel.Tracer("azurlanebob/go-chat/hotpath")
 
 // HotPathService implements the exact OpenAPI 3.1 contract shared with laravel-api.
 type HotPathService struct {
-	repo       repository.MessageRepository
-	transRepo  repository.MessageTranslationRepository
-	avatarRepo repository.NPCAvatarRepository
-	cache      repository.HotCache
-	locCache   repository.LocaleHotCache
-	logger     *slog.Logger
+	repo         repository.MessageRepository
+	transRepo    repository.MessageTranslationRepository
+	avatarRepo   repository.NPCAvatarRepository
+	timelineRepo repository.WorldTimelineRepository
+	cache        repository.HotCache
+	locCache     repository.LocaleHotCache
+	logger       *slog.Logger
 }
 
 func NewHotPathService(repo repository.MessageRepository, cache repository.HotCache, logger *slog.Logger) *HotPathService {
@@ -33,17 +34,22 @@ func NewHotPathService(repo repository.MessageRepository, cache repository.HotCa
 	if ar, ok := repo.(repository.NPCAvatarRepository); ok {
 		avatarRepo = ar
 	}
+	var timelineRepo repository.WorldTimelineRepository
+	if tlr, ok := repo.(repository.WorldTimelineRepository); ok {
+		timelineRepo = tlr
+	}
 	var locCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		locCache = lc
 	}
 	return &HotPathService{
-		repo:       repo,
-		transRepo:  transRepo,
-		avatarRepo: avatarRepo,
-		cache:      cache,
-		locCache:   locCache,
-		logger:     logger,
+		repo:         repo,
+		transRepo:    transRepo,
+		avatarRepo:   avatarRepo,
+		timelineRepo: timelineRepo,
+		cache:        cache,
+		locCache:     locCache,
+		logger:       logger,
 	}
 }
 
@@ -242,4 +248,47 @@ func (s *HotPathService) ListNPCAvatars(ctx context.Context, npcID string, asOfS
 		out[i] = av
 	}
 	return out, nil
+}
+
+func (s *HotPathService) ListLocationVisuals(ctx context.Context, worldID, locationID string, asOfStarTimestamp int64) ([]domain.LocationVisual, error) {
+	if s.timelineRepo == nil || locationID == "" {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	list, err := s.timelineRepo.ListLocationVisuals(ctx, worldID, locationID, asOfStarTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	_, filtered := domain.ResolveLocationVisualAt(list, asOfStarTimestamp)
+	return filtered, nil
+}
+
+func (s *HotPathService) GetLocationState(ctx context.Context, worldID, locationID string, asOfStarTimestamp int64, locale string) (*domain.Location, string, string, string, []domain.VisibleLocationObject, error) {
+	if s.timelineRepo == nil || locationID == "" {
+		return nil, domain.EntityStatusIntact, "", "", nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	loc, err := s.timelineRepo.GetLocationByID(ctx, worldID, locationID)
+	if err != nil || loc == nil {
+		return nil, domain.EntityStatusIntact, "", "", nil, err
+	}
+	status := loc.DefaultStatus
+	if status == "" {
+		status = domain.EntityStatusIntact
+	}
+	summary := ""
+	if st, sErr := s.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocation, loc.ID, asOfStarTimestamp); sErr == nil && st != nil {
+		status = st.Status
+		summary = st.ResolveSummaryForLocale(domain.NormalizeLocale(locale))
+	}
+	visualURL := ""
+	if visuals, vErr := s.timelineRepo.ListLocationVisuals(ctx, worldID, loc.ID, asOfStarTimestamp); vErr == nil && len(visuals) > 0 {
+		visualURL, _ = domain.ResolveLocationVisualAt(visuals, asOfStarTimestamp)
+	}
+	objs, _ := s.timelineRepo.ListLocationObjectsAt(ctx, worldID, loc.ID, asOfStarTimestamp, 5)
+	return loc, status, summary, visualURL, objs, nil
 }

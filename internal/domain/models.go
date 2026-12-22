@@ -39,22 +39,28 @@ const (
 )
 
 type SceneSnapshot struct {
-	WorldID              string            `json:"world_id,omitempty"`
-	Location             string            `json:"location,omitempty"`
-	LocationTranslations map[string]string `json:"location_translations,omitempty"`
-	Weather              string            `json:"weather,omitempty"`
-	TimeOfDay            string            `json:"time_of_day,omitempty"`
-	Atmosphere           string            `json:"atmosphere,omitempty"`
-	StarTime             *StarTime         `json:"star_time,omitempty"`
-	StarTimestamp        int64             `json:"star_timestamp,omitempty"`
-	Season               string            `json:"season,omitempty"`
-	RegionID             string            `json:"region_id,omitempty"`
-	RegionName           string            `json:"region_name,omitempty"`
-	CalendarID           string            `json:"calendar_id,omitempty"`
-	CalendarName         string            `json:"calendar_name,omitempty"`
-	CalendarYearOffset   int               `json:"calendar_year_offset,omitempty"`
-	LocalYear            int               `json:"local_year,omitempty"`
-	BeatType             string            `json:"beat_type,omitempty"`
+	WorldID              string                  `json:"world_id,omitempty"`
+	LocationID           string                  `json:"location_id,omitempty"`
+	Location             string                  `json:"location,omitempty"`
+	LocationTranslations map[string]string       `json:"location_translations,omitempty"`
+	LocationStatus       string                  `json:"location_status,omitempty"`
+	LocationStatusLabel  string                  `json:"location_status_label,omitempty"`
+	LocationSummary      string                  `json:"location_summary,omitempty"`
+	LocationVisualURL    string                  `json:"location_visual_url,omitempty"`
+	VisibleObjects       []VisibleLocationObject `json:"visible_objects,omitempty"`
+	Weather              string                  `json:"weather,omitempty"`
+	TimeOfDay            string                  `json:"time_of_day,omitempty"`
+	Atmosphere           string                  `json:"atmosphere,omitempty"`
+	StarTime             *StarTime               `json:"star_time,omitempty"`
+	StarTimestamp        int64                   `json:"star_timestamp,omitempty"`
+	Season               string                  `json:"season,omitempty"`
+	RegionID             string                  `json:"region_id,omitempty"`
+	RegionName           string                  `json:"region_name,omitempty"`
+	CalendarID           string                  `json:"calendar_id,omitempty"`
+	CalendarName         string                  `json:"calendar_name,omitempty"`
+	CalendarYearOffset   int                     `json:"calendar_year_offset,omitempty"`
+	LocalYear            int                     `json:"local_year,omitempty"`
+	BeatType             string                  `json:"beat_type,omitempty"`
 }
 
 type Message struct {
@@ -795,6 +801,11 @@ func (rc RoomContext) Clone() RoomContext {
 		}
 		out.Scene.LocationTranslations = locTr
 	}
+	if len(rc.Scene.VisibleObjects) > 0 {
+		objs := make([]VisibleLocationObject, len(rc.Scene.VisibleObjects))
+		copy(objs, rc.Scene.VisibleObjects)
+		out.Scene.VisibleObjects = objs
+	}
 	out.NPCs = make([]NPC, len(rc.NPCs))
 	for i, npc := range rc.NPCs {
 		copied := npc
@@ -841,6 +852,9 @@ type WSEvent struct {
 	NPCID                  string                   `json:"npc_id,omitempty"`
 	Avatar                 *NPCAvatar               `json:"avatar,omitempty"`
 	AvatarURL              string                   `json:"avatar_url,omitempty"`
+	LocationID             string                   `json:"location_id,omitempty"`
+	LocationVisual         *LocationVisual          `json:"location_visual,omitempty"`
+	ImageURL               string                   `json:"image_url,omitempty"`
 	EffectiveStarTimestamp int64                    `json:"effective_star_timestamp,omitempty"`
 	StarTimestamp          int64                    `json:"star_timestamp,omitempty"`
 	CharacterID            string                   `json:"character_id,omitempty"`
