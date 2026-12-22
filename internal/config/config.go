@@ -38,6 +38,10 @@ type Config struct {
 	GeminiAPIKey        string
 	GeminiModel         string
 	MaxTurnsPerRound    int
+	AvatarProvider      string
+	ComfyUIBaseURL      string
+	ComfyUIClientID     string
+	ComfyUITimeoutSec   int
 	CloudflareAccountID string
 	CloudflareAIToken   string
 	CloudflareAIModel   string
@@ -119,6 +123,12 @@ func Load() Config {
 			avatarCooldownSec = parsed
 		}
 	}
+	comfyTimeoutSec := 180
+	if v := strings.TrimSpace(os.Getenv("COMFYUI_TIMEOUT_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 15 && parsed <= 600 {
+			comfyTimeoutSec = parsed
+		}
+	}
 	cfAccountID := getEnv("CLOUDFLARE_R2_ACCOUNT_ID", strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")))
 
 	return Config{
@@ -143,6 +153,10 @@ func Load() Config {
 		GeminiAPIKey:        strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:         getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		MaxTurnsPerRound:    maxTurns,
+		AvatarProvider:      strings.ToLower(getEnv("AVATAR_PROVIDER", "comfyui")),
+		ComfyUIBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("COMFYUI_BASE_URL")), "/"),
+		ComfyUIClientID:     getEnv("COMFYUI_CLIENT_ID", "storing-worker"),
+		ComfyUITimeoutSec:   comfyTimeoutSec,
 		CloudflareAccountID: cfAccountID,
 		CloudflareAIToken:   strings.TrimSpace(os.Getenv("CLOUDFLARE_AI_API_TOKEN")),
 		CloudflareAIModel:   getEnv("CLOUDFLARE_AI_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"),

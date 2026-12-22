@@ -9,21 +9,28 @@ import (
 	"hash/fnv"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
 
-// AvatarGenerateRequest encapsulates the visible-only portrait generation parameters.
+// AvatarGenerateRequest encapsulates the visible-only portrait/scene generation parameters.
 // ReferenceImageURL is reserved for future image-conditioned models while keeping
 // the AvatarGenerator interface stable.
 type AvatarGenerateRequest struct {
 	NPCID             string
 	Prompt            string
+	NegativePrompt    string
+	Width             int
+	Height            int
+	Preset            string // "avatar" (1024x1024), "portrait" (832x1216), "scene" (1216x832)
 	Seed              int64
 	Steps             int
 	ReferenceImageURL string
+	WorkflowTemplate  string
+	VisualPipeline    *domain.VisualPipelineConfig
 }
 
 type AvatarGenerateResult struct {
@@ -76,7 +83,10 @@ func (g *CloudflareWorkersAIGenerator) GenerateAvatar(ctx context.Context, req A
 	if steps <= 0 || steps > 8 {
 		steps = 4
 	}
-	prompt := strings.TrimSpace(req.Prompt)
+	prompt := SanitizeVisualPositivePrompt(req.Prompt)
+	if prompt == "" {
+		prompt = "raw photo, realistic medieval photography portrait, natural overcast light, authentic historical medieval attire, detailed natural skin and eyes, shallow depth of field, no text, no watermark"
+	}
 	if len(prompt) > 2000 {
 		prompt = prompt[:2000]
 	}
@@ -256,6 +266,77 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 	return prefix + " " + strings.Join(traits, ", ")
 }
 
+var forbiddenGearWordsRE = regexp.MustCompile(`(?i)\b(?:camera\s+equipment|photography\s+equipment|photographic\s+equipment|dslr|slr|cameras?|lenses|lens|tripods?)\b`)
+
+// SanitizeVisualPositivePrompt removes camera/lens/DSLR equipment words from positive prompts
+// so image models render authentic in-world photography rather than modern camera gear.
+func SanitizeVisualPositivePrompt(raw string) string {
+	cleaned := forbiddenGearWordsRE.ReplaceAllString(raw, "")
+	parts := strings.Split(cleaned, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.Join(strings.Fields(strings.TrimSpace(p)), " ")
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// BuildLayeredVisualPromptsWithWorld composes the final positive and negative prompts from
+// WorldPack.visual_pipeline using:
+//
+//	final_positive = BASE_POSITIVE + ", " + dynamic_positive
+//	final_negative = BASE_NEGATIVE + (extra_negative ? ", " + extra_negative : "")
+//
+// Gear words (camera/lens/DSLR) are stripped from final_positive while preserved in final_negative.
+func BuildLayeredVisualPromptsWithWorld(dynamicPositive, extraNegative string, wp *domain.WorldPack) (string, string) {
+	basePositive := "raw photo, realistic medieval photography portrait, realistic skin texture, natural overcast light, shallow depth of field, cinematic lighting, film grain, ultra detailed, weathered materials, medieval era, historical setting, upper body portrait, no text, no watermark"
+	baseNegative := "camera, lens, photography equipment, DSLR, modern, contemporary, modern clothing, modern architecture, electricity, wires, cars, plastic, metal pipes, glass windows, sunglasses, watch, smartphone, sci-fi, neon, 3d render, cgi, illustration, painting, oil painting, painterly, anime, cartoon, doll, plastic skin, smooth skin, worst quality, low quality, blurry, bad anatomy, deformed hands, extra fingers, text, watermark, signature"
+	if wp != nil {
+		if bp := strings.TrimSpace(wp.VisualPipeline.BasePositive); bp != "" {
+			basePositive = bp
+		}
+		if bn := strings.TrimSpace(wp.VisualPipeline.BaseNegative); bn != "" {
+			baseNegative = bn
+		}
+	}
+	basePositive = SanitizeVisualPositivePrompt(basePositive)
+	dyn := SanitizeVisualPositivePrompt(dynamicPositive)
+
+	var finalPositive string
+	switch {
+	case dyn == "":
+		finalPositive = basePositive
+	case basePositive == "":
+		finalPositive = dyn
+	case strings.HasPrefix(strings.ToLower(dyn), strings.ToLower(basePositive)):
+		finalPositive = dyn
+	default:
+		finalPositive = basePositive + ", " + dyn
+	}
+	if len(finalPositive) > 2000 {
+		finalPositive = finalPositive[:2000]
+	}
+
+	extraNeg := strings.TrimSpace(extraNegative)
+	finalNegative := baseNegative
+	if extraNeg != "" {
+		if finalNegative == "" {
+			finalNegative = extraNeg
+		} else if !strings.HasPrefix(strings.ToLower(extraNeg), strings.ToLower(finalNegative)) {
+			finalNegative = finalNegative + ", " + extraNeg
+		} else {
+			finalNegative = extraNeg
+		}
+	}
+	if len(finalNegative) > 2000 {
+		finalNegative = finalNegative[:2000]
+	}
+
+	return finalPositive, finalNegative
+}
+
 // BuildAvatarVisualPrompt composes the final portrait generation prompt using the legacy default WorldPack.
 func BuildAvatarVisualPrompt(seedPrompt, appearanceDelta string) string {
 	wp := domain.DefaultMedievalWorldPack()
@@ -265,14 +346,10 @@ func BuildAvatarVisualPrompt(seedPrompt, appearanceDelta string) string {
 // BuildAvatarVisualPromptWithWorld composes the final portrait generation prompt using the WorldPack's
 // visual_pipeline base_positive template plus immutable core visual seed and appearance delta.
 func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *domain.WorldPack) string {
-	fallbackSubject := "realistic photograph portrait of a character"
-	basePositive := "realistic photography portrait, natural lighting, upper body portrait, detailed face, no text, no watermark"
+	fallbackSubject := "realistic medieval photograph portrait of a character"
 	if wp != nil {
 		if fb := strings.TrimSpace(wp.VisualPipeline.DefaultFallbackSubjectEN); fb != "" {
 			fallbackSubject = fb
-		}
-		if bp := strings.TrimSpace(wp.VisualPipeline.BasePositive); bp != "" {
-			basePositive = bp
 		}
 	}
 
@@ -284,12 +361,104 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 	if delta := strings.TrimSpace(appearanceDelta); delta != "" {
 		parts = append(parts, delta)
 	}
-	parts = append(parts, basePositive)
-	out := strings.Join(parts, ", ")
-	if len(out) > 1800 {
-		out = out[:1800]
+	finalPos, _ := BuildLayeredVisualPromptsWithWorld(strings.Join(parts, ", "), "", wp)
+	if len(finalPos) > 1800 {
+		finalPos = finalPos[:1800]
 	}
-	return out
+	return finalPos
+}
+
+// MedievalNPCTagTable provides Phase-1 English visual tags for visible-only medieval NPC traits.
+var MedievalNPCTagTable = []domain.VisualKeywordPair{
+	{Keyword: "酒館掌櫃", English: "warm-hearted medieval tavern innkeeper, linen apron over woolen dress"},
+	{Keyword: "老闆娘", English: "warm-hearted medieval tavern innkeeper, linen apron over woolen dress"},
+	{Keyword: "符文劍士", English: "weathered wandering swordsman, dark wool cloak over worn leather armor, rune-etched longsword hilt"},
+	{Keyword: "鐵匠", English: "muscular medieval blacksmith, soot-stained heavy leather apron, rolled linen sleeves"},
+	{Keyword: "吟遊詩人", English: "traveling medieval bard, embroidered wool doublet, wooden lute slung across back"},
+	{Keyword: "商人", English: "shrewd medieval traveling merchant, fur-trimmed wool coat, leather coin pouch"},
+	{Keyword: "守衛", English: "vigilant town guard, battered steel half-plate over padded gambeson, halberd"},
+	{Keyword: "衛兵", English: "vigilant town guard, battered steel half-plate over padded gambeson, iron helm"},
+	{Keyword: "法師", English: "medieval arcane scholar, layered heavy wool robes, carved wooden staff"},
+	{Keyword: "牧師", English: "humble medieval cleric, coarse hooded vestments, iron holy pendant"},
+	{Keyword: "盜賊", English: "hooded street rogue, weathered dark cloak, worn leather bracers"},
+}
+
+// MedievalSceneTagTable provides Phase-1 English visual tags for medieval scene locations and weather.
+var MedievalSceneTagTable = []domain.VisualKeywordPair{
+	{Keyword: "港邊酒館", English: "cozy medieval coastal timber tavern interior, glowing stone hearth, tallow candles, weathered oak tables"},
+	{Keyword: "酒館", English: "cozy medieval timber tavern interior, stone hearth, warm candlelight, oak tables"},
+	{Keyword: "迷霧森林", English: "ancient misty medieval woodland, towering mossy oaks, creeping ground fog, overcast light"},
+	{Keyword: "迷霧精靈林", English: "ancient silver-barked forest, soft drifting mist, moss-covered stones, quiet natural light"},
+	{Keyword: "鐵匠鋪", English: "medieval stone blacksmith forge, glowing charcoal embers, heavy iron anvil, hanging tongs"},
+	{Keyword: "王都魔法塔", English: "tall weathered limestone spire tower, carved stone archways, overcast sky"},
+	{Keyword: "新農場", English: "rustic medieval countryside farmland, timber barn, stone fence, windswept wheat fields"},
+	{Keyword: "晴朗", English: "clear crisp natural daylight, soft clouds"},
+	{Keyword: "陰天", English: "heavy overcast grey sky, diffused soft light"},
+	{Keyword: "黃昏", English: "warm amber dusk light, long evening shadows"},
+	{Keyword: "夜晚", English: "moonlit medieval night, warm iron lantern glow"},
+	{Keyword: "雨", English: "steady rainfall, glistening wet cobblestones, damp wool and stone"},
+	{Keyword: "暴風雨", English: "dramatic storm clouds, wind-blown rain, muddy medieval road"},
+	{Keyword: "雪", English: "falling winter snow, frost-rimmed timber eaves, cold breath mist"},
+}
+
+// LookupMedievalVisualTags extracts visible-only English tags from NPC/scene cues using WorldPack
+// mappings first and falling back to Phase-1 medieval NPC/scene lookup tables.
+func LookupMedievalVisualTags(cue string, wp *domain.WorldPack) []string {
+	trimmed := strings.TrimSpace(cue)
+	if trimmed == "" {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	seen := make(map[string]struct{})
+	var tags []string
+	appendTag := func(en string) {
+		clean := SanitizeVisualPositivePrompt(en)
+		if clean == "" {
+			return
+		}
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		tags = append(tags, clean)
+	}
+
+	if wp != nil {
+		for _, pair := range wp.VisualPipeline.SceneTraitKeywords {
+			if pair.Keyword != "" && strings.Contains(lower, strings.ToLower(pair.Keyword)) {
+				appendTag(pair.English)
+			}
+		}
+		for _, pair := range wp.VisualPipeline.AppearanceTraitKeywords {
+			if pair.Keyword != "" && strings.Contains(lower, strings.ToLower(pair.Keyword)) {
+				appendTag(pair.English)
+			}
+		}
+	}
+	for _, pair := range MedievalSceneTagTable {
+		if pair.Keyword != "" && strings.Contains(lower, strings.ToLower(pair.Keyword)) {
+			appendTag(pair.English)
+		}
+	}
+	for _, pair := range MedievalNPCTagTable {
+		if pair.Keyword != "" && strings.Contains(lower, strings.ToLower(pair.Keyword)) {
+			appendTag(pair.English)
+		}
+	}
+	return tags
+}
+
+// BuildSceneVisualPromptWithWorld builds a layered landscape scene visual prompt from a SceneSnapshot.
+func BuildSceneVisualPromptWithWorld(scene domain.SceneSnapshot, wp *domain.WorldPack) string {
+	cue := strings.Join([]string{scene.Location, scene.Weather, scene.TimeOfDay, scene.Atmosphere}, " ")
+	tags := LookupMedievalVisualTags(cue, wp)
+	if len(tags) == 0 {
+		tags = []string{"wide establishing view of a historical medieval settlement, natural overcast light, weathered stone and timber architecture"}
+	} else {
+		tags = append([]string{"wide establishing landscape view, no modern elements"}, tags...)
+	}
+	pos, _ := BuildLayeredVisualPromptsWithWorld(strings.Join(tags, ", "), "", wp)
+	return pos
 }
 
 type AvatarChangeDelta struct {

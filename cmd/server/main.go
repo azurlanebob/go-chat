@@ -126,18 +126,45 @@ func main() {
 	hotPathSvc := service.NewHotPathService(repo, cache, logger)
 	sceneDirector := director.NewSceneDirector(repo, cache, broker, streamer, cfg.MaxTurnsPerRound, logger)
 
-	avatarGen := director.NewCloudflareWorkersAIGenerator(cfg.CloudflareAccountID, cfg.CloudflareAIToken, cfg.CloudflareAIModel)
+	comfyGen := director.NewComfyUIGenerator(
+		cfg.ComfyUIBaseURL,
+		cfg.ComfyUIClientID,
+		time.Duration(cfg.ComfyUITimeoutSec)*time.Second,
+		time.Second,
+		2,
+		logger,
+	)
+	if vramLocker, ok := cache.(director.VRAMLock); ok && comfyGen.Configured() {
+		comfyGen.SetVRAMLock(vramLocker, time.Duration(cfg.ComfyUITimeoutSec+30)*time.Second)
+	}
+	workersGen := director.NewCloudflareWorkersAIGenerator(cfg.CloudflareAccountID, cfg.CloudflareAIToken, cfg.CloudflareAIModel)
 	r2Uploader := repository.NewCloudflareR2Uploader(cfg.CloudflareAccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2BucketName, cfg.R2PublicURL)
-	if avatarGen.Configured() && r2Uploader.Configured() {
+
+	var primaryGen, fallbackGen director.AvatarGenerator
+	if comfyGen.Configured() {
+		primaryGen = comfyGen
+	}
+	if workersGen.Configured() {
+		fallbackGen = workersGen
+	}
+	if (primaryGen != nil || fallbackGen != nil) && r2Uploader.Configured() {
+		avatarGen := director.NewFallbackAvatarGenerator(cfg.AvatarProvider, primaryGen, fallbackGen, logger)
 		sceneDirector.SetAvatarPipeline(avatarGen, r2Uploader, cfg.AvatarDailyLimit, time.Duration(cfg.AvatarCooldownSec)*time.Second)
-		logger.Info("avatar.workers_ai_pipeline_enabled",
-			"model", cfg.CloudflareAIModel,
+		logger.Info("avatar.pipeline_enabled",
+			"provider", cfg.AvatarProvider,
+			"comfyui_configured", comfyGen.Configured(),
+			"workers_ai_configured", workersGen.Configured(),
+			"workers_ai_model", cfg.CloudflareAIModel,
 			"bucket", cfg.R2BucketName,
 			"daily_limit", cfg.AvatarDailyLimit,
 			"cooldown_sec", cfg.AvatarCooldownSec,
 		)
 	} else {
-		logger.Info("avatar.workers_ai_pipeline_disabled_missing_credentials")
+		logger.Info("avatar.pipeline_disabled_missing_credentials",
+			"comfyui_configured", comfyGen.Configured(),
+			"workers_ai_configured", workersGen.Configured(),
+			"r2_configured", r2Uploader.Configured(),
+		)
 	}
 
 	handler := httpapi.NewHandler(hotPathSvc, sceneDirector, broker, logger)

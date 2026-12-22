@@ -46,6 +46,40 @@ func (s *RedisSentinelStore) Close() error {
 	return s.client.Close()
 }
 
+const vramLockKey = "azurlane:vram:gpu_lock"
+
+var releaseVRAMLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// AcquireVRAMLock acquires a distributed GPU/VRAM mutex in Redis Sentinel so local
+// ComfyUI rendering and local Ollama inference never contend for 16GB VRAM concurrently.
+func (s *RedisSentinelStore) AcquireVRAMLock(ctx context.Context, owner string, ttl time.Duration) (func(context.Context) error, error) {
+	if ttl <= 0 {
+		ttl = 210 * time.Second
+	}
+	token := fmt.Sprintf("%s:%s", owner, domain.NewULID())
+	for {
+		ok, err := s.client.SetNX(ctx, vramLockKey, token, ttl).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redis setnx vram lock: %w", err)
+		}
+		if ok {
+			return func(relCtx context.Context) error {
+				return releaseVRAMLockScript.Run(relCtx, s.client, []string{vramLockKey}, token).Err()
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func (s *RedisSentinelStore) cacheKey(roomID string, limit int) string {
 	return fmt.Sprintf("gochat:room:%s:latest:%d", roomID, limit)
 }
@@ -300,6 +334,7 @@ func (s *RedisSentinelStore) Subscribe(ctx context.Context, roomID string) (<-ch
 // MemoryCacheAndBroker is an in-process fallback for unit tests when Redis Sentinel isn't configured.
 type MemoryCacheAndBroker struct {
 	mu          sync.RWMutex
+	vramSem     chan struct{}
 	cache       map[string][]domain.Message
 	roomStates  map[string]domain.RoomContext
 	roomLocales map[string]map[string]string
@@ -310,12 +345,31 @@ type MemoryCacheAndBroker struct {
 
 func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
 	return &MemoryCacheAndBroker{
+		vramSem:     make(chan struct{}, 1),
 		cache:       make(map[string][]domain.Message),
 		roomStates:  make(map[string]domain.RoomContext),
 		roomLocales: make(map[string]map[string]string),
 		termCache:   make(map[string]string),
 		worldPacks:  make(map[string]domain.WorldPack),
 		subs:        make(map[string]map[chan domain.WSEvent]struct{}),
+	}
+}
+
+func (m *MemoryCacheAndBroker) AcquireVRAMLock(ctx context.Context, _ string, _ time.Duration) (func(context.Context) error, error) {
+	if m.vramSem == nil {
+		return func(context.Context) error { return nil }, nil
+	}
+	select {
+	case m.vramSem <- struct{}{}:
+		var once sync.Once
+		return func(context.Context) error {
+			once.Do(func() {
+				<-m.vramSem
+			})
+			return nil
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
