@@ -9,7 +9,7 @@ import (
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
 
-const defaultNamelessActor = "無名旅人"
+const fallbackActorLabel = "無名旅人"
 
 type ExtractedAddition struct {
 	Target       string `json:"target"` // visible_equipment, appearance_notes, race, body_type, origins, titles, skills, passives, items, backstory
@@ -85,14 +85,40 @@ func BuildExtractionPrompts(
 	latestContent string,
 	inRoomKnowledge map[string][]domain.NPCKnowledgeFact,
 ) (string, string) {
-	systemPrompt := `你是中世紀奇幻 RPG「Storing」的背景語意抽取引擎。
+	return BuildExtractionPromptsWithWorld(char, room, history, latestContent, inRoomKnowledge, nil)
+}
+
+func BuildExtractionPromptsWithWorld(
+	char *domain.PlayerCharacterContext,
+	room domain.RoomContext,
+	history []domain.Message,
+	latestContent string,
+	inRoomKnowledge map[string][]domain.NPCKnowledgeFact,
+	wp *domain.WorldPack,
+) (string, string) {
+	worldLabel := "多題材動態敘事世界"
+	if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
+		worldLabel = fmt.Sprintf("「%s」世界", wp.DisplayName)
+	}
+	worldContext := ""
+	if wp != nil && strings.TrimSpace(wp.GenreRules.WorldPrompt) != "" {
+		worldContext = "\n世界觀基準：" + strings.TrimSpace(wp.GenreRules.WorldPrompt)
+	}
+	actorLabel := fallbackActorLabel
+	appearanceFallback := "一般長相"
+	if wp != nil {
+		actorLabel = wp.ActorFallbackLabel()
+		appearanceFallback = wp.AppearanceNotesFallback()
+	}
+
+	systemPrompt := fmt.Sprintf(`你是%s的背景語意抽取引擎。%s
 請閱讀「最近對話上下文」「玩家當前身份卡」與「玩家最新發言」，判斷玩家是否揭露了明確的自身新設定、姓名、外顯裝備、能力、經歷，或發生了實際轉職／物品轉交，或是與既定外觀／NPC 舊認知產生明顯矛盾。
 
 【嚴格過濾鐵則】
-1. 假設、玩笑、疑問、轉述他人、模糊未定（例如「要是我會火球術就好了」「你覺得我像不像法師？」「聽說鄰鎮有個聖騎士」）一律不可改卡！請回傳 {"skip": true}。
-2. 支援上下文接續確認（例如 NPC 剛問「你會聖光？」、玩家答「對，以前在修道院學過」➔ 可抽取 skill「聖光」與 origin「修道院學徒」）。
-3. 不可刪除舊項目：轉職（如「劍士」➔「騎士」）或送出／丟棄物品（如「把符文劍送給雷恩」）請填入 transitions，系統會自動標記為 historical 保留歷史。
-4. 不可臆測未提及的設定；若設定有矛盾（例如外觀陰暗卻自稱聖騎士，或與先前記憶衝突），請同時列入 suspicions。
+1. 假設、玩笑、疑問、轉述他人、模糊未定（例如「要是我會某種絕技就好了」「你覺得我像不像…」「聽說某處有個…」）一律不可改卡！請回傳 {"skip": true}。
+2. 支援上下文接續確認（例如 NPC 剛問「你會某項技能？」、玩家答「對，以前在學院／組織學過」➔ 可抽取對應 skill 與 origin）。
+3. 不可刪除舊項目：身分轉變或送出／丟棄物品請填入 transitions，系統會自動標記為 historical 保留歷史。
+4. 不可臆測未提及的設定；若設定有矛盾（例如外觀與自稱身分明顯反差，或與先前記憶衝突），請同時列入 suspicions。
 5. 只輸出純 JSON，不要附加任何 Markdown 說明文字，格式如下：
 {
   "skip": false,
@@ -101,22 +127,22 @@ func BuildExtractionPrompts(
     {"target": "titles|origins|skills|passives|items|visible_equipment|appearance_notes|race|body_type|backstory", "value": "...", "status": "confirmed|suspected", "note": "簡短脈絡", "fact_category": "identity|skill|passive|equipment|story"}
   ],
   "transitions": [
-    {"section": "titles|origins|visible_equipment|items|skills|passives", "old_value": "舊項目", "new_value": "新項目或空字串", "action": "replace|remove", "note": "轉職或轉交脈絡"}
+    {"section": "titles|origins|visible_equipment|items|skills|passives", "old_value": "舊項目", "new_value": "新項目或空字串", "action": "replace|remove", "note": "轉變或轉交脈絡"}
   ],
   "suspicions": [
     {"fact_content": "對在場 NPC 的觀察疑點描述", "card_target": "titles|origins|skills|items|visible_equipment", "card_value": "引起懷疑的設定值", "note": "矛盾點說明"}
   ]
-}`
+}`, worldLabel, worldContext)
 
 	var ub strings.Builder
 	ub.WriteString(fmt.Sprintf("當前場景：%s（%s）\n", room.Scene.Location, room.Scene.Atmosphere))
 	ub.WriteString("【玩家當前身份卡】\n")
-	ub.WriteString(fmt.Sprintf("- 當前名稱快照：%s\n", fallbackStr(char.Name, defaultNamelessActor)))
+	ub.WriteString(fmt.Sprintf("- 當前名稱快照：%s\n", fallbackStr(char.Name, actorLabel)))
 	ub.WriteString(fmt.Sprintf("- 已知稱呼清單：%s\n", strings.Join(char.IdentityCard.Names.AllValues(), "、")))
 	ub.WriteString(fmt.Sprintf("- 公開外觀：種族=%s；體形=%s；描述=%s；外顯裝備=%s\n",
 		char.VisibilityProfile.Race,
 		char.VisibilityProfile.BodyType,
-		fallbackStr(char.VisibilityProfile.AppearanceNotes, "一般長相"),
+		fallbackStr(char.VisibilityProfile.AppearanceNotes, appearanceFallback),
 		strings.Join(char.VisibilityProfile.VisibleEquipment.ActiveValues(), "、"),
 	))
 	ub.WriteString(fmt.Sprintf("- 身分/出身：%s\n- 稱號：%s\n- 武技/魔法：%s\n- 被動特質：%s\n- 行囊：%s\n",
@@ -192,13 +218,29 @@ func ApplyExtractionDelta(
 	senderID string,
 	nowRFC3339 string,
 ) (*domain.PlayerCharacterContext, []domain.CharacterCardChange, []domain.NPCKnowledgeFact, bool) {
+	return ApplyExtractionDeltaWithWorld(char, delta, room, senderID, nowRFC3339, nil)
+}
+
+func ApplyExtractionDeltaWithWorld(
+	char *domain.PlayerCharacterContext,
+	delta *ExtractionDelta,
+	room domain.RoomContext,
+	senderID string,
+	nowRFC3339 string,
+	wp *domain.WorldPack,
+) (*domain.PlayerCharacterContext, []domain.CharacterCardChange, []domain.NPCKnowledgeFact, bool) {
 	if char == nil || delta == nil || delta.Skip {
 		return char, nil, nil, false
 	}
 
+	actorFallback := fallbackActorLabel
+	if wp != nil {
+		actorFallback = wp.ActorFallbackLabel()
+	}
+
 	updated := char.Clone()
 	if updated.Name == "" {
-		updated.Name = defaultNamelessActor
+		updated.Name = actorFallback
 	}
 	var changes []domain.CharacterCardChange
 	var facts []domain.NPCKnowledgeFact
@@ -216,12 +258,12 @@ func ApplyExtractionDelta(
 		starTs = norm.ToTimestamp()
 	}
 
-	actorDisplayForKnowledge := resolveKnownActorLabel(updated, delta.ClaimedName)
+	actorDisplayForKnowledge := resolveKnownActorLabel(updated, delta.ClaimedName, actorFallback)
 
 	// 1. Handle claimed name (append-only; conflicting names become suspected)
 	claimedName := strings.TrimSpace(delta.ClaimedName)
-	if claimedName != "" && claimedName != defaultNamelessActor {
-		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, room, senderID, nowRFC3339, starTimePtr, starTs)
+	if claimedName != "" && claimedName != actorFallback {
+		changed, nameChanges, nameFacts := applyClaimedName(updated, claimedName, actorFallback, room, senderID, nowRFC3339, starTimePtr, starTs)
 		if changed {
 			cardChanged = true
 		}
@@ -354,16 +396,14 @@ func ApplyExtractionDelta(
 				if !npc.IsPresentInScene() {
 					continue
 				}
-				suspLevel := 50
-				if npc.PersonalityProfile != nil {
-					suspLevel = npc.PersonalityProfile.SuspicionLevel
-				}
+				suspLevel := npc.PersonalityProfile.EffectiveSuspicion()
 				if suspLevel < 30 {
 					// Naive/low-suspicion NPCs (e.g. young children) do not register suspicion records
 					continue
 				}
 				facts = append(facts, domain.NPCKnowledgeFact{
 					ID:                   domain.NewULID(),
+					WorldID:              room.WorldID,
 					NPCID:                npc.ID,
 					TargetCharID:         updated.ID,
 					FactCategory:         "suspicion",
@@ -384,7 +424,7 @@ func ApplyExtractionDelta(
 	return updated, changes, facts, cardChanged || len(facts) > 0
 }
 
-func resolveKnownActorLabel(char *domain.PlayerCharacterContext, claimedName string) string {
+func resolveKnownActorLabel(char *domain.PlayerCharacterContext, claimedName, actorFallback string) string {
 	if strings.TrimSpace(claimedName) != "" {
 		return strings.TrimSpace(claimedName)
 	}
@@ -398,12 +438,12 @@ func resolveKnownActorLabel(char *domain.PlayerCharacterContext, claimedName str
 	if char.Name != "" {
 		return char.Name
 	}
-	return defaultNamelessActor
+	return actorFallback
 }
 
 func applyClaimedName(
 	char *domain.PlayerCharacterContext,
-	claimedName string,
+	claimedName, actorFallback string,
 	room domain.RoomContext,
 	senderID, nowRFC3339 string,
 	starTime *domain.StarTime,
@@ -440,7 +480,7 @@ func applyClaimedName(
 			RecordedStarTime: starTime,
 			Note:             fmt.Sprintf("於%s自報姓名", fallbackStr(room.Scene.Location, "旅途中")),
 		})
-		if char.Name == "" || char.Name == defaultNamelessActor {
+		if char.Name == "" || char.Name == actorFallback {
 			char.Name = claimedName
 		}
 		changes = append(changes, domain.CharacterCardChange{
@@ -507,17 +547,15 @@ func applyClaimedName(
 		if !npc.IsPresentInScene() {
 			continue
 		}
-		suspLevel := 50
-		if npc.PersonalityProfile != nil {
-			suspLevel = npc.PersonalityProfile.SuspicionLevel
-		}
+		suspLevel := npc.PersonalityProfile.EffectiveSuspicion()
 		if suspLevel >= 30 {
 			facts = append(facts, domain.NPCKnowledgeFact{
 				ID:                   domain.NewULID(),
+				WorldID:              room.WorldID,
 				NPCID:                npc.ID,
 				TargetCharID:         char.ID,
 				FactCategory:         "suspicion",
-				FactContent:          fmt.Sprintf("旅人報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
+				FactContent:          fmt.Sprintf("角色報出與過往不同的稱呼「%s」，真實身分存疑", claimedName),
 				SourceType:           "observed",
 				SourceActorID:        npc.ID,
 				SourceActorName:      npc.Name,
@@ -703,13 +741,14 @@ func buildRoomNPCFacts(
 		}
 		facts = append(facts, domain.NPCKnowledgeFact{
 			ID:                   domain.NewULID(),
+			WorldID:              room.WorldID,
 			NPCID:                npc.ID,
 			TargetCharID:         charID,
 			FactCategory:         category,
 			FactContent:          truncateRunes(content, 240),
 			SourceType:           sourceType,
 			SourceActorID:        sourceActorID,
-			SourceActorName:      fallbackStr(sourceActorName, defaultNamelessActor),
+			SourceActorName:      fallbackStr(sourceActorName, fallbackActorLabel),
 			RoomID:               room.RoomID,
 			LearnedAt:            nowRFC3339,
 			LearnedStarTime:      starTime,

@@ -29,11 +29,13 @@ type MemoryMessageRepository struct {
 	rooms        map[string]domain.SceneSnapshot
 	roomNPCs     map[string][]domain.NPC
 	npcAvatars   map[string][]domain.NPCAvatar
+	worldPacks   map[string]domain.WorldPack
 }
 
 func NewMemoryMessageRepository() *MemoryMessageRepository {
 	zeroST := domain.StarTime{Year: 0, Month: 1, Day: 1, Hour: 0, Minute: 0}
 	now := time.Now().UTC().Format(time.RFC3339)
+	defaultWP := domain.DefaultMedievalWorldPack()
 	return &MemoryMessageRepository{
 		messages:     make(map[string][]domain.Message),
 		translations: make(map[string]map[string]string),
@@ -42,10 +44,14 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		knowledge:    make(map[string][]domain.NPCKnowledgeFact),
 		rooms:        make(map[string]domain.SceneSnapshot),
 		roomNPCs:     make(map[string][]domain.NPC),
+		worldPacks: map[string]domain.WorldPack{
+			defaultWP.ID: defaultWP,
+		},
 		npcAvatars: map[string][]domain.NPCAvatar{
 			"npc-innkeeper": {
 				{
 					ID:                     "01JFAVATAR0000000000000001",
+					WorldID:                domain.DefaultWorldID,
 					NPCID:                  "npc-innkeeper",
 					EffectiveStarTime:      &zeroST,
 					EffectiveStarTimestamp: 0,
@@ -58,6 +64,7 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 			"npc-knight": {
 				{
 					ID:                     "01JFAVATAR0000000000000002",
+					WorldID:                domain.DefaultWorldID,
 					NPCID:                  "npc-knight",
 					EffectiveStarTime:      &zeroST,
 					EffectiveStarTimestamp: 0,
@@ -71,9 +78,47 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 	}
 }
 
+func (r *MemoryMessageRepository) GetWorldPack(_ context.Context, worldID string) (*domain.WorldPack, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	wp, ok := r.worldPacks[worldID]
+	if !ok {
+		return nil, nil
+	}
+	cp := wp
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) ListWorldPacks(_ context.Context) ([]domain.WorldPack, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]domain.WorldPack, 0, len(r.worldPacks))
+	for _, wp := range r.worldPacks {
+		out = append(out, wp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) UpsertWorldPack(_ context.Context, wp domain.WorldPack) error {
+	if wp.ID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.worldPacks[wp.ID] = wp
+	return nil
+}
+
 func (r *MemoryMessageRepository) SaveCharacterVisibility(_ context.Context, char domain.PlayerCharacterContext) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if char.WorldID == "" {
+		char.WorldID = domain.DefaultWorldID
+	}
 	if char.StartingStarTime == nil {
 		st := domain.DefaultStarTime()
 		char.StartingStarTime = &st
@@ -250,6 +295,9 @@ func (r *MemoryMessageRepository) GetRoomScene(_ context.Context, roomID string)
 func (r *MemoryMessageRepository) SaveRoomScene(_ context.Context, roomID string, scene domain.SceneSnapshot) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if scene.WorldID == "" {
+		scene.WorldID = domain.DefaultWorldID
+	}
 	r.rooms[roomID] = scene
 	return nil
 }
@@ -393,6 +441,13 @@ func filterMemoryAvatars(list []domain.NPCAvatar, maxStarTimestamp int64) []doma
 func (r *MemoryMessageRepository) SaveMessage(_ context.Context, msg domain.Message) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if msg.WorldID == "" {
+		if msg.SceneSnapshot != nil && msg.SceneSnapshot.WorldID != "" {
+			msg.WorldID = msg.SceneSnapshot.WorldID
+		} else {
+			msg.WorldID = domain.DefaultWorldID
+		}
+	}
 	if msg.StarTimestamp == 0 && msg.SceneSnapshot != nil && msg.SceneSnapshot.StarTimestamp > 0 {
 		msg.StarTimestamp = msg.SceneSnapshot.StarTimestamp
 	}

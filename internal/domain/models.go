@@ -32,6 +32,7 @@ const (
 )
 
 type SceneSnapshot struct {
+	WorldID              string            `json:"world_id,omitempty"`
 	Location             string            `json:"location,omitempty"`
 	LocationTranslations map[string]string `json:"location_translations,omitempty"`
 	Weather              string            `json:"weather,omitempty"`
@@ -50,6 +51,7 @@ type SceneSnapshot struct {
 
 type Message struct {
 	ID                 string         `json:"id"`
+	WorldID            string         `json:"world_id,omitempty"`
 	RoomID             string         `json:"room_id"`
 	SenderType         SenderType     `json:"sender_type"`
 	SenderID           string         `json:"sender_id"`
@@ -172,11 +174,59 @@ type HealthResponse struct {
 }
 
 type NPCPersonalityProfile struct {
-	SuspicionLevel int      `json:"suspicion_level"`
+	Courage        int      `json:"courage,omitempty"`
+	Suspicion      int      `json:"suspicion,omitempty"`
+	Proactivity    int      `json:"proactivity,omitempty"`
+	Altruism       int      `json:"altruism,omitempty"`
+	Extroversion   int      `json:"extroversion,omitempty"`
 	Directness     int      `json:"directness"`
-	Warmth         int      `json:"warmth"`
-	Curiosity      int      `json:"curiosity"`
+	SuspicionLevel int      `json:"suspicion_level,omitempty"`
+	Warmth         int      `json:"warmth,omitempty"`
+	Curiosity      int      `json:"curiosity,omitempty"`
+	SurfacePersona string   `json:"surface_persona,omitempty"`
 	Traits         []string `json:"traits,omitempty"`
+}
+
+// EffectiveSuspicion returns the canonical 0-100 suspicion score, supporting both 6-dim and legacy 4-dim profiles.
+func (p *NPCPersonalityProfile) EffectiveSuspicion() int {
+	if p == nil {
+		return 50
+	}
+	if p.Suspicion > 0 {
+		return p.Suspicion
+	}
+	if p.SuspicionLevel > 0 {
+		return p.SuspicionLevel
+	}
+	return 50
+}
+
+// NormalizeDimensions ensures legacy 4-dimension and canonical 6-dimension personality fields are populated consistently.
+func (p *NPCPersonalityProfile) NormalizeDimensions() {
+	if p == nil {
+		return
+	}
+	if p.Suspicion == 0 && p.SuspicionLevel > 0 {
+		p.Suspicion = p.SuspicionLevel
+	}
+	if p.SuspicionLevel == 0 && p.Suspicion > 0 {
+		p.SuspicionLevel = p.Suspicion
+	}
+	if p.Altruism == 0 && p.Warmth > 0 {
+		p.Altruism = p.Warmth
+	}
+	if p.Extroversion == 0 && p.Warmth > 0 {
+		p.Extroversion = p.Warmth
+	}
+	if p.Proactivity == 0 && p.Curiosity > 0 {
+		p.Proactivity = p.Curiosity
+	}
+	if p.Courage == 0 {
+		p.Courage = 50
+	}
+	if p.Directness > 0 && p.Directness < 40 && strings.TrimSpace(p.SurfacePersona) == "" {
+		p.SurfacePersona = "面具圓滑、言詞保留"
+	}
 }
 
 const (
@@ -187,6 +237,7 @@ const (
 
 type NPCAvatar struct {
 	ID                     string    `json:"id"`
+	WorldID                string    `json:"world_id,omitempty"`
 	NPCID                  string    `json:"npc_id"`
 	EffectiveStarTime      *StarTime `json:"effective_star_time,omitempty"`
 	EffectiveStarTimestamp int64     `json:"effective_star_timestamp"`
@@ -200,6 +251,7 @@ type NPCAvatar struct {
 
 type NPC struct {
 	ID                      string                 `json:"id"`
+	WorldID                 string                 `json:"world_id,omitempty"`
 	Name                    string                 `json:"name"`
 	Race                    string                 `json:"race,omitempty"`
 	RPGClass                string                 `json:"rpg_class,omitempty"`
@@ -428,6 +480,7 @@ func (c IdentityCard) Clone() IdentityCard {
 
 type PlayerCharacterContext struct {
 	ID                   string            `json:"id,omitempty"`
+	WorldID              string            `json:"world_id,omitempty"`
 	Name                 string            `json:"name,omitempty"`
 	AppearanceTemplate   string            `json:"appearance_template,omitempty"`
 	Age                  int               `json:"age,omitempty"`
@@ -470,6 +523,7 @@ func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 
 type NPCKnowledgeFact struct {
 	ID                   string    `json:"id"`
+	WorldID              string    `json:"world_id,omitempty"`
 	NPCID                string    `json:"npc_id"`
 	TargetCharID         string    `json:"target_character_id"`
 	FactCategory         string    `json:"fact_category"`
@@ -517,6 +571,7 @@ type CharacterCardChange struct {
 
 type RoomContext struct {
 	RoomID                string        `json:"room_id"`
+	WorldID               string        `json:"world_id,omitempty"`
 	Scene                 SceneSnapshot `json:"scene"`
 	NPCs                  []NPC         `json:"npcs"`
 	LocationHistory       []string      `json:"location_history,omitempty"`

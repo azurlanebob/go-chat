@@ -1,6 +1,9 @@
 package domain
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 const (
 	DefaultStarYear   = 1100
@@ -245,19 +248,58 @@ func DeriveAge(birthTimestamp, currentTimestamp int64) int {
 	return age
 }
 
+// FormatCanonicalYear formats a canonical calendar year without exposing negative signs (§8.2).
+func FormatCanonicalYear(year int, eraLabel string) string {
+	if strings.TrimSpace(eraLabel) == "" {
+		eraLabel = "星歷"
+	}
+	if year > 0 {
+		return fmt.Sprintf("%s %d 年", eraLabel, year)
+	}
+	if year == 0 {
+		return fmt.Sprintf("%s元年", eraLabel)
+	}
+	return fmt.Sprintf("%s前 %d 年", eraLabel, -year)
+}
+
+// FormatLocalYear formats a kingdom/faction era year without exposing negative signs or offset (§8.2).
+func FormatLocalYear(starYear, yearOffset int, eraLabel string) string {
+	localYear := starYear + yearOffset
+	if localYear > 0 {
+		return fmt.Sprintf("%s %d 年", eraLabel, localYear)
+	}
+	base := strings.TrimSpace(eraLabel)
+	base = strings.TrimSuffix(base, "曆")
+	base = strings.TrimSuffix(base, "歷")
+	if base == "" {
+		base = eraLabel
+	}
+	if localYear == 0 {
+		return fmt.Sprintf("%s建國元年", base)
+	}
+	return fmt.Sprintf("%s建國前 %d 年", base, -localYear)
+}
+
 func FormatStarTime(st StarTime, cal *CalendarConfig) string {
+	return FormatStarTimeWithEra(st, "星歷", cal)
+}
+
+func FormatStarTimeWithEra(st StarTime, canonicalEraLabel string, cal *CalendarConfig) string {
 	norm := st.Normalize()
-	base := fmt.Sprintf("星歷 %d 年 %d 月 %d 日 %02d:%02d（%s）",
-		norm.Year, norm.Month, norm.Day, norm.Hour, norm.Minute, norm.Season())
+	if strings.TrimSpace(canonicalEraLabel) == "" {
+		canonicalEraLabel = "星歷"
+	}
+	base := fmt.Sprintf("%s %d 月 %d 日 %02d:%02d（%s）",
+		FormatCanonicalYear(norm.Year, canonicalEraLabel), norm.Month, norm.Day, norm.Hour, norm.Minute, norm.Season())
 	if cal != nil && cal.YearOffset != 0 && cal.EraLabel != "" {
-		return fmt.Sprintf("%s · %s %d 年", base, cal.EraLabel, norm.Year+cal.YearOffset)
+		return fmt.Sprintf("%s · %s", base, FormatLocalYear(norm.Year, cal.YearOffset, cal.EraLabel))
 	}
 	return base
 }
 
 func FormatStarTimeShort(st StarTime) string {
 	norm := st.Normalize()
-	return fmt.Sprintf("星歷 %d 年 %d 月 %d 日 %02d:%02d", norm.Year, norm.Month, norm.Day, norm.Hour, norm.Minute)
+	return fmt.Sprintf("%s %d 月 %d 日 %02d:%02d", FormatCanonicalYear(norm.Year, "星歷"), norm.Month, norm.Day, norm.Hour, norm.Minute)
 }
 
 func SyncSceneCalendar(scene *SceneSnapshot, st StarTime, cal CalendarConfig) {

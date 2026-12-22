@@ -1,0 +1,429 @@
+package domain
+
+import (
+	"fmt"
+	"strings"
+)
+
+const DefaultWorldID = "world_medieval"
+
+// WorldRace defines an allowed race/species in a WorldPack with English baseline and localized descriptions.
+type WorldRace struct {
+	Key               string            `json:"key"`
+	Label             string            `json:"label"`
+	Translations      map[string]string `json:"translations,omitempty"`
+	PublicDescription string            `json:"public_description,omitempty"`
+	VisualTraits      string            `json:"visual_traits,omitempty"`
+	VisualPromptEN    string            `json:"visual_prompt_en,omitempty"`
+}
+
+// DisplayName returns the localized label if available, falling back to Label or Key.
+func (r WorldRace) DisplayName(locale string) string {
+	norm := NormalizeLocale(locale)
+	if v := strings.TrimSpace(r.Translations[norm]); v != "" {
+		return v
+	}
+	if strings.TrimSpace(r.Label) != "" {
+		return r.Label
+	}
+	return r.Key
+}
+
+// OccupationBaseline holds the 6-dimension personality baseline ranges for an NPC occupation.
+type OccupationBaseline struct {
+	Key          string            `json:"key"`
+	Label        string            `json:"label"`
+	Translations map[string]string `json:"translations,omitempty"`
+	Dimensions   map[string][2]int `json:"dimensions"`
+}
+
+// KnownLocationRule maps a keyword clue in narrative input to a canonical location name.
+type KnownLocationRule struct {
+	Keyword  string `json:"kw"`
+	Location string `json:"loc"`
+}
+
+// RoleAliasRule maps an English or localized role keyword to a canonical role and race.
+type RoleAliasRule struct {
+	Keyword string `json:"kw"`
+	Role    string `json:"role"`
+	Race    string `json:"race"`
+}
+
+// WorldDefaultScene defines the initial scene snapshot for a new room in this world.
+type WorldDefaultScene struct {
+	Location   string `json:"location"`
+	Weather    string `json:"weather"`
+	TimeOfDay  string `json:"time_of_day"`
+	Atmosphere string `json:"atmosphere"`
+	RegionID   string `json:"region_id"`
+	RegionName string `json:"region_name"`
+	CalendarID string `json:"calendar_id"`
+}
+
+// WorldDefaultNPC defines a baseline NPC seeded for a world when DB room_npcs is empty.
+type WorldDefaultNPC struct {
+	ID                   string                  `json:"id"`
+	Name                 string                  `json:"name"`
+	Race                 string                  `json:"race"`
+	RPGClass             string                  `json:"rpg_class"`
+	AvatarURL            string                  `json:"avatar_url"`
+	PersonaPrompt        string                  `json:"persona_prompt"`
+	SpeakingStyle        string                  `json:"speaking_style"`
+	LifeGoal             string                  `json:"life_goal"`
+	Mobility             string                  `json:"mobility"`
+	HomeLocation         string                  `json:"home_location"`
+	AppearanceSummary    string                  `json:"appearance_summary"`
+	AppearanceSeedPrompt string                  `json:"appearance_seed_prompt"`
+	VisualSeed           int64                   `json:"visual_seed"`
+	Mood                 string                  `json:"mood"`
+	PersonalityProfile   *NPCPersonalityProfile  `json:"personality_profile,omitempty"`
+}
+
+// WorldGenreRules holds genre-specific storytelling rules, guardrails, and baseline scene/NPCs.
+type WorldGenreRules struct {
+	WorldPrompt               string              `json:"world_prompt"`
+	NarratorStyle             string              `json:"narrator_style"`
+	ForbiddenConcepts         []string            `json:"forbidden_concepts"`
+	NonLocationNouns          []string            `json:"non_location_nouns"`
+	CausalityInterventionStyle string             `json:"causality_intervention_style"`
+	SceneClues                []string            `json:"scene_clues"`
+	KnownLocations            []KnownLocationRule `json:"known_locations"`
+	RoleAliases               []RoleAliasRule     `json:"role_aliases"`
+	DefaultScene              WorldDefaultScene   `json:"default_scene"`
+	DefaultNPCs               []WorldDefaultNPC   `json:"default_npcs"`
+}
+
+// WorldCalendarSeason defines a seasonal month grouping.
+type WorldCalendarSeason struct {
+	Months  []int  `json:"months"`
+	Label   string `json:"label"`
+	LabelEN string `json:"label_en"`
+}
+
+// WorldCalendarConfig defines the canonical and faction eras of a WorldPack.
+type WorldCalendarConfig struct {
+	CanonicalID       string                `json:"canonical_id"`
+	CanonicalName     string                `json:"canonical_name"`
+	CanonicalEraLabel string                `json:"canonical_era_label"`
+	CanonicalEraEN    string                `json:"canonical_era_en"`
+	MonthsPerYear     int                   `json:"months_per_year"`
+	DaysPerMonth      int                   `json:"days_per_month"`
+	DefaultStartTime  StarTime              `json:"default_start_time"`
+	Seasons           []WorldCalendarSeason `json:"seasons"`
+	Eras              []CalendarConfig      `json:"eras"`
+}
+
+// WorldPolicyOption represents a whitelisted option with English key, label, and translations.
+type WorldPolicyOption struct {
+	Key          string            `json:"key"`
+	Label        string            `json:"label"`
+	Tier         int               `json:"tier,omitempty"`
+	Translations map[string]string `json:"translations,omitempty"`
+}
+
+// StartingCharacterPolicy constrains free-text and template character creation per world.
+type StartingCharacterPolicy struct {
+	AllowUnlimitedStartingWealth bool                `json:"allow_unlimited_starting_wealth"`
+	MaxStartingEquipmentTier     int                 `json:"max_starting_equipment_tier"`
+	MaxStartingTraits            int                 `json:"max_starting_traits"`
+	DefaultAge                   int                 `json:"default_age"`
+	DefaultAppearanceTemplate    string              `json:"default_appearance_template"`
+	DefaultAppearanceNotes       string              `json:"default_appearance_notes"`
+	AppearanceTemplates          []WorldPolicyOption `json:"appearance_templates"`
+	Genders                      []WorldPolicyOption `json:"genders"`
+	BodyTypes                    []WorldPolicyOption `json:"body_types"`
+	VisibleEquipmentWhitelist    []WorldPolicyOption `json:"visible_equipment_whitelist"`
+}
+
+// VisualKeywordPair maps a localized appearance keyword to an English visual prompt phrase.
+type VisualKeywordPair struct {
+	Keyword string `json:"kw"`
+	English string `json:"en"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// WorldVisualPipeline holds ComfyUI / Workers AI portrait prompt templates and style guardrails.
+type VisualPipelineConfig struct {
+	WorkflowTemplate        string              `json:"workflow_template"`
+	StyleLabel              string              `json:"style_label"`
+	BasePositive            string              `json:"base_positive"`
+	BaseNegative            string              `json:"base_negative"`
+	PortraitPrefixEN        string              `json:"portrait_prefix_en"`
+	DefaultFallbackSubjectEN string             `json:"default_fallback_subject_en"`
+	DefaultAttireEN         string              `json:"default_attire_en"`
+	AppearanceTraitKeywords []VisualKeywordPair `json:"appearance_trait_keywords"`
+	AvatarChangeClues       []string            `json:"avatar_change_clues"`
+	AvatarChangeDeltas      []VisualKeywordPair `json:"avatar_change_deltas"`
+}
+
+// WorldPack is the complete, genre-agnostic configuration bundle for a game world.
+type WorldPack struct {
+	ID                     string                        `json:"id"`
+	Name                   string                        `json:"name"`
+	DisplayName            string                        `json:"display_name"`
+	Slug                   string                        `json:"slug"`
+	Genre                  string                        `json:"genre"`
+	Description            string                        `json:"description,omitempty"`
+	IsActive               bool                          `json:"is_active"`
+	DefaultLocale          string                        `json:"default_locale"`
+	LocalizationTonePrompt string                        `json:"localization_tone_prompt"`
+	DefaultActorLabel      string                        `json:"default_actor_label"`
+	DefaultActorLabelEN    string                        `json:"default_actor_label_en"`
+	DefaultOriginLabel     string                        `json:"default_origin_label"`
+	DefaultOriginLabelEN   string                        `json:"default_origin_label_en"`
+	DefaultRoomID          string                        `json:"default_room_id"`
+	GenreRules             WorldGenreRules               `json:"genre_rules"`
+	CalendarConfig         WorldCalendarConfig           `json:"calendar_config"`
+	Races                  []WorldRace                   `json:"races"`
+	OccupationBaselines    map[string]OccupationBaseline `json:"occupation_baselines"`
+	StartingCharacterPolicy StartingCharacterPolicy      `json:"starting_character_policy"`
+	VisualPipeline         VisualPipelineConfig          `json:"visual_pipeline"`
+}
+
+// FindRace looks up a race by key, label, or localized translation.
+func (w WorldPack) FindRace(race string) (WorldRace, bool) {
+	needle := strings.TrimSpace(race)
+	if needle == "" {
+		return WorldRace{}, false
+	}
+	for _, r := range w.Races {
+		if strings.EqualFold(strings.TrimSpace(r.Key), needle) || strings.EqualFold(strings.TrimSpace(r.Label), needle) {
+			return r, true
+		}
+		for _, tr := range r.Translations {
+			if strings.EqualFold(strings.TrimSpace(tr), needle) {
+				return r, true
+			}
+		}
+	}
+	return WorldRace{}, false
+}
+
+// RaceVisualTraits returns the world-configured visual description for a race.
+func (w WorldPack) RaceVisualTraits(race string) string {
+	if r, ok := w.FindRace(race); ok {
+		if strings.TrimSpace(r.VisualTraits) != "" {
+			return r.VisualTraits
+		}
+		if strings.TrimSpace(r.PublicDescription) != "" {
+			return r.PublicDescription
+		}
+	}
+	return ""
+}
+
+// RaceVisualPromptEN returns the English image-generation description for a race.
+func (w WorldPack) RaceVisualPromptEN(race string) string {
+	if r, ok := w.FindRace(race); ok && strings.TrimSpace(r.VisualPromptEN) != "" {
+		return r.VisualPromptEN
+	}
+	if len(w.Races) > 0 && strings.TrimSpace(w.Races[0].VisualPromptEN) != "" {
+		return w.Races[0].VisualPromptEN
+	}
+	return "humanoid"
+}
+
+// DefaultRaceLabel returns the world's primary default race label.
+func (w WorldPack) DefaultRaceLabel() string {
+	if len(w.Races) > 0 && strings.TrimSpace(w.Races[0].Label) != "" {
+		return w.Races[0].Label
+	}
+	return "人類"
+}
+
+// CanonicalEraLabel returns the world's canonical calendar era label (e.g., 星歷 / 銀河曆).
+func (w WorldPack) CanonicalEraLabel() string {
+	if strings.TrimSpace(w.CalendarConfig.CanonicalEraLabel) != "" {
+		return strings.TrimSpace(w.CalendarConfig.CanonicalEraLabel)
+	}
+	for _, era := range w.CalendarConfig.Eras {
+		if era.IsCanonical && strings.TrimSpace(era.EraLabel) != "" {
+			return strings.TrimSpace(era.EraLabel)
+		}
+	}
+	return "星歷"
+}
+
+// CalendarMap returns all eras indexed by ID.
+func (w WorldPack) CalendarMap() map[string]CalendarConfig {
+	out := make(map[string]CalendarConfig, len(w.CalendarConfig.Eras))
+	for _, era := range w.CalendarConfig.Eras {
+		if era.ID != "" {
+			out[era.ID] = era
+		}
+	}
+	return out
+}
+
+// CalendarByID resolves a calendar configuration by ID, falling back to default scene or canonical era.
+func (w WorldPack) CalendarByID(calID string) CalendarConfig {
+	cals := w.CalendarMap()
+	if calID != "" {
+		if c, ok := cals[calID]; ok {
+			return c
+		}
+	}
+	if w.GenreRules.DefaultScene.CalendarID != "" {
+		if c, ok := cals[w.GenreRules.DefaultScene.CalendarID]; ok {
+			return c
+		}
+	}
+	for _, era := range w.CalendarConfig.Eras {
+		if era.IsCanonical {
+			return era
+		}
+	}
+	return CalendarConfig{
+		ID:          fallbackNonEmpty(w.CalendarConfig.CanonicalID, "canonical"),
+		Name:        fallbackNonEmpty(w.CalendarConfig.CanonicalName, w.CanonicalEraLabel()),
+		EraLabel:    w.CanonicalEraLabel(),
+		YearOffset:  0,
+		IsCanonical: true,
+	}
+}
+
+// DefaultStartTime returns the world's configured starting calendar time.
+func (w WorldPack) DefaultStartTime() StarTime {
+	st := w.CalendarConfig.DefaultStartTime
+	if st.Year == 0 && st.Month == 0 && st.Day == 0 {
+		return DefaultStarTime()
+	}
+	return st.Normalize()
+}
+
+// ActorFallbackLabel returns the default anonymous actor label for this world.
+func (w WorldPack) ActorFallbackLabel() string {
+	return fallbackNonEmpty(w.DefaultActorLabel, "無名旅人")
+}
+
+// OriginFallbackLabel returns the default starting origin/role label for this world.
+func (w WorldPack) OriginFallbackLabel() string {
+	return fallbackNonEmpty(w.DefaultOriginLabel, "旅人")
+}
+
+// AppearanceNotesFallback returns the default appearance notes for this world.
+func (w WorldPack) AppearanceNotesFallback() string {
+	return fallbackNonEmpty(w.StartingCharacterPolicy.DefaultAppearanceNotes, "一般長相")
+}
+
+// IsOutOfWorldText reports whether text violates the WorldPack's forbidden concepts list.
+func (w WorldPack) IsOutOfWorldText(text string) bool {
+	if len(w.GenreRules.ForbiddenConcepts) == 0 {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, kw := range w.GenreRules.ForbiddenConcepts {
+		trimmed := strings.ToLower(strings.TrimSpace(kw))
+		if trimmed != "" && strings.Contains(lower, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNonLocationNoun reports whether a candidate phrase is a furniture/prop noun rather than a location.
+func (w WorldPack) IsNonLocationNoun(candidate string) bool {
+	for _, nonLoc := range w.GenreRules.NonLocationNouns {
+		if nonLoc != "" && (candidate == nonLoc || strings.Contains(candidate, nonLoc)) {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildDefaultRoomBaseline derives a RoomBaseline for a room in this WorldPack.
+func (w WorldPack) BuildDefaultRoomBaseline(roomID string) RoomBaseline {
+	// Keep existing Storing sub-room presets when running world_medieval and no DB room row exists yet
+	if w.ID == DefaultWorldID {
+		switch roomID {
+		case "forest-1", "tower-1":
+			return DefaultRoomBaseline(roomID)
+		}
+	}
+	ds := w.GenreRules.DefaultScene
+	cal := w.CalendarByID(ds.CalendarID)
+	return RoomBaseline{
+		Location:   fallbackNonEmpty(ds.Location, "起始據點"),
+		Weather:    fallbackNonEmpty(ds.Weather, "平靜"),
+		Atmosphere: fallbackNonEmpty(ds.Atmosphere, "安靜沉穩"),
+		RegionID:   ds.RegionID,
+		RegionName: ds.RegionName,
+		Calendar:   cal,
+	}
+}
+
+// BuildDefaultNPCs instantiates domain.NPC slices from the WorldPack's default_npcs template.
+func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
+	out := make([]NPC, 0, len(w.GenreRules.DefaultNPCs))
+	for _, tpl := range w.GenreRules.DefaultNPCs {
+		var prof *NPCPersonalityProfile
+		if tpl.PersonalityProfile != nil {
+			cp := *tpl.PersonalityProfile
+			cp.Traits = append([]string(nil), tpl.PersonalityProfile.Traits...)
+			cp.NormalizeDimensions()
+			prof = &cp
+		}
+		home := fallbackNonEmpty(tpl.HomeLocation, sceneLocation)
+		loc := home
+		isCompanion := tpl.Mobility == NPCMobilityCompanion
+		present := isCompanion || strings.EqualFold(strings.TrimSpace(home), strings.TrimSpace(sceneLocation)) || strings.Contains(sceneLocation, home) || strings.Contains(home, sceneLocation)
+		if isCompanion {
+			loc = sceneLocation
+		}
+		out = append(out, NPC{
+			ID:                   tpl.ID,
+			WorldID:              w.ID,
+			Name:                 tpl.Name,
+			Race:                 fallbackNonEmpty(tpl.Race, w.DefaultRaceLabel()),
+			RPGClass:             fallbackNonEmpty(tpl.RPGClass, w.OriginFallbackLabel()),
+			AvatarURL:            tpl.AvatarURL,
+			PersonaPrompt:        tpl.PersonaPrompt,
+			SpeakingStyle:        tpl.SpeakingStyle,
+			LifeGoal:             tpl.LifeGoal,
+			Mobility:             fallbackNonEmpty(tpl.Mobility, NPCMobilityAnchored),
+			HomeLocation:         home,
+			AppearanceSummary:    tpl.AppearanceSummary,
+			AppearanceSeedPrompt: tpl.AppearanceSeedPrompt,
+			VisualSeed:           tpl.VisualSeed,
+			Location:             loc,
+			IsActive:             present,
+			IsEngaged:            present,
+			Mood:                 fallbackNonEmpty(tpl.Mood, "平靜"),
+			PersonalityProfile:   prof,
+		})
+	}
+	return out
+}
+
+// SeasonForMonth resolves a season label using the WorldPack's calendar_config.seasons.
+func (w WorldPack) SeasonForMonth(month int) string {
+	for _, s := range w.CalendarConfig.Seasons {
+		for _, m := range s.Months {
+			if m == month && s.Label != "" {
+				return s.Label
+			}
+		}
+	}
+	return StarTime{Year: 1, Month: month, Day: 1}.Season()
+}
+
+// FormatStarTime formats a StarTime using this WorldPack's canonical era label and optional local calendar.
+func (w WorldPack) FormatStarTime(st StarTime, cal *CalendarConfig) string {
+	return FormatStarTimeWithEra(st, w.CanonicalEraLabel(), cal)
+}
+
+// FormatStarTimeShort formats a StarTime without local era suffix using this WorldPack's canonical era label.
+func (w WorldPack) FormatStarTimeShort(st StarTime) string {
+	norm := st.Normalize()
+	return fmt.Sprintf("%s %d 月 %d 日 %02d:%02d",
+		FormatCanonicalYear(norm.Year, w.CanonicalEraLabel()),
+		norm.Month, norm.Day, norm.Hour, norm.Minute)
+}
+
+func fallbackNonEmpty(v, fb string) string {
+	if strings.TrimSpace(v) == "" {
+		return fb
+	}
+	return v
+}
