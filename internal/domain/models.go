@@ -838,6 +838,7 @@ type WSEvent struct {
 	CharacterName     string                   `json:"character_name,omitempty"`
 	VisibilityProfile *VisibilityProfile       `json:"visibility_profile,omitempty"`
 	IdentityCard      *IdentityCard            `json:"identity_card,omitempty"`
+	Assets            *CharacterAssetsPayload  `json:"assets,omitempty"`
 	Changes           []CharacterCardChange    `json:"changes,omitempty"`
 	NPCKnowledgeAdded []NPCKnowledgeFact       `json:"npc_knowledge_added,omitempty"`
 	Content           string                   `json:"content,omitempty"`

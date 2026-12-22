@@ -685,9 +685,9 @@ func looksLikeAssetOrWorldAction(content string) bool {
 		return false
 	}
 	for _, c := range []string{
-		"付錢", "付帳", "買單", "買下", "購買", "賣給", "交易", "金幣", "銀幣", "銅幣", "金塊", "錢包", "送給", "丟掉", "扔掉", "藏起來", "撿起",
+		"付錢", "付帳", "付給", "支付", "買單", "買下", "購買", "賣給", "交易", "金幣", "銀幣", "銅幣", "金塊", "錢包", "送給", "遞給", "交給", "丟掉", "扔掉", "藏起來", "撿起", "拾起",
 		"燒毀", "點燃", "破壞", "拆毀", "修復", "重建",
-		"pay ", "buy ", "sell ", "trade ", "gold coin", "silver coin", "copper", "gold bar", "drop ", "hide ", "pick up", "burn down", "destroy", "rebuild",
+		"pay ", "buy ", "sell ", "trade ", "give ", "hand ", "steal ", "gold coin", "silver coin", "copper", "gold bar", "drop ", "hide ", "pick up", "burn down", "destroy", "rebuild",
 	} {
 		if strings.Contains(lower, c) {
 			return true

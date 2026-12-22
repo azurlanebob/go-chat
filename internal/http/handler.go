@@ -353,6 +353,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					viewerTs = evt.Scene.StarTimestamp
 				}
 			}
+			if evt.Type == "assets_updated" {
+				if viewerCharID == "" || evt.CharacterID == "" || evt.CharacterID != viewerCharID {
+					continue
+				}
+			}
 			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs)
 			if !send {
 				continue

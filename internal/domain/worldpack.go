@@ -128,6 +128,8 @@ type StartingCharacterPolicy struct {
 	MaxStartingEquipmentTier     int                 `json:"max_starting_equipment_tier"`
 	MaxStartingTraits            int                 `json:"max_starting_traits"`
 	DefaultAge                   int                 `json:"default_age"`
+	DefaultCurrencyID            string              `json:"default_currency_id,omitempty"`
+	DefaultStartingBalance       int64               `json:"default_starting_balance,omitempty"`
 	DefaultAppearanceTemplate    string              `json:"default_appearance_template"`
 	DefaultAppearanceNotes       string              `json:"default_appearance_notes"`
 	AppearanceTemplates          []WorldPolicyOption `json:"appearance_templates"`

@@ -115,3 +115,20 @@ type WorldPackCache interface {
 	PutWorldPack(ctx context.Context, worldID string, wp domain.WorldPack, ttl time.Duration) error
 	InvalidateWorldPack(ctx context.Context, worldID string) error
 }
+
+// EconomyRepository persists multi-genre currencies, wallets, item templates, and inventories
+// with atomic ACID row-locking settlement for Layer 1 validation.
+type EconomyRepository interface {
+	ListCurrencies(ctx context.Context, worldID string) ([]domain.Currency, error)
+	GetDefaultCurrency(ctx context.Context, worldID string) (*domain.Currency, error)
+	ListItemTemplates(ctx context.Context, worldID string) ([]domain.ItemTemplate, error)
+	GetItemTemplateByCode(ctx context.Context, worldID, code string) (*domain.ItemTemplate, error)
+	GetWallet(ctx context.Context, worldID, ownerType, ownerID, currencyID string) (*domain.Wallet, error)
+	ListWallets(ctx context.Context, worldID, ownerType, ownerID string) ([]domain.Wallet, error)
+	EnsureWallet(ctx context.Context, worldID, ownerType, ownerID, currencyID string, initialBalance int64, starTs int64) (*domain.Wallet, error)
+	ListInventories(ctx context.Context, worldID, ownerType, ownerID string) ([]domain.InventoryItem, error)
+	UpsertInventoryItem(ctx context.Context, item domain.InventoryItem) error
+	TransferCurrencyACID(ctx context.Context, req CurrencyTransferRequest) (*CurrencyTransferResult, error)
+	TransferItemACID(ctx context.Context, req ItemTransferRequest) (*ItemTransferResult, error)
+	ConsumeOrUseItemACID(ctx context.Context, req ItemUseRequest) (*ItemUseResult, error)
+}

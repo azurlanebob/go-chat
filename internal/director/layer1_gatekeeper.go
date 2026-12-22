@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
 )
 
 // Layer1Status represents the deterministic validation result produced by Layer 1.
@@ -19,10 +20,13 @@ const (
 // Layer1Outcome carries deterministic Layer 1 facts, deflection notes, and validated beats
 // into Layer 3 performance without letting LLMs bypass causality or ownership rules.
 type Layer1Outcome struct {
-	Status       Layer1Status
-	IntentType   IntentType
-	AllowedBeats []BeatPlan
-	FactNotes    []string
+	Status              Layer1Status
+	IntentType          IntentType
+	AllowedBeats        []BeatPlan
+	FactNotes           []string
+	AssetSettled        bool
+	AssetFailed         bool
+	NotifyAssetsUpdated bool
 }
 
 // Layer1Gatekeeper validates Layer 2 choreography and player intent against deterministic
@@ -40,17 +44,27 @@ type Layer1Gatekeeper interface {
 }
 
 // DefaultLayer1Gatekeeper enforces deterministic invariants before Layer 3 generation.
-// Until BOB-17 (multi-currency wallets/inventories) and BOB-18 (world_entity_states timeline)
-// land, asset_action and world_action intents are safely bounded to narrative-only outcomes
-// without fabricating coin/item ledger mutations or altering historical entity state.
-type DefaultLayer1Gatekeeper struct{}
+// When an EconomyRepository is wired (BOB-17), asset_action intents execute atomic TiDB/ACID
+// wallet and inventory settlements with strict ownership checks and failure-to-narration fallback.
+type DefaultLayer1Gatekeeper struct {
+	economyRepo    repository.EconomyRepository
+	assetExtractor AssetActionExtractor
+}
+
+// NewDefaultLayer1Gatekeeper creates a Layer 1 gatekeeper wired to an ACID EconomyRepository.
+func NewDefaultLayer1Gatekeeper(eco repository.EconomyRepository, extractor AssetActionExtractor) *DefaultLayer1Gatekeeper {
+	return &DefaultLayer1Gatekeeper{
+		economyRepo:    eco,
+		assetExtractor: extractor,
+	}
+}
 
 func (g *DefaultLayer1Gatekeeper) ValidateRound(
-	_ context.Context,
+	ctx context.Context,
 	plan ChoreographyPlan,
 	decision *DecisionResult,
 	rc domain.RoomContext,
-	_ *domain.PlayerCharacterContext,
+	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 	userContent, canonicalContent string,
 ) Layer1Outcome {
@@ -79,13 +93,34 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 			"Player referenced a concept outside the active world rules; keep response strictly grounded in the world setting without adopting forbidden technology or meta terms.")
 	}
 
-	// 3. Transitional boundary for asset_action / world_action prior to BOB-17 / BOB-18 ledgers
-	if intent == IntentAssetAction {
-		if outcome.Status == Layer1Approved {
-			outcome.Status = Layer1NarrativeOnly
+	// 3. Layer 1 ACID Economic Settlement (BOB-17) or transitional narrative boundary
+	if outcome.Status != Layer1Deflected && (intent == IntentAssetAction || (plan.AssetOp != "" && plan.AssetOp != AssetOpNone)) {
+		if g.economyRepo != nil && speaker != nil && speaker.ID != "" {
+			settled, failed, deflected, note := settleAssetActionWithLayer1(
+				ctx, g.economyRepo, g.assetExtractor, plan, rc, speaker, wp, userContent, canonicalContent,
+			)
+			if note != "" {
+				outcome.FactNotes = append(outcome.FactNotes, note)
+			}
+			if deflected {
+				outcome.Status = Layer1Deflected
+			} else if settled {
+				outcome.Status = Layer1Approved
+				outcome.AssetSettled = true
+				outcome.NotifyAssetsUpdated = true
+			} else if failed {
+				outcome.Status = Layer1NarrativeOnly
+				outcome.AssetFailed = true
+			} else if outcome.Status == Layer1Approved {
+				outcome.Status = Layer1NarrativeOnly
+			}
+		} else {
+			if outcome.Status == Layer1Approved {
+				outcome.Status = Layer1NarrativeOnly
+			}
+			outcome.FactNotes = append(outcome.FactNotes,
+				"Economic ledger is in narrative transition mode: let the narrator and NPCs react naturally to the offer, payment, or item handling, but do NOT invent exact coin balances or mutate character inventory.")
 		}
-		outcome.FactNotes = append(outcome.FactNotes,
-			"Economic ledger is in narrative transition mode: let the narrator and NPCs react naturally to the offer, payment, or item handling, but do NOT invent exact coin balances or mutate character inventory.")
 	} else if intent == IntentWorldAction {
 		if outcome.Status == Layer1Approved {
 			outcome.Status = Layer1NarrativeOnly
@@ -125,13 +160,17 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 		filtered = append(filtered, beat)
 	}
 
-	// If deflected while in no_reply mode, promote to a single narrator deflection beat
-	if outcome.Status == Layer1Deflected && len(filtered) == 0 {
+	// Ensure deflected or failed asset actions never silently disappear in no_reply mode
+	if (outcome.Status == Layer1Deflected || outcome.AssetFailed) && len(filtered) == 0 {
+		cue := "世界規則自然修正或旁白輕描淡寫帶過不合常理的舉動"
+		if outcome.AssetFailed {
+			cue = "餘額或物品不足的沉浸式失敗旁白（不跳系統錯誤）"
+		}
 		filtered = append(filtered, BeatPlan{
 			BeatType:    BeatTypeNarrator,
 			SpeakerID:   "narrator",
 			SpeakerName: "場景旁白",
-			Cue:         "世界規則自然修正或旁白輕描淡寫帶過不合常理的舉動",
+			Cue:         cue,
 		})
 	}
 

@@ -256,6 +256,8 @@ func DefaultMedievalWorldPack() WorldPack {
 			MaxStartingEquipmentTier:     1,
 			MaxStartingTraits:            2,
 			DefaultAge:                   20,
+			DefaultCurrencyID:            "orion_standard",
+			DefaultStartingBalance:       50,
 			DefaultAppearanceTemplate:    "ordinary",
 			DefaultAppearanceNotes:       "一般長相",
 		},

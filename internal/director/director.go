@@ -56,6 +56,7 @@ type SceneDirector struct {
 	worldPackRepo      repository.WorldPackRepository
 	relRepo            repository.NPCRelationshipRepository
 	memRepo            repository.NPCMemoryRepository
+	economyRepo        repository.EconomyRepository
 	cache              repository.HotCache
 	localeCache        repository.LocaleHotCache
 	roomStateCache     repository.RoomStateCache
@@ -135,6 +136,10 @@ func NewSceneDirector(
 	if mr, ok := repo.(repository.NPCMemoryRepository); ok {
 		memRepo = mr
 	}
+	var economyRepo repository.EconomyRepository
+	if er, ok := repo.(repository.EconomyRepository); ok {
+		economyRepo = er
+	}
 	var localeCache repository.LocaleHotCache
 	if lc, ok := cache.(repository.LocaleHotCache); ok {
 		localeCache = lc
@@ -164,6 +169,7 @@ func NewSceneDirector(
 		worldPackRepo:      worldPackRepo,
 		relRepo:            relRepo,
 		memRepo:            memRepo,
+		economyRepo:        economyRepo,
 		cache:              cache,
 		localeCache:        localeCache,
 		roomStateCache:     roomStateCache,
@@ -171,7 +177,7 @@ func NewSceneDirector(
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
-		gatekeeper:         &DefaultLayer1Gatekeeper{},
+		gatekeeper:         NewDefaultLayer1Gatekeeper(economyRepo, &DefaultAssetActionExtractor{Completer: completer}),
 		insightChecker:     domain.DefaultInsightUnlockChecker{},
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
@@ -1658,11 +1664,30 @@ func (d *SceneDirector) runRoundWithChoreography(
 		if !usedLLMChoreo {
 			turns := d.planTurnsSelectiveWithWorld(rc, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
 			plan = choreographyPlanFromTurnSpecs(turns, includeNarrator)
+			if op := inferAssetOpHeuristic(userContent, canonicalContent); op != AssetOpNone {
+				plan.IntentType = IntentAssetAction
+				plan.AssetOp = op
+			}
 		}
+	}
+	if plan.IntentType == IntentAssetAction && (plan.AssetOp == "" || plan.AssetOp == AssetOpNone) {
+		plan.AssetOp = inferAssetOpHeuristic(userContent, canonicalContent)
 	}
 
 	// Run Layer 1 deterministic validation & causality/ownership guardrails
 	layer1 := d.getGatekeeper().ValidateRound(ctx, plan, decision, rc, speaker, wp, userContent, canonicalContent)
+	if layer1.NotifyAssetsUpdated && d.economyRepo != nil && speaker != nil && speaker.ID != "" {
+		if assetsPayload, aErr := BuildCharacterAssetsPayload(ctx, d.economyRepo, wp.ID, speaker.ID); aErr == nil && assetsPayload != nil {
+			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+				Type:          "assets_updated",
+				RoomID:        rc.RoomID,
+				CharacterID:   speaker.ID,
+				Assets:        assetsPayload,
+				StarTimestamp: rc.Scene.StarTimestamp,
+				CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+	}
 	if len(layer1.AllowedBeats) == 0 {
 		// Valid 0-NPC / no_reply turn: skip narrator and NPC turns without blocking user input
 		return nil, nil
