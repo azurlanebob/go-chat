@@ -87,6 +87,8 @@ func (g *GeminiStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 }
 
 func (g *GeminiStreamer) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	started := time.Now()
+	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 	payload := map[string]any{
 		"system_instruction": map[string]any{
 			"parts": []map[string]string{{"text": systemPrompt}},
@@ -146,13 +148,20 @@ func (g *GeminiStreamer) Complete(ctx context.Context, systemPrompt, userPrompt 
 			out.WriteString(p.Text)
 		}
 	}
-	return out.String(), nil
+	res := out.String()
+	recordLLMCallStats(ctx, LLMCallStats{
+		RawResponse: res,
+		DurationMs:  time.Since(started).Milliseconds(),
+	})
+	return res, nil
 }
 
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
+	started := time.Now()
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
 	userPrompt := buildHistoryPromptWithWorld(history, wp)
+	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -225,7 +234,15 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 			}
 		}
 	}
-	return full.String(), scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return full.String(), err
+	}
+	res := full.String()
+	recordLLMCallStats(ctx, LLMCallStats{
+		RawResponse: res,
+		DurationMs:  time.Since(started).Milliseconds(),
+	})
+	return res, nil
 }
 
 // BuildSystemPrompt constructs the prompt using the legacy default WorldPack when none is attached.
@@ -597,6 +614,8 @@ func (o *OpenAICompatibleStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 }
 
 func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	started := time.Now()
+	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 	payload := map[string]any{
 		"model":       o.model,
 		"stream":      false,
@@ -648,13 +667,20 @@ func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, u
 	if len(parsed.Choices) == 0 {
 		return "", nil
 	}
-	return parsed.Choices[0].Message.Content, nil
+	res := parsed.Choices[0].Message.Content
+	recordLLMCallStats(ctx, LLMCallStats{
+		RawResponse: res,
+		DurationMs:  time.Since(started).Milliseconds(),
+	})
+	return res, nil
 }
 
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
+	started := time.Now()
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
 	userPrompt := buildHistoryPromptWithWorld(history, wp)
+	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{
 		"model":  o.model,
@@ -726,7 +752,15 @@ func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.R
 			}
 		}
 	}
-	return full.String(), scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return full.String(), err
+	}
+	res := full.String()
+	recordLLMCallStats(ctx, LLMCallStats{
+		RawResponse: res,
+		DurationMs:  time.Since(started).Milliseconds(),
+	})
+	return res, nil
 }
 
 // StubStreamer provides deterministic multi-NPC + narrator streaming when no LLM provider is configured.

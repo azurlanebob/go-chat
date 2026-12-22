@@ -83,7 +83,7 @@ Rules:
 		scriptRule,
 	)
 
-	raw, err := t.completer.Complete(ctx, sysPrompt, trimmed)
+	raw, err := t.completer.Complete(WithOllamaFormat(ctx, "json"), sysPrompt, trimmed)
 	if err != nil {
 		return "", err
 	}

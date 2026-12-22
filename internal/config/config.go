@@ -34,8 +34,14 @@ type Config struct {
 	LLMAPIKey           string
 	LLMModel            string
 	LLMEndpoints        []LLMProviderEndpoint
-	LLMFallbackCooldown    time.Duration
-	GeminiAPIKey           string
+	LLMFallbackCooldown       time.Duration
+	OllamaBaseURL             string
+	OllamaModel               string
+	OllamaTimeoutSec          int
+	VRAMLockKey               string
+	VRAMLockAcquireTimeoutSec int
+	VRAMLockTTLSec            int
+	GeminiAPIKey              string
 	GeminiModel            string
 	GeminiDecisionModel    string
 	GeminiDecisionsBaseURL string
@@ -133,6 +139,27 @@ func Load() Config {
 		}
 	}
 	cfAccountID := getEnv("CLOUDFLARE_R2_ACCOUNT_ID", strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")))
+	ollamaBase := normalizeOllamaBaseURL(os.Getenv("OLLAMA_BASE_URL"))
+	ollamaModel := getEnv("OLLAMA_MODEL", "qwen3:14b")
+	ollamaTimeoutSec := 150
+	if v := strings.TrimSpace(os.Getenv("OLLAMA_TIMEOUT_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 30 && parsed <= 600 {
+			ollamaTimeoutSec = parsed
+		}
+	}
+	vramLockKey := getEnv("VRAM_LOCK_KEY", "lock:gpu:win11")
+	vramAcquireSec := 180
+	if v := strings.TrimSpace(os.Getenv("VRAM_LOCK_ACQUIRE_TIMEOUT_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 15 && parsed <= 600 {
+			vramAcquireSec = parsed
+		}
+	}
+	vramTTLSec := 210
+	if v := strings.TrimSpace(os.Getenv("VRAM_LOCK_TTL_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 30 && parsed <= 900 {
+			vramTTLSec = parsed
+		}
+	}
 
 	return Config{
 		Port:                getEnv("PORT", "8083"),
@@ -151,9 +178,15 @@ func Load() Config {
 		LLMBaseURL:          primaryBase,
 		LLMAPIKey:           primaryKey,
 		LLMModel:            primaryModel,
-		LLMEndpoints:        endpoints,
-		LLMFallbackCooldown:    time.Duration(cooldownSec) * time.Second,
-		GeminiAPIKey:           strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		LLMEndpoints:              endpoints,
+		LLMFallbackCooldown:       time.Duration(cooldownSec) * time.Second,
+		OllamaBaseURL:             ollamaBase,
+		OllamaModel:               ollamaModel,
+		OllamaTimeoutSec:          ollamaTimeoutSec,
+		VRAMLockKey:               vramLockKey,
+		VRAMLockAcquireTimeoutSec: vramAcquireSec,
+		VRAMLockTTLSec:            vramTTLSec,
+		GeminiAPIKey:              strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:            getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		GeminiDecisionModel:    getEnv("GEMINI_DECISION_MODEL", "gemini-decision-2"),
 		GeminiDecisionsBaseURL: strings.TrimRight(getEnv("GEMINI_DECISIONS_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"), "/"),
@@ -197,9 +230,18 @@ func inferProviderName(rawURL, fallback string) string {
 		return "github-models"
 	case strings.Contains(host, "googleapis"):
 		return "gemini"
+	case strings.Contains(host, "ollama") || u.Port() == "11434":
+		return "ollama"
 	default:
 		return host
 	}
+}
+
+func normalizeOllamaBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	trimmed = strings.TrimSuffix(trimmed, "/api/chat")
+	trimmed = strings.TrimSuffix(trimmed, "/api")
+	return strings.TrimRight(trimmed, "/")
 }
 
 func getEnv(key, fallback string) string {

@@ -161,11 +161,11 @@ func (d *SceneDirector) scheduleTurnSettlement(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
+		tCtx, cancel := context.WithTimeout(bgCtx, d.effectiveLLMTimeout(12*time.Second))
 		defer cancel()
 
 		sysPrompt, userPrompt := buildTurnSettlementPrompts(npcCopy, userContent, npcReply, &packCopy)
-		raw, err := d.completer.Complete(tCtx, sysPrompt, userPrompt)
+		raw, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
 		if err != nil {
 			d.recordInternalThoughtScoped(tCtx, worldID, roomID, turn.SenderID, charID, "", 0, nil, "", starTs)
 			return
@@ -304,7 +304,7 @@ func (d *SceneDirector) scheduleMemoryCompression(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+		tCtx, cancel := context.WithTimeout(bgCtx, d.effectiveLLMTimeout(15*time.Second))
 		defer cancel()
 
 		for _, npc := range targetNPCs {

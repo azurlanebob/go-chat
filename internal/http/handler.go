@@ -518,11 +518,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		defer close(writerDone)
 		for evt := range events {
 			viewerCharID, viewerTs := getConnTimeline()
-			if evt.Type == "scene.updated" {
+			if evt.Type == "scene.updated" || evt.Type == "turn.status" {
 				if viewerCharID != "" && evt.CharacterID != "" && evt.CharacterID != viewerCharID {
 					continue
 				}
-				if evt.Scene != nil && evt.Scene.StarTimestamp > 0 && (evt.CharacterID == viewerCharID || viewerCharID == "") {
+				if evt.Type == "scene.updated" && evt.Scene != nil && evt.Scene.StarTimestamp > 0 && (evt.CharacterID == viewerCharID || viewerCharID == "") {
 					setConnTimeline(viewerCharID, evt.Scene.StarTimestamp)
 					viewerTs = evt.Scene.StarTimestamp
 				}
@@ -579,7 +579,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					msgLocale = getConnLocale()
 				}
 				if _, err := h.director.HandleUserMessageWithLocale(ctx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content, msgLocale); err != nil && h.logger != nil {
-					h.logger.Error("ws.handle_user_message_failed", "room_id", roomID, "error", err.Error())
+					if errors.Is(err, director.ErrTurnInProgress) {
+						h.logger.Warn("ws.user_message_ignored_turn_in_progress", "room_id", roomID, "character_id", evt.CharacterID)
+					} else {
+						h.logger.Error("ws.handle_user_message_failed", "room_id", roomID, "error", err.Error())
+					}
 				}
 			case "scene.update":
 				if evt.Scene == nil {
@@ -589,7 +593,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					resetConnCharacter(evt.CharacterID)
 				}
 				if _, err := h.director.UpdateScene(ctx, roomID, *evt.Scene, evt.CharacterID); err != nil && h.logger != nil {
-					h.logger.Error("ws.update_scene_failed", "room_id", roomID, "error", err.Error())
+					if errors.Is(err, director.ErrTurnInProgress) {
+						h.logger.Warn("ws.update_scene_ignored_turn_in_progress", "room_id", roomID, "character_id", evt.CharacterID)
+					} else {
+						h.logger.Error("ws.update_scene_failed", "room_id", roomID, "error", err.Error())
+					}
 				}
 			case "character.sync":
 				resetConnCharacter(evt.CharacterID)
@@ -599,7 +607,11 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if _, err := h.director.ConfirmTimeAdvance(ctx, roomID, *evt.TimeConfirmation); err != nil && h.logger != nil {
-					h.logger.Error("ws.confirm_time_advance_failed", "room_id", roomID, "error", err.Error())
+					if errors.Is(err, director.ErrTurnInProgress) {
+						h.logger.Warn("ws.confirm_time_advance_ignored_turn_in_progress", "room_id", roomID)
+					} else {
+						h.logger.Error("ws.confirm_time_advance_failed", "room_id", roomID, "error", err.Error())
+					}
 				}
 			}
 		}(incoming)
