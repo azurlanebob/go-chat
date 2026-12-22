@@ -410,9 +410,9 @@ func (d *SceneDirector) scheduleAnomalyBackstoryGeneration(
 	packCopy := resolveWorldPackPtr(wp)
 	roomID := rc.RoomID
 
-	d.bgWg.Add(1)
+	d.startBgTask()
 	go func() {
-		defer d.bgWg.Done()
+		defer d.finishBgTask()
 		tCtx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
 		defer cancel()
 

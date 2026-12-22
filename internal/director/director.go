@@ -91,7 +91,9 @@ type SceneDirector struct {
 	avatarDailyCount   int
 	avatarQueue        chan avatarJob
 	avatarWorkerOnce   sync.Once
-	bgWg               sync.WaitGroup
+	bgMu               sync.Mutex
+	bgCond             *sync.Cond
+	bgActive           int
 }
 
 func NewSceneDirector(
@@ -153,7 +155,7 @@ func NewSceneDirector(
 	if completer != nil {
 		translator = NewLLMTranslator(completer, logger)
 	}
-	return &SceneDirector{
+	d := &SceneDirector{
 		repo:               repo,
 		transRepo:          transRepo,
 		knowledgeRepo:      knowledgeRepo,
@@ -190,6 +192,8 @@ func NewSceneDirector(
 		internalThoughts:   make(map[string][]string),
 		avatarQueue:        make(chan avatarJob, 64),
 	}
+	d.bgCond = sync.NewCond(&d.bgMu)
+	return d
 }
 
 // SetTranslator overrides the Translator implementation (e.g. for unit tests).
@@ -364,9 +368,35 @@ func (d *SceneDirector) getGatekeeper() Layer1Gatekeeper {
 	return gk
 }
 
-// WaitBackgroundTasks blocks until all asynchronous extraction goroutines finish (primarily for tests).
+func (d *SceneDirector) startBgTask() {
+	d.bgMu.Lock()
+	d.bgActive++
+	d.bgMu.Unlock()
+}
+
+func (d *SceneDirector) finishBgTask() {
+	d.bgMu.Lock()
+	d.bgActive--
+	if d.bgActive <= 0 {
+		d.bgActive = 0
+		if d.bgCond != nil {
+			d.bgCond.Broadcast()
+		}
+	}
+	d.bgMu.Unlock()
+}
+
+// WaitBackgroundTasks blocks until all asynchronous background goroutines finish (primarily for tests).
+// Uses a mutex+cond counter so concurrent Wait() and new background task launches never race.
 func (d *SceneDirector) WaitBackgroundTasks() {
-	d.bgWg.Wait()
+	d.bgMu.Lock()
+	if d.bgCond == nil {
+		d.bgCond = sync.NewCond(&d.bgMu)
+	}
+	for d.bgActive > 0 {
+		d.bgCond.Wait()
+	}
+	d.bgMu.Unlock()
 }
 
 // LLMStatus returns the active LLM provider and fallback chain health snapshot, if supported.
@@ -1129,9 +1159,9 @@ func (d *SceneDirector) scheduleBackgroundExtraction(
 	}
 	extractCtx := context.WithoutCancel(ctx)
 	speakerCopy := speaker.Clone()
-	d.bgWg.Add(1)
+	d.startBgTask()
 	go func() {
-		defer d.bgWg.Done()
+		defer d.finishBgTask()
 		timeoutCtx, cancel := context.WithTimeout(extractCtx, 20*time.Second)
 		defer cancel()
 		d.runBackgroundExtraction(timeoutCtx, rc, userMsg, speakerCopy)
@@ -3557,9 +3587,9 @@ func (d *SceneDirector) EnsureTranslationsAsync(roomID string, msgs []domain.Mes
 		return
 	}
 
-	d.bgWg.Add(1)
+	d.startBgTask()
 	go func() {
-		defer d.bgWg.Done()
+		defer d.finishBgTask()
 		defer d.releaseBackfillBatch(roomID, locale, pending)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -3578,9 +3608,9 @@ func (d *SceneDirector) EnsureTranslationsByIDsAsync(roomID string, msgIDs []str
 		// Prioritize newest messages (frontend sends chronological list; take tail first)
 		msgIDs = msgIDs[len(msgIDs)-maxBackfillBatch:]
 	}
-	d.bgWg.Add(1)
+	d.startBgTask()
 	go func() {
-		defer d.bgWg.Done()
+		defer d.finishBgTask()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		msgs, err := d.transRepo.GetMessagesByIDs(ctx, msgIDs)
@@ -3771,9 +3801,9 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 	rcCopy := rc.Clone()
 	packCopy := pack
 
-	d.bgWg.Add(1)
+	d.startBgTask()
 	go func() {
-		defer d.bgWg.Done()
+		defer d.finishBgTask()
 		tCtx, cancel := context.WithTimeout(checkCtx, 15*time.Second)
 		defer cancel()
 
@@ -3895,7 +3925,7 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 	d.inFlightAvatar[flightKey] = true
 	d.mu.Unlock()
 
-	d.bgWg.Add(1)
+	d.startBgTask()
 	select {
 	case d.avatarQueue <- job:
 		return true
@@ -3903,7 +3933,7 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 		d.mu.Lock()
 		delete(d.inFlightAvatar, flightKey)
 		d.mu.Unlock()
-		d.bgWg.Done()
+		d.finishBgTask()
 		if d.logger != nil {
 			d.logger.Warn("avatar.queue_full_dropped", "npc_id", job.NPC.ID)
 		}
@@ -3920,7 +3950,7 @@ func (d *SceneDirector) runAvatarWorker() {
 }
 
 func (d *SceneDirector) processAvatarJob(job avatarJob) {
-	defer d.bgWg.Done()
+	defer d.finishBgTask()
 
 	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
 	defer func() {
