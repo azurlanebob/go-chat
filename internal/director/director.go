@@ -3940,11 +3940,6 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 			timeout = d.effectiveLLMTimeout(timeout)
 		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
-		if d.isLocalOllamaActive() {
-			// When all cloud providers are in cooldown, skip slow local Ollama for scene-transition JSON
-			// and fall back to zero-cost heuristics so local GPU time goes 100% to story generation.
-			tCtx = WithSkipLocalOllama(tCtx)
-		}
 		rawJSON, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
 		cancel()
 		if err != nil {
