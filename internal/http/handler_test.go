@@ -607,7 +607,7 @@ func TestWebSocketNarrativeSceneTransitionAndHearsayFilter(t *testing.T) {
 		}
 	}
 
-	// 2. Settled transition message -> scene.updated (迷霧森林 / 細雨綿綿) + narrator + companion knight (anchored innkeeper stays behind)
+	// 2. Settled transition message -> scene.updated (迷霧森林 / 細雨綿綿) + narrator (anchored innkeeper & knight both stay behind at tavern)
 	if err := conn.WriteJSON(domain.WSEvent{
 		Type:       "user.message",
 		SenderID:   "user-scene-1",
@@ -620,7 +620,7 @@ func TestWebSocketNarrativeSceneTransitionAndHearsayFilter(t *testing.T) {
 	var sceneEvt *domain.WSEvent
 	var ended []domain.WSEvent
 	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && (sceneEvt == nil || len(ended) < 2) {
+	for time.Now().Before(deadline) && (sceneEvt == nil || len(ended) < 1) {
 		_ = conn.SetReadDeadline(deadline)
 		var evt domain.WSEvent
 		if err := conn.ReadJSON(&evt); err != nil {
@@ -644,11 +644,11 @@ func TestWebSocketNarrativeSceneTransitionAndHearsayFilter(t *testing.T) {
 	if len(sceneEvt.LocationHistory) != 2 || sceneEvt.LocationHistory[1] != "迷霧森林" {
 		t.Fatalf("expected location_history [港邊酒館, 迷霧森林], got %+v", sceneEvt.LocationHistory)
 	}
-	if len(sceneEvt.NPCs) != 1 || sceneEvt.NPCs[0].ID != "npc-knight" {
-		t.Fatalf("expected only companion npc-knight active after leaving tavern, got %+v", sceneEvt.NPCs)
+	if len(sceneEvt.NPCs) != 0 {
+		t.Fatalf("expected 0 tavern anchored NPCs active after leaving tavern, got %+v", sceneEvt.NPCs)
 	}
-	if len(ended) != 2 || ended[0].SenderType != domain.SenderNarrator || ended[1].SenderID != "npc-knight" {
-		t.Fatalf("expected [narrator, npc-knight], got %+v", ended)
+	if len(ended) != 1 || ended[0].SenderType != domain.SenderNarrator {
+		t.Fatalf("expected [narrator], got %+v", ended)
 	}
 }
 

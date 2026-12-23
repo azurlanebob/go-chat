@@ -46,6 +46,11 @@ func TestDetectSceneTransitionHeuristicAndMobility(t *testing.T) {
 	mem := repository.NewMemoryCacheAndBroker()
 	d := director.NewSceneDirector(repo, mem, mem, &director.StubStreamer{}, 3, nil)
 	rc := d.GetOrDefaultRoom("tavern-1")
+	for i := range rc.NPCs {
+		if rc.NPCs[i].ID == "npc-knight" {
+			rc.NPCs[i].Mobility = domain.NPCMobilityCompanion
+		}
+	}
 
 	// Hearsay must NOT transition
 	hearsay := director.DetectSceneTransitionHeuristic("聽說森林常起霧", rc)
@@ -240,9 +245,9 @@ func TestSceneDirectorCooldownTimeoutAndPassiveNPCNarration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleUserMessage failed: %v", err)
 	}
-	// Narrator + companion knight should speak; passive 年輕的農夫 must NOT hijack turn!
-	if len(msgs) != 2 || msgs[0].SenderType != domain.SenderNarrator || msgs[1].SenderID != "npc-knight" {
-		t.Fatalf("expected [narrator, npc-knight], got %+v", msgs)
+	// Only narrator should speak (both tavern NPCs are anchored; passive 年輕的農夫 must NOT hijack turn!)
+	if len(msgs) != 1 || msgs[0].SenderType != domain.SenderNarrator {
+		t.Fatalf("expected [narrator], got %+v", msgs)
 	}
 	if len(streamer.turns[0].PassiveNPCs) != 1 || streamer.turns[0].PassiveNPCs[0].Name != "年輕的農夫" {
 		t.Fatalf("expected narrator turn to receive passive 年輕的農夫, got %+v", streamer.turns[0].PassiveNPCs)
@@ -412,6 +417,11 @@ func TestBOB27_StrictIndoorOutdoorLocationIsolation(t *testing.T) {
 	mem := repository.NewMemoryCacheAndBroker()
 	d := director.NewSceneDirector(repo, mem, mem, &director.StubStreamer{}, 3, nil)
 	rc := d.GetOrDefaultRoom("tavern-1")
+	for i := range rc.NPCs {
+		if rc.NPCs[i].ID == "npc-knight" {
+			rc.NPCs[i].Mobility = domain.NPCMobilityCompanion
+		}
+	}
 
 	cal := domain.DefaultCalendars()["orion"]
 	delta := &director.SceneTransitionDelta{

@@ -244,7 +244,26 @@ type ollamaChatResponse struct {
 	Error                 string `json:"error,omitempty"`
 }
 
+type skipLocalOllamaCtxKey struct{}
+
+// WithSkipLocalOllama marks a context so local Ollama completion calls are skipped
+// (used inside StreamTurn's onChunk callback to prevent re-entrant VRAM lock self-deadlock).
+func WithSkipLocalOllama(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipLocalOllamaCtxKey{}, true)
+}
+
+func shouldSkipLocalOllama(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipLocalOllamaCtxKey{}).(bool)
+	return v
+}
+
 func (o *OllamaProvider) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	if shouldSkipLocalOllama(ctx) {
+		return "", fmt.Errorf("ollama skipped during active stream to avoid vram lock deadlock")
+	}
 	if !o.Configured() {
 		return "", fmt.Errorf("ollama base url is not configured")
 	}

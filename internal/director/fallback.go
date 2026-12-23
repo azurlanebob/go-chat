@@ -226,6 +226,9 @@ func (f *FallbackStreamer) Complete(ctx context.Context, systemPrompt, userPromp
 	var lastErr error
 
 	for idx, p := range candidates {
+		if shouldSkipLocalOllama(ctx) && strings.EqualFold(strings.TrimSpace(p.Name), "ollama") {
+			continue
+		}
 		completer, ok := p.Streamer.(LLMCompleter)
 		if !ok {
 			continue

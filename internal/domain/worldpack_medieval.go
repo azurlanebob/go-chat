@@ -170,7 +170,7 @@ func DefaultMedievalWorldPack() WorldPack {
 					PersonaPrompt:        "冷靜敏銳的流浪劍士，話不多但觀察力極強，對天氣與異象格外警覺。",
 					SpeakingStyle:        "簡短沉穩、略帶防備",
 					LifeGoal:             "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
-					Mobility:             NPCMobilityCompanion,
+					Mobility:             NPCMobilityAnchored,
 					HomeLocation:         "港邊酒館",
 					AppearanceSummary:    "身披深藍旅袍、腰佩微光符文長劍的半精靈劍士",
 					AppearanceSeedPrompt: "realistic medieval photograph portrait of a stoic half-elf male wandering swordsman, softly pointed ears, dark tousled hair, sharp grey eyes, deep blue wool traveling cloak over worn leather armor, rune-etched longsword hilt visible",

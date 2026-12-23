@@ -372,6 +372,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	var (
 		id                 string
 		worldID            string
+		startingLocation   string
 		name               string
 		appearanceTemplate string
 		visJSON            []byte
@@ -384,13 +385,23 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		age                int
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
+		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
 		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &worldID, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "starting_location") {
+		err = r.db.QueryRowContext(ctx, `
+			SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
+			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
+			       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
+			FROM player_characters
+			WHERE id = ?
+			LIMIT 1
+		`, characterID).Scan(&id, &worldID, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	}
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -423,6 +434,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	return &domain.PlayerCharacterContext{
 		ID:                   id,
 		WorldID:              worldID,
+		StartingLocation:     strings.TrimSpace(startingLocation),
 		Name:                 name,
 		AppearanceTemplate:   appearanceTemplate,
 		Age:                  age,

@@ -644,17 +644,27 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 
 	if baseMem != nil {
 		baseMem.CharacterID = charID
+		wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
+		if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
+			startLoc := strings.TrimSpace(charCtx.StartingLocation)
+			if !LocationsMatch(baseMem.Scene.Location, startLoc) {
+				baseMem.Scene.Location = startLoc
+				baseMem.Scene.LocationID = ""
+				baseMem.Scene.LocationStatus = ""
+				baseMem.Scene.LocationVisualURL = ""
+				baseMem.LocationHistory = []string{startLoc}
+			}
+		}
 		if charCtx != nil && charCtx.CurrentStarTime != nil {
-			wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
 			cal := calendarForSceneWithWorld(baseMem.Scene, wp)
 			domain.SyncSceneCalendar(&baseMem.Scene, *charCtx.CurrentStarTime, cal)
 		}
+		ctxInit, cancelInit := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		if d.timelineRepo != nil {
-			wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
-			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			d.hydrateSceneTimelineForViewer(ctx, baseMem, baseMem.Scene.StarTimestamp, domain.DefaultLocale, wp)
-			cancel()
+			d.hydrateSceneTimelineForViewer(ctxInit, baseMem, baseMem.Scene.StarTimestamp, domain.DefaultLocale, wp)
 		}
+		d.applyCharacterScheduleAndLocationFilter(ctxInit, baseMem, charCtx, wp)
+		cancelInit()
 		d.mu.Lock()
 		d.rooms[stateKey] = baseMem.Clone()
 		d.mu.Unlock()
@@ -689,9 +699,13 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 
 	wp := d.resolveWorldPack(context.Background(), resolvedWorldID)
 	baseline := wp.BuildDefaultRoomBaseline(roomID)
+	initialLocation := baseline.Location
+	if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
+		initialLocation = strings.TrimSpace(charCtx.StartingLocation)
+	}
 	snap := domain.SceneSnapshot{
 		WorldID:    wp.ID,
-		Location:   baseline.Location,
+		Location:   initialLocation,
 		Weather:    baseline.Weather,
 		TimeOfDay:  fallbackStr(wp.GenreRules.DefaultScene.TimeOfDay, "黃昏"),
 		Atmosphere: baseline.Atmosphere,
@@ -749,11 +763,12 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 		NPCs:            npcs,
 		LocationHistory: []string{snap.Location},
 	}
+	ctxInit, cancelInit := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	if d.timelineRepo != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		d.hydrateSceneTimelineForViewer(ctx, &defaultRoom, defaultRoom.Scene.StarTimestamp, domain.DefaultLocale, wp)
-		cancel()
+		d.hydrateSceneTimelineForViewer(ctxInit, &defaultRoom, defaultRoom.Scene.StarTimestamp, domain.DefaultLocale, wp)
 	}
+	d.applyCharacterScheduleAndLocationFilter(ctxInit, &defaultRoom, charCtx, wp)
+	cancelInit()
 
 	d.mu.Lock()
 	d.rooms[stateKey] = defaultRoom.Clone()
@@ -2530,6 +2545,15 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	completed.EntryType = domain.ResolveEntryType(completed, isMajorWorldEvent)
 
 	if err := d.repo.SaveMessage(ctx, completed); err != nil {
+		errCtx, errCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = d.broker.Publish(errCtx, rc.RoomID, domain.WSEvent{
+			Type:        "message.stream.error",
+			RoomID:      rc.RoomID,
+			CharacterID: charID,
+			MessageID:   msgID,
+			Error:       err.Error(),
+		})
+		errCancel()
 		return domain.Message{}, err
 	}
 	d.recordMessageParticipants(ctx, completed, *rc, speaker, false)
@@ -2682,8 +2706,11 @@ func (d *SceneDirector) executeSequentialTurns(
 			}
 
 			if translateStreaming && splitter != nil {
+				// Skip local Ollama during inline streaming translation to prevent re-entrant
+				// VRAM lock self-deadlock when Ollama is the active StreamTurn provider.
+				inlineTransCtx := WithSkipLocalOllama(turnCtx)
 				for _, sentence := range splitter.Push(chunk) {
-					sentMap := d.translateToLocalesWithWorldAndGlossary(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn, wp, roundGlossary)
+					sentMap := d.translateToLocalesWithWorldAndGlossary(inlineTransCtx, translator, sentence, domain.DefaultLocale, activeNonEn, wp, roundGlossary)
 					for _, loc := range activeNonEn {
 						if strings.TrimSpace(sentMap[loc]) == "" {
 							droppedSentence[loc] = true
@@ -2725,13 +2752,15 @@ func (d *SceneDirector) executeSequentialTurns(
 			if d.logger != nil {
 				d.logger.Error("director.stream_turn_failed", "room_id", rc.RoomID, "speaker", turn.SenderID, "error", err.Error())
 			}
-			_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			errCtx, errCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.broker.Publish(errCtx, rc.RoomID, domain.WSEvent{
 				Type:        "message.stream.error",
 				RoomID:      rc.RoomID,
 				CharacterID: charID,
 				MessageID:   msgID,
 				Error:       err.Error(),
 			})
+			errCancel()
 			return generated, err
 		}
 		if turn.SenderType == domain.SenderNPC {
@@ -2843,6 +2872,15 @@ func (d *SceneDirector) executeSequentialTurns(
 			saveSpan.RecordError(err)
 			saveSpan.SetStatus(codes.Error, err.Error())
 			saveSpan.End()
+			errCtx, errCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.broker.Publish(errCtx, rc.RoomID, domain.WSEvent{
+				Type:        "message.stream.error",
+				RoomID:      rc.RoomID,
+				CharacterID: charID,
+				MessageID:   msgID,
+				Error:       err.Error(),
+			})
+			errCancel()
 			return generated, err
 		}
 		saveSpan.End()
