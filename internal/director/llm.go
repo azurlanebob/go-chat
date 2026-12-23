@@ -319,6 +319,11 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	}
 	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
 		speakerLabel, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
+	if !turn.NPC.CanSpeakDialogue() {
+		sb.WriteString("\n【非智慧生物鐵則】你扮演的是不會說人話的動物／生物，嚴禁開口說任何人類語言或文字台詞，只能透過簡短、生動的第三人稱動物動作與自然神態反應（例如嗅聞、搖尾、低鳴、甩尾走開）回應場景。")
+	} else if turn.NPC.EffectiveMobility() == domain.NPCMobilityAnchored && strings.TrimSpace(room.Scene.TimeOfDay) != "" {
+		sb.WriteString(fmt.Sprintf("\n【時辰作息狀態】目前正值「%s」，請讓你的神態、手邊事務與對旅人的開場語氣自然貼合此時辰的據點日常。", room.Scene.TimeOfDay))
+	}
 
 	if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
 		sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
@@ -404,8 +409,8 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 
 	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
 
-	if turn.BeatType == BeatTypeActionOnly {
-		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s clutches the lute and steps back*), with ZERO spoken dialogue.", npcSpeakerName, npcSpeakerName))
+	if !turn.NPC.CanSpeakDialogue() || turn.BeatType == BeatTypeActionOnly {
+		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s sniffs near your boots, flicks its tail, and trots away*), with ZERO spoken dialogue.", npcSpeakerName, npcSpeakerName))
 		return sb.String()
 	}
 	if turn.BeatType == BeatTypeInterrupt {
@@ -694,7 +699,7 @@ func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, u
 	if len(parsed.Choices) == 0 {
 		return "", nil
 	}
-	res := parsed.Choices[0].Message.Content
+	res := stripThinkTags(parsed.Choices[0].Message.Content)
 	recordLLMCallStats(ctx, LLMCallStats{
 		RawResponse: res,
 		DurationMs:  time.Since(started).Milliseconds(),

@@ -408,16 +408,22 @@ func (g *GeminiDecision2Classifier) ClassifyRound(ctx context.Context, req Decis
 		} else if npc.IsEngaged {
 			tier = "engaged (currently conversing)"
 		}
+		criteria := map[string]string{
+			string(NPCSilentObserve): "Remains silent and observes in the background without taking a turn.",
+			string(NPCActionOnly):    "Performs a brief silent physical reaction only (no spoken dialogue), e.g., stepping back, glancing, gripping a weapon.",
+		}
+		extra := ""
+		if npc.CanSpeakDialogue() {
+			criteria[string(NPCDialogue)] = "Speaks directly in response to the player or current scene focus."
+			criteria[string(NPCInterrupt)] = "Cuts in or interrupts urgently because their goal, personality, or scene conflict compels them to react immediately."
+		} else {
+			extra = " [NON-SPEAKING CREATURE: choose ONLY silent_observe or action_only]"
+		}
 		questions[qKey] = geminiDecisionQuestion{
 			Type: "choice",
-			Instructions: fmt.Sprintf("Decide participation for NPC %q (%s, goal=%q) in this round.",
-				npc.Name, tier, fallbackStr(npc.LifeGoal, "daily routine")),
-			Criteria: map[string]string{
-				string(NPCSilentObserve): "Remains silent and observes in the background without taking a turn.",
-				string(NPCActionOnly):    "Performs a brief silent physical reaction only (no spoken dialogue), e.g., stepping back, glancing, gripping a weapon.",
-				string(NPCDialogue):      "Speaks directly in response to the player or current scene focus.",
-				string(NPCInterrupt):     "Cuts in or interrupts urgently because their goal, personality, or scene conflict compels them to react immediately.",
-			},
+			Instructions: fmt.Sprintf("Decide participation for NPC %q (%s, goal=%q)%s in this round.",
+				npc.Name, tier, fallbackStr(npc.LifeGoal, "daily routine"), extra),
+			Criteria: criteria,
 		}
 	}
 
@@ -522,6 +528,9 @@ func decodeAndValidateDecisionAnswers(answers map[string]geminiDecisionAnswer, p
 		if !role.IsValid() {
 			return nil, fmt.Errorf("invalid decision npc participation %q for %s", role, npc.Name)
 		}
+		if !npc.CanSpeakDialogue() && (role == NPCDialogue || role == NPCInterrupt) {
+			role = NPCActionOnly
+		}
 		parts[npc.ID] = role
 	}
 
@@ -594,8 +603,8 @@ func buildDecisionInput(req DecisionRequest) string {
 			if short := npc.ShortCanonicalName(); short != "" && short != displayName {
 				displayName = fmt.Sprintf("%s (short: %s)", displayName, short)
 			}
-			sb.WriteString(fmt.Sprintf("- %s (tier=%s, race=%s, goal=%q, %s)\n",
-				displayName, tier, fallbackStr(npc.Race, "unknown"), fallbackStr(npc.LifeGoal, ""), personality))
+			sb.WriteString(fmt.Sprintf("- %s (kind=%s, can_speak=%v, tier=%s, race=%s, goal=%q, %s)\n",
+				displayName, npc.EffectiveEntityKind(), npc.CanSpeakDialogue(), tier, fallbackStr(npc.Race, "unknown"), fallbackStr(npc.LifeGoal, ""), personality))
 		}
 	}
 

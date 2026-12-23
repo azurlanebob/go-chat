@@ -637,12 +637,16 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 				}
 			}
 		}
-		for i := range rc.NPCs {
-			if asOfStarTs > 0 && !rc.NPCs[i].IsAliveAt(asOfStarTs) {
-				rc.NPCs[i].IsActive = false
-				rc.NPCs[i].IsEngaged = false
+		var rels map[string]*domain.NPCPlayerRelationship
+		if rc.CharacterID != "" && d.relRepo != nil {
+			rels = make(map[string]*domain.NPCPlayerRelationship, len(rc.NPCs))
+			for _, n := range rc.NPCs {
+				if rel, rErr := d.relRepo.GetRelationship(ctx, worldID, n.ID, rc.CharacterID); rErr == nil && rel != nil {
+					rels[n.ID] = rel
+				}
 			}
 		}
+		ApplyNPCScheduleAndLocationFilter(rc, asOfStarTs, rc.Scene.TimeOfDay, rels, wp)
 	}
 
 	if rc.Scene.LocationStatus != "" && rc.Scene.LocationStatus != domain.EntityStatusIntact {

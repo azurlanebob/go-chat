@@ -291,6 +291,8 @@ type NPC struct {
 	Name                       string                 `json:"name"`
 	Translations               map[string]string      `json:"translations,omitempty"`
 	Race                       string                 `json:"race,omitempty"`
+	EntityKind                 string                 `json:"entity_kind,omitempty"` // "sentient" | "creature"
+	CanSpeak                   *bool                  `json:"can_speak,omitempty"`
 	AgeAtSpawn                 int                    `json:"age_at_spawn,omitempty"`
 	BirthStarTimestamp         int64                  `json:"birth_star_timestamp,omitempty"`
 	NaturalLifespanYears       int                    `json:"natural_lifespan_years,omitempty"`
@@ -306,8 +308,10 @@ type NPC struct {
 	SurfacePersona          string                 `json:"surface_persona,omitempty"`
 	Anomalies               []NPCAnomaly           `json:"anomalies,omitempty"`
 	PersonalityProfile      *NPCPersonalityProfile `json:"personality_profile,omitempty"`
-	Mobility                string                 `json:"mobility,omitempty"` // "anchored" | "companion"
-	HomeLocation            string                 `json:"home_location,omitempty"`
+	Mobility                   string                 `json:"mobility,omitempty"` // "anchored" | "companion" | "transient"
+	ActiveTimeSlots            []string               `json:"active_time_slots,omitempty"`
+	ActiveUntilStarTimestamp   int64                  `json:"active_until_star_timestamp,omitempty"`
+	HomeLocation               string                 `json:"home_location,omitempty"`
 	AppearanceSummary       string                 `json:"appearance_summary,omitempty"`
 	AppearanceSeedPrompt    string                 `json:"appearance_seed_prompt,omitempty"`
 	VisualSeed              int64                  `json:"visual_seed,omitempty"`
@@ -355,6 +359,9 @@ func ResolveNPCAvatarAt(avatars []NPCAvatar, asOfStarTimestamp int64) (string, [
 // and enforces Star Calendar causality on avatars.
 func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64) NPC {
 	out := npc
+	out.EntityKind = npc.EffectiveEntityKind()
+	canSpeak := npc.CanSpeakDialogue()
+	out.CanSpeak = &canSpeak
 	out.RPGClass = ""
 	out.PersonaPrompt = ""
 	out.SpeakingStyle = ""
@@ -548,9 +555,89 @@ func NormalizeRecentWindowSize(size int) int {
 }
 
 const (
-	NPCMobilityAnchored  = "anchored"
-	NPCMobilityCompanion = "companion"
+	NPCMobilityAnchored          = "anchored"
+	NPCMobilityAnchoredResident  = "anchored_resident"
+	NPCMobilityCompanion         = "companion"
+	NPCMobilityTransient         = "transient"
+
+	NPCEntityKindSentient = "sentient"
+	NPCEntityKindCreature = "creature"
 )
+
+// BoolPtr returns a pointer to b.
+func BoolPtr(b bool) *bool {
+	return &b
+}
+
+// EffectiveEntityKind returns "creature" for non-sentient animals/beasts or "sentient" otherwise.
+func (n NPC) EffectiveEntityKind() string {
+	if strings.EqualFold(strings.TrimSpace(n.EntityKind), NPCEntityKindCreature) {
+		return NPCEntityKindCreature
+	}
+	return NPCEntityKindSentient
+}
+
+// CanSpeakDialogue reports whether this NPC is capable of spoken dialogue/interrupts.
+func (n NPC) CanSpeakDialogue() bool {
+	if n.EffectiveEntityKind() == NPCEntityKindCreature {
+		return false
+	}
+	if n.CanSpeak != nil && !*n.CanSpeak {
+		return false
+	}
+	return true
+}
+
+// EffectiveMobility normalizes anchored_resident -> anchored and defaults empty to anchored.
+func (n NPC) EffectiveMobility() string {
+	m := strings.ToLower(strings.TrimSpace(n.Mobility))
+	switch m {
+	case NPCMobilityCompanion:
+		return NPCMobilityCompanion
+	case NPCMobilityTransient:
+		return NPCMobilityTransient
+	case NPCMobilityAnchored, NPCMobilityAnchoredResident, "":
+		return NPCMobilityAnchored
+	default:
+		return m
+	}
+}
+
+// IsScheduledActiveAt checks whether an NPC is eligible to be present at starTs and timeOfDay.
+// Companions stay present while alive; anchored residents stay at home while alive;
+// transient NPCs expire past active_until_star_timestamp or outside active_time_slots unless deeply engaged.
+func (n NPC) IsScheduledActiveAt(starTs int64, timeOfDay string, hasDeepEngagement bool) bool {
+	if !n.IsAliveAt(starTs) {
+		return false
+	}
+	if starTs > 0 && n.IsDynamic && n.DiscoveredStarTimestamp > starTs {
+		return false
+	}
+	mob := n.EffectiveMobility()
+	if mob == NPCMobilityCompanion {
+		return true
+	}
+	if mob != NPCMobilityTransient || hasDeepEngagement {
+		return true
+	}
+	if starTs > 0 && n.ActiveUntilStarTimestamp > 0 && starTs > n.ActiveUntilStarTimestamp {
+		return false
+	}
+	slot := strings.TrimSpace(timeOfDay)
+	if slot != "" && len(n.ActiveTimeSlots) > 0 {
+		matched := false
+		for _, allowed := range n.ActiveTimeSlots {
+			if strings.EqualFold(strings.TrimSpace(allowed), slot) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
 
 // DisplayCanonicalName returns the English canonical name when available, falling back to Name.
 func (n NPC) DisplayCanonicalName() string {

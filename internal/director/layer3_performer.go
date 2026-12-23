@@ -514,7 +514,9 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				sb.WriteString(fmt.Sprintf("   Known facts about %s: %s\n", actorLabel, strings.Join(factStrs, "; ")))
 			}
 		}
-		if b.BeatType == BeatTypeActionOnly {
+		if !npc.CanSpeakDialogue() {
+			sb.WriteString("   Constraint: NON-SPEAKING CREATURE (entity_kind=\"creature\", can_speak=false) -> set \"dialogue\": null, leave \"internal_thought\": \"\", and write ONLY natural animal body language/sounds in \"action\" (NEVER speak human words).\n")
+		} else if b.BeatType == BeatTypeActionOnly {
 			sb.WriteString("   Constraint: beat_type is \"action_only\" -> set \"dialogue\": null and write ONLY a vivid physical action in \"action\" (no spoken words).\n")
 		} else if b.BeatType == BeatTypeInterrupt {
 			sb.WriteString("   Constraint: beat_type is \"interrupt\" -> sharp immediate reaction/interruption grounded in character motivation.\n")

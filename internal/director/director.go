@@ -865,6 +865,7 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 		}
 	}
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, nil, wp)
 	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
@@ -992,6 +993,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
 	d.persistRoomContext(ctx, rc.Clone(), nil)
 
@@ -1087,6 +1089,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	if d.timelineRepo != nil {
 		d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, srcLocale, wp)
 	}
+	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 
 	glossary := d.buildRoomGlossary(ctx, rc, speaker, wp)
 	canonicalContent := content
@@ -1131,7 +1134,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		}
 		d.recordMessageParticipants(ctx, userMsg, rc, speaker, false)
 		glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
-		userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
+	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
@@ -1304,6 +1307,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	}
 
 	if timeUpdated || sceneChanged || npcChanged {
+		d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 		d.mu.Lock()
 		d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
@@ -1477,6 +1481,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	if chosenID != "keep_current" || sceneChanged {
+		d.applyCharacterScheduleAndLocationFilter(ctx, &rc, pending.Speaker, wp)
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 	}
 	d.mu.Lock()
@@ -2184,9 +2189,19 @@ func (d *SceneDirector) runRoundWithChoreography(
 				beatByID[bp.SpeakerID] = bp
 			}
 
+			npcByID := make(map[string]domain.NPC, len(rc.NPCs))
+			for _, n := range rc.NPCs {
+				npcByID[n.ID] = n
+			}
 			for _, bo := range beatsOut {
 				if bo.SpeakerID != "narrator" {
-					d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, bo.InternalThought, bo.AffinityDelta, bo.ImpressionTags, "", rc.Scene.StarTimestamp)
+					if sn, ok := npcByID[bo.SpeakerID]; ok && !sn.CanSpeakDialogue() {
+						bo.BeatType = BeatTypeActionOnly
+						bo.Dialogue = nil
+						bo.InternalThought = ""
+					} else {
+						d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, bo.InternalThought, bo.AffinityDelta, bo.ImpressionTags, "", rc.Scene.StarTimestamp)
+					}
 				}
 				// Apply leakage sanitizer for uninformed NPCs
 				if bo.SpeakerID != "narrator" {
@@ -2762,6 +2777,7 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 
 		finalTranslations := make(map[string]string, len(activeNonEn))
+		var missingAsyncLocales []string
 		if translateStreaming {
 			var missing []string
 			for _, loc := range activeNonEn {
@@ -2776,6 +2792,11 @@ func (d *SceneDirector) executeSequentialTurns(
 					if tr != "" {
 						finalTranslations[loc] = tr
 					}
+				}
+			}
+			for _, loc := range activeNonEn {
+				if strings.TrimSpace(finalTranslations[loc]) == "" {
+					missingAsyncLocales = append(missingAsyncLocales, loc)
 				}
 			}
 			if d.transRepo != nil {
@@ -2825,6 +2846,9 @@ func (d *SceneDirector) executeSequentialTurns(
 			return generated, err
 		}
 		saveSpan.End()
+		for _, missingLoc := range missingAsyncLocales {
+			d.EnsureTranslationsByIDsAsync(rc.RoomID, []string{completed.ID}, missingLoc)
+		}
 		d.recordMessageParticipants(ctx, completed, *rc, speaker, false)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
@@ -2863,7 +2887,9 @@ func (d *SceneDirector) executeSequentialTurns(
 
 		history = append(history, completed)
 		generated = append(generated, completed)
-		if completed.SenderType == domain.SenderNPC && speaker != nil && speaker.ID != "" {
+		if completed.SenderType == domain.SenderNPC && turn.NPC != nil && !turn.NPC.CanSpeakDialogue() {
+			// Creatures do not generate human internal thoughts or spoken NPC handoffs
+		} else if completed.SenderType == domain.SenderNPC && speaker != nil && speaker.ID != "" {
 			latestUserText := ""
 			for i := len(history) - 1; i >= 0; i-- {
 				if history[i].SenderType == domain.SenderUser {
@@ -2880,7 +2906,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			// NPC-to-NPC handoff: if an NPC directly asks/addresses another present NPC,
 			// schedule that target NPC to reply immediately (capped at 1 handoff per round).
 			if npcHandoffs < maxNPCHandoffsPerRound {
-				if nextNPC := findNPCAddressedByNPCReplyWithWorld(rc.NPCs, completed.SenderID, completed.Content, finalTranslations, spokenNPCIDs, turns[turnIdx+1:], wp); nextNPC != nil {
+				if nextNPC := findNPCAddressedByNPCReplyWithWorld(rc.NPCs, completed.SenderID, completed.Content, finalTranslations, spokenNPCIDs, turns[turnIdx+1:], wp); nextNPC != nil && nextNPC.CanSpeakDialogue() {
 					if !nextNPC.IsEngaged {
 						for idx := range rc.NPCs {
 							if rc.NPCs[idx].ID == nextNPC.ID {
@@ -2982,8 +3008,13 @@ func (d *SceneDirector) planTurnsSelectiveWithWorld(
 			break
 		}
 		npc := selectedNPCs[i]
+		bt := BeatTypeDialogue
+		if !npc.CanSpeakDialogue() {
+			bt = BeatTypeActionOnly
+		}
 		turns = append(turns, TurnSpec{
 			SenderType: domain.SenderNPC,
+			BeatType:   bt,
 			SenderID:   npc.ID,
 			SenderName: npc.Name,
 			NPC:        &npc,
@@ -3779,14 +3810,9 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 					return false, false, "", nil, nil
 				}
 			} else {
+				// Trust LLM when it has inspected the active & recently-departed NPC roster and returned spawned_npcs: [].
+				// Do NOT override with heuristic regex guessing.
 				delta = parsed
-				// Safety net: if LLM omitted spawned_npcs despite explicit player address to a new NPC, recover via heuristic.
-				if len(delta.SpawnedNPCs) == 0 {
-					if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-						delta.SpawnedNPCs = fb.SpawnedNPCs
-						delta.EngagedNPCNames = append(delta.EngagedNPCNames, fb.EngagedNPCNames...)
-					}
-				}
 			}
 		}
 	}
@@ -3815,6 +3841,34 @@ func isWaitingForReplyMessage(content string) bool {
 		}
 	}
 	return false
+}
+
+func (d *SceneDirector) applyCharacterScheduleAndLocationFilter(ctx context.Context, rc *domain.RoomContext, speaker *domain.PlayerCharacterContext, wp *domain.WorldPack) bool {
+	if rc == nil || len(rc.NPCs) == 0 {
+		return false
+	}
+	charID := strings.TrimSpace(rc.CharacterID)
+	if charID == "" && speaker != nil {
+		charID = strings.TrimSpace(speaker.ID)
+	}
+	worldID := fallbackStr(rc.WorldID, domain.DefaultWorldID)
+	if wp != nil && wp.ID != "" {
+		worldID = wp.ID
+	}
+	var rels map[string]*domain.NPCPlayerRelationship
+	if charID != "" && d.relRepo != nil {
+		rels = make(map[string]*domain.NPCPlayerRelationship, len(rc.NPCs))
+		for _, n := range rc.NPCs {
+			if rel, err := d.relRepo.GetRelationship(ctx, worldID, n.ID, charID); err == nil && rel != nil {
+				rels[n.ID] = rel
+			}
+		}
+	}
+	asOfTs := rc.Scene.StarTimestamp
+	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
+		asOfTs = speaker.CurrentStarTimestamp
+	}
+	return ApplyNPCScheduleAndLocationFilter(rc, asOfTs, rc.Scene.TimeOfDay, rels, wp)
 }
 
 func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomContext, newlySpawned []domain.NPC) {
