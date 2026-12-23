@@ -170,7 +170,7 @@ func (r *TiDBMessageRepository) FetchCursorPageForCharacter(ctx context.Context,
 	args = append(args, limit+1)
 
 	q := fmt.Sprintf(`
-		SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+		SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 		FROM chat_messages
 		WHERE %s
 		ORDER BY id DESC
