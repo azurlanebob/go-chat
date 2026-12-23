@@ -25,15 +25,16 @@ type SpawnedNPCSpec struct {
 }
 
 type SceneTransitionDelta struct {
-	IsTransition       bool             `json:"is_transition"`
-	Reason             string           `json:"reason"`
-	Location           string           `json:"location"`
-	Weather            string           `json:"weather"`
-	TimeOfDay          string           `json:"time_of_day"`
-	Atmosphere         string           `json:"atmosphere"`
-	EngagedNPCNames    []string         `json:"engaged_npc_names"`
-	RespondingNPCNames []string         `json:"responding_npc_names"`
-	SpawnedNPCs        []SpawnedNPCSpec `json:"spawned_npcs"`
+	IsTransition           bool             `json:"is_transition"`
+	Reason                 string           `json:"reason"`
+	Location               string           `json:"location"`
+	Weather                string           `json:"weather"`
+	WeatherDurationMinutes int              `json:"weather_duration_minutes,omitempty"`
+	TimeOfDay              string           `json:"time_of_day"`
+	Atmosphere             string           `json:"atmosphere"`
+	EngagedNPCNames        []string         `json:"engaged_npc_names"`
+	RespondingNPCNames     []string         `json:"responding_npc_names"`
+	SpawnedNPCs            []SpawnedNPCSpec `json:"spawned_npcs"`
 }
 
 var (
@@ -42,7 +43,7 @@ var (
 		"穿過", "到達", "走到", "跑向", "奔向", "趕往", "搬到", "遷往", "推開", "跨過",
 		"進到", "進入", "走上", "走下", "登上", "潛入", "走過去", "走向", "去了", "請你喝", "請她喝", "請他喝",
 		"細雨", "大雨", "暴雨", "雷雨", "下雨", "落雨", "起霧", "大霧", "迷霧", "濃霧",
-		"下雪", "暴雪", "飄雪", "放晴", "烏雲", "狂風", "寒風", "微風",
+		"下雪", "暴雪", "飄雪", "放晴", "晴朗", "晴天", "萬里無雲", "烏雲", "陰雲", "陰天", "狂風", "寒風", "微風", "刮風", "強風", "大風", "暴風",
 		"清晨", "黎明", "天亮", "正午", "中午", "黃昏", "傍晚", "入夜", "深夜", "夜晚", "半夜",
 		"營火", "火光", "氣氛", "氛圍", "寂靜", "陰森", "騷動",
 		"注意到", "看見", "看到", "看了看", "周圍", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
@@ -52,8 +53,11 @@ var (
 		"walked over", "went to", "approached", "looked around", "spotted", "noticed", "saw",
 		"there is", "there are", "corner", "table", "sitting", "drinking", "dining",
 		"greet", "say hello", "talk to", "speak to", "stranger", "someone", "woman", "man",
-		"rain", "drizzle", "thunderstorm", "snow", "fog", "mist", "campfire", "dawn", "dusk", "midnight",
+		"rain", "drizzle", "thunderstorm", "snow", "fog", "mist", "overcast", "cloudy", "gale", "windy", "blizzard", "squall", "storm", "campfire", "dawn", "dusk", "midnight",
 	}
+	reWeatherHours = regexp.MustCompile(`(?i)(\d+)\s*(?:小時|個小時|hours?|hrs?)`)
+	reWeatherDays  = regexp.MustCompile(`(?i)(\d+)\s*(?:天|日|days?)`)
+	reWeatherMins  = regexp.MustCompile(`(?i)(\d+)\s*(?:分鐘|分|minutes?|mins?)`)
 
 	hearsayOrHypotheticalPrefixes = []string{
 		"聽說", "據說", "傳聞", "傳說", "聽講", "如果", "假設", "要是", "假如", "萬一",
@@ -216,6 +220,7 @@ func BuildSceneTransitionPromptsWithWorld(
 1. 嚴格區分「提議／計畫／假設／轉述」與「實際行動／定案轉場」。
    - 若僅是提議、疑問、假設或轉述，is_transition 必須為 false，location/weather/time_of_day/atmosphere 全部留空！
 2. 只有在實際發生移動、天候變化、時辰推進或氛圍劇變時才設 is_transition = true，並只填入「實際改變」的欄位，未改變的欄位請留空字串 ""。
+   - weather 若有變化，優先使用標準天候：「晴朗微風」、「陰雲密佈」、「微風轉涼」、「狂風呼嘯」、「細雨綿綿」、「傾盆大雨」、「雷鳴暴雨」、「暴風驟雨」、「薄霧瀰漫」、「濃霧瀰漫」、「初雪飄落」、「大雪紛飛」、「狂風暴雪」（或留空 ""）；如有明確持續長度可填入 weather_duration_minutes（否則填 0）。
 3. time_of_day 僅允許使用：「清晨」、「正午」、「黃昏」、「深夜」或 ""。
 4. 動態建立新 NPC（spawned_npcs）：
    - 無論是否切換地點，只要玩家在敘事中明確描述場景內出現或遇見尚未列於「目前在場與相關 NPC」的新人物或其外顯特徵，都應建立新 NPC 填入 spawned_npcs！
@@ -231,6 +236,7 @@ func BuildSceneTransitionPromptsWithWorld(
   "reason": "簡短敘事轉場說明（繁體中文，不含工程術語）",
   "location": "",
   "weather": "",
+  "weather_duration_minutes": 0,
   "time_of_day": "",
   "atmosphere": "",
   "engaged_npc_names": [],
@@ -361,26 +367,53 @@ func DetectSceneTransitionHeuristicWithWorld(content string, current domain.Room
 		}
 	}
 
-	// 2. Detect weather changes
-	for _, pair := range []struct {
-		kw      string
-		weather string
-	}{
-		{"暴雨", "雷鳴暴雨"},
-		{"雷雨", "雷鳴暴雨"},
-		{"大雨", "傾盆大雨"},
-		{"細雨", "細雨綿綿"},
-		{"下雨", "細雨綿綿"},
-		{"濃霧", "濃霧瀰漫"},
-		{"起霧", "薄霧瀰漫"},
-		{"大雪", "大雪紛飛"},
-		{"飄雪", "初雪飄落"},
-		{"放晴", "晴朗微風"},
-	} {
-		if strings.Contains(trimmed, pair.kw) && pair.weather != current.Scene.Weather {
-			delta.Weather = pair.weather
+	// 2. Detect weather changes from WorldPack catalog (longest keyword first)
+	if wp != nil {
+		if preset, ok := wp.FindWeatherPreset(trimmed); ok && preset.Label != current.Scene.Weather {
+			delta.Weather = preset.Label
+			delta.WeatherDurationMinutes = parseWeatherDurationHint(trimmed)
 			delta.IsTransition = true
-			break
+		}
+	}
+	if delta.Weather == "" {
+		for _, pair := range []struct {
+			kw      string
+			weather string
+		}{
+			{"暴風雪", "狂風暴雪"},
+			{"狂風暴雪", "狂風暴雪"},
+			{"暴風驟雨", "暴風驟雨"},
+			{"暴風雨", "暴風驟雨"},
+			{"雷鳴暴雨", "雷鳴暴雨"},
+			{"暴雨", "雷鳴暴雨"},
+			{"雷雨", "雷鳴暴雨"},
+			{"傾盆大雨", "傾盆大雨"},
+			{"大雨", "傾盆大雨"},
+			{"細雨綿綿", "細雨綿綿"},
+			{"細雨", "細雨綿綿"},
+			{"小雨", "細雨綿綿"},
+			{"下雨", "細雨綿綿"},
+			{"狂風呼嘯", "狂風呼嘯"},
+			{"狂風", "狂風呼嘯"},
+			{"刮風", "狂風呼嘯"},
+			{"強風", "狂風呼嘯"},
+			{"微風轉涼", "微風轉涼"},
+			{"陰雲密佈", "陰雲密佈"},
+			{"陰雲", "陰雲密佈"},
+			{"陰天", "陰雲密佈"},
+			{"濃霧", "濃霧瀰漫"},
+			{"起霧", "薄霧瀰漫"},
+			{"大雪", "大雪紛飛"},
+			{"飄雪", "初雪飄落"},
+			{"下雪", "初雪飄落"},
+			{"放晴", "晴朗微風"},
+		} {
+			if strings.Contains(trimmed, pair.kw) && pair.weather != current.Scene.Weather {
+				delta.Weather = pair.weather
+				delta.WeatherDurationMinutes = parseWeatherDurationHint(trimmed)
+				delta.IsTransition = true
+				break
+			}
 		}
 	}
 
@@ -454,6 +487,38 @@ func DetectSceneTransitionHeuristicWithWorld(content string, current domain.Room
 		}
 	}
 	return delta
+}
+
+func parseWeatherDurationHint(text string) int {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if strings.Contains(lower, "三天兩夜") || strings.Contains(lower, "三天两夜") {
+		return 4320
+	}
+	if strings.Contains(lower, "兩天一夜") || strings.Contains(lower, "两天一夜") {
+		return 2880
+	}
+	if m := reWeatherDays.FindStringSubmatch(lower); len(m) == 2 {
+		var days int
+		_, _ = fmt.Sscanf(m[1], "%d", &days)
+		if days > 0 {
+			return days * 1440
+		}
+	}
+	if m := reWeatherHours.FindStringSubmatch(lower); len(m) == 2 {
+		var hrs int
+		_, _ = fmt.Sscanf(m[1], "%d", &hrs)
+		if hrs > 0 {
+			return hrs * 60
+		}
+	}
+	if m := reWeatherMins.FindStringSubmatch(lower); len(m) == 2 {
+		var mins int
+		_, _ = fmt.Sscanf(m[1], "%d", &mins)
+		if mins > 0 {
+			return mins
+		}
+	}
+	return 0
 }
 
 func matchHeuristicRoleFromWorld(trimmed string, wp *domain.WorldPack) string {

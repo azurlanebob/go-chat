@@ -6,11 +6,12 @@ import (
 )
 
 const (
-	EntityTypeLocation = "location"
-	EntityTypeObject   = "object"
-	EntityTypeItem     = "item"
-	EntityTypeNPC      = "npc"
-	EntityTypeFaction  = "faction"
+	EntityTypeLocation        = "location"
+	EntityTypeLocationWeather = "location_weather"
+	EntityTypeObject          = "object"
+	EntityTypeItem            = "item"
+	EntityTypeNPC             = "npc"
+	EntityTypeFaction         = "faction"
 
 	EntityStatusIntact      = "intact"
 	EntityStatusBurning     = "burning"
@@ -20,6 +21,8 @@ const (
 	EntityStatusDestroyed   = "destroyed"
 	EntityStatusActive      = "active"
 	EntityStatusGoalUpdated = "goal_updated"
+	EntityStatusDead        = "dead"
+	EntityStatusAlive       = "alive"
 
 	SecuritySafe      = "safe"
 	SecurityNormal    = "normal"
@@ -33,6 +36,221 @@ const (
 	EnvOutdoorMild = "outdoor_mild"
 	EnvHarsh       = "harsh"
 )
+
+// WeatherPreset defines a canonical WorldPack weather type with 11-locale labels,
+// outdoor item degradation weighting, and Star Calendar duration bounds [min, max] in minutes.
+type WeatherPreset struct {
+	Key                    string            `json:"key"`
+	Label                  string            `json:"label"`
+	Category               string            `json:"category"`
+	Translations           map[string]string `json:"translations,omitempty"`
+	Keywords               []string          `json:"keywords,omitempty"`
+	DegradationMultiplier  float64           `json:"degradation_multiplier"`
+	MinDurationMinutes     int               `json:"min_duration_minutes"`
+	MaxDurationMinutes     int               `json:"max_duration_minutes"`
+	DefaultDurationMinutes int               `json:"default_duration_minutes"`
+}
+
+// DisplayLabel returns the localized weather label for locale with zh-TW/en fallback.
+func (w WeatherPreset) DisplayLabel(locale string) string {
+	norm := NormalizeLocale(locale)
+	if v := strings.TrimSpace(w.Translations[norm]); v != "" {
+		return v
+	}
+	if strings.TrimSpace(w.Label) != "" {
+		return w.Label
+	}
+	return w.Key
+}
+
+// DefaultMedievalWeatherCatalog returns the 13 canonical Storing weather presets with
+// 11-locale translations, outdoor degradation multipliers, and duration bounds.
+func DefaultMedievalWeatherCatalog() []WeatherPreset {
+	return []WeatherPreset{
+		{
+			Key: "clear_breeze", Label: "晴朗微風", Category: "clear",
+			Translations: map[string]string{
+				"en": "Clear & Breezy", "zh-TW": "晴朗微風", "zh-CN": "晴朗微风",
+				"ja": "晴れ・微風", "ko": "맑고 산들바람", "es": "Despejado y con brisa",
+				"pt-BR": "Limpo e com brisa", "fr": "Clair et venteux", "de": "Klar und leicht windig",
+				"ru": "Ясно и лёгкий ветер", "id": "Cerah Berangin",
+			},
+			Keywords:               []string{"晴朗微風", "晴朗", "放晴", "晴天", "clear", "sunny", "fair weather"},
+			DegradationMultiplier:  1.0,
+			MinDurationMinutes:     120,
+			MaxDurationMinutes:     720,
+			DefaultDurationMinutes: 360,
+		},
+		{
+			Key: "overcast", Label: "陰雲密佈", Category: "clear",
+			Translations: map[string]string{
+				"en": "Overcast Skies", "zh-TW": "陰雲密佈", "zh-CN": "阴云密布",
+				"ja": "曇り空", "ko": "짙은 구름", "es": "Cielo nublado",
+				"pt-BR": "Céu nublado", "fr": "Ciel couvert", "de": "Bedeckter Himmel",
+				"ru": "Пасмурно", "id": "Mendung Tebal",
+			},
+			Keywords:               []string{"陰雲密佈", "陰雲", "陰天", "烏雲", "overcast", "cloudy"},
+			DegradationMultiplier:  1.1,
+			MinDurationMinutes:     120,
+			MaxDurationMinutes:     720,
+			DefaultDurationMinutes: 300,
+		},
+		{
+			Key: "cool_breeze", Label: "微風轉涼", Category: "wind",
+			Translations: map[string]string{
+				"en": "Chilly Breeze", "zh-TW": "微風轉涼", "zh-CN": "微风转凉",
+				"ja": "涼風", "ko": "서늘한 바람", "es": "Brisa fresca",
+				"pt-BR": "Brisa fria", "fr": "Brise fraîche", "de": "Kühle Brise",
+				"ru": "Прохладный ветер", "id": "Angin Sejuk",
+			},
+			Keywords:               []string{"微風轉涼", "涼風", "寒風", "breeze", "chilly wind"},
+			DegradationMultiplier:  1.2,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     360,
+			DefaultDurationMinutes: 180,
+		},
+		{
+			Key: "fierce_gale", Label: "狂風呼嘯", Category: "wind",
+			Translations: map[string]string{
+				"en": "Howling Gale", "zh-TW": "狂風呼嘯", "zh-CN": "狂风呼啸",
+				"ja": "吹き荒れる強風", "ko": "거센 강풍", "es": "Vendaval aullante",
+				"pt-BR": "Vendaval uivante", "fr": "Vent violent", "de": "Heulender Sturmwind",
+				"ru": "Шквальный ветер", "id": "Angin Kencang",
+			},
+			Keywords:               []string{"狂風呼嘯", "狂風", "強風", "大風", "刮風", "gale", "fierce wind", "howling wind", "windy"},
+			DegradationMultiplier:  1.5,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     480,
+			DefaultDurationMinutes: 180,
+		},
+		{
+			Key: "light_rain", Label: "細雨綿綿", Category: "rain",
+			Translations: map[string]string{
+				"en": "Steady Drizzle", "zh-TW": "細雨綿綿", "zh-CN": "细雨绵绵",
+				"ja": "しとしとと降る小雨", "ko": "부슬비", "es": "Llovizna persistente",
+				"pt-BR": "Chuvisco contínuo", "fr": "Bruine fine", "de": "Leichter Nieselregen",
+				"ru": "Моросящий дождь", "id": "Gerimis Halus",
+			},
+			Keywords:               []string{"細雨綿綿", "細雨", "小雨", "毛毛雨", "drizzle", "light rain"},
+			DegradationMultiplier:  1.8,
+			MinDurationMinutes:     10,
+			MaxDurationMinutes:     180,
+			DefaultDurationMinutes: 90,
+		},
+		{
+			Key: "heavy_rain", Label: "傾盆大雨", Category: "rain",
+			Translations: map[string]string{
+				"en": "Torrential Downpour", "zh-TW": "傾盆大雨", "zh-CN": "倾盆大雨",
+				"ja": "土砂降りの大雨", "ko": "폭우", "es": "Aguacero torrencial",
+				"pt-BR": "Chuva torrencial", "fr": "Pluie torrentielle", "de": "Sintflutartiger Regen",
+				"ru": "Проливной ливень", "id": "Hujan Deras",
+			},
+			Keywords:               []string{"傾盆大雨", "大雨", "豪雨", "下雨", "落雨", "heavy rain", "downpour", "rain"},
+			DegradationMultiplier:  2.8,
+			MinDurationMinutes:     1440,
+			MaxDurationMinutes:     4320,
+			DefaultDurationMinutes: 2880,
+		},
+		{
+			Key: "thunderstorm", Label: "雷鳴暴雨", Category: "rain",
+			Translations: map[string]string{
+				"en": "Thunderstorm", "zh-TW": "雷鳴暴雨", "zh-CN": "雷鸣暴雨",
+				"ja": "雷雨", "ko": "뇌우", "es": "Tormenta eléctrica",
+				"pt-BR": "Tempestade com trovões", "fr": "Orage violent", "de": "Gewittersturm",
+				"ru": "Гроза с ливнем", "id": "Badai Petir",
+			},
+			Keywords:               []string{"雷鳴暴雨", "雷雨", "雷陣雨", "暴雨", "thunderstorm", "lightning storm"},
+			DegradationMultiplier:  3.2,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     360,
+			DefaultDurationMinutes: 180,
+		},
+		{
+			Key: "squall_storm", Label: "暴風驟雨", Category: "rain",
+			Translations: map[string]string{
+				"en": "Fierce Squall", "zh-TW": "暴風驟雨", "zh-CN": "暴风骤雨",
+				"ja": "暴風雨", "ko": "폭풍우", "es": "Tempestad furiosa",
+				"pt-BR": "Tempestade violenta", "fr": "Tempête battante", "de": "Heftiger Unwettersturm",
+				"ru": "Буря с ливнем", "id": "Badai Angin Hujan",
+			},
+			Keywords:               []string{"暴風驟雨", "暴風雨", "暴風", "squall", "tempest", "storm"},
+			DegradationMultiplier:  3.5,
+			MinDurationMinutes:     180,
+			MaxDurationMinutes:     1440,
+			DefaultDurationMinutes: 480,
+		},
+		{
+			Key: "light_mist", Label: "薄霧瀰漫", Category: "fog",
+			Translations: map[string]string{
+				"en": "Drifting Mist", "zh-TW": "薄霧瀰漫", "zh-CN": "薄雾弥漫",
+				"ja": "淡い霧", "ko": "옅은 안개", "es": "Neblina ligera",
+				"pt-BR": "Névoa leve", "fr": "Brume légère", "de": "Leichter Nebel",
+				"ru": "Лёгкий туман", "id": "Kabut Tipis",
+			},
+			Keywords:               []string{"薄霧瀰漫", "薄霧", "起霧", "迷霧", "mist", "light fog"},
+			DegradationMultiplier:  1.2,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     240,
+			DefaultDurationMinutes: 120,
+		},
+		{
+			Key: "dense_fog", Label: "濃霧瀰漫", Category: "fog",
+			Translations: map[string]string{
+				"en": "Thick Fog", "zh-TW": "濃霧瀰漫", "zh-CN": "浓雾弥漫",
+				"ja": "濃霧", "ko": "짙은 안개", "es": "Niebla espesa",
+				"pt-BR": "Nevoeiro denso", "fr": "Brouillard épais", "de": "Dichter Nebel",
+				"ru": "Густой туман", "id": "Kabut Tebal",
+			},
+			Keywords:               []string{"濃霧瀰漫", "濃霧", "大霧", "dense fog", "thick fog", "fog"},
+			DegradationMultiplier:  1.4,
+			MinDurationMinutes:     120,
+			MaxDurationMinutes:     480,
+			DefaultDurationMinutes: 240,
+		},
+		{
+			Key: "light_snow", Label: "初雪飄落", Category: "snow",
+			Translations: map[string]string{
+				"en": "Falling First Snow", "zh-TW": "初雪飄落", "zh-CN": "初雪飘落",
+				"ja": "舞う初雪", "ko": "흩날리는 첫눈", "es": "Nevada ligera",
+				"pt-BR": "Neve leve caindo", "fr": "Première neige", "de": "Leichter Schneefall",
+				"ru": "Лёгкий снегопад", "id": "Salju Turun Ringan",
+			},
+			Keywords:               []string{"初雪飄落", "初雪", "飄雪", "下雪", "小雪", "light snow", "snowfall", "snow"},
+			DegradationMultiplier:  1.8,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     360,
+			DefaultDurationMinutes: 180,
+		},
+		{
+			Key: "heavy_snow", Label: "大雪紛飛", Category: "snow",
+			Translations: map[string]string{
+				"en": "Heavy Snowfall", "zh-TW": "大雪紛飛", "zh-CN": "大雪纷飞",
+				"ja": "降りしきる大雪", "ko": "함박눈", "es": "Fuerte nevada",
+				"pt-BR": "Nevasca intensa", "fr": "Fortes chutes de neige", "de": "Starker Schneefall",
+				"ru": "Сильный снегопад", "id": "Hujan Salju Lebat",
+			},
+			Keywords:               []string{"大雪紛飛", "大雪", "積雪", "heavy snow"},
+			DegradationMultiplier:  2.4,
+			MinDurationMinutes:     720,
+			MaxDurationMinutes:     2880,
+			DefaultDurationMinutes: 1440,
+		},
+		{
+			Key: "blizzard", Label: "狂風暴雪", Category: "snow",
+			Translations: map[string]string{
+				"en": "Raging Blizzard", "zh-TW": "狂風暴雪", "zh-CN": "狂风暴雪",
+				"ja": "猛吹雪", "ko": "거센 눈보라", "es": "Ventisca feroz",
+				"pt-BR": "Nevasca furiosa", "fr": "Blizzard déchaîné", "de": "Tobender Schneesturm",
+				"ru": "Свирепая метель", "id": "Badai Salju",
+			},
+			Keywords:               []string{"狂風暴雪", "暴風雪", "暴雪", "blizzard", "snowstorm"},
+			DegradationMultiplier:  3.2,
+			MinDurationMinutes:     360,
+			MaxDurationMinutes:     1440,
+			DefaultDurationMinutes: 720,
+		},
+	}
+}
 
 // Location represents a canonical or dynamically discovered place in a WorldPack.
 type Location struct {

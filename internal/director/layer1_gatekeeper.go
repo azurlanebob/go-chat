@@ -32,6 +32,7 @@ type Layer1Outcome struct {
 	CausalityIntervention bool
 	UpdatedEntityState    *domain.WorldEntityState
 	ResolvedLocation      *domain.Location
+	SpawnedNPCs           []domain.NPC
 }
 
 // Layer1Gatekeeper validates Layer 2 choreography and player intent against deterministic
@@ -56,6 +57,8 @@ type DefaultLayer1Gatekeeper struct {
 	assetExtractor AssetActionExtractor
 	timelineRepo   repository.WorldTimelineRepository
 	worldExtractor WorldActionExtractor
+	roomNPCRepo    repository.RoomNPCRepository
+	memRepo        repository.NPCMemoryRepository
 }
 
 // NewDefaultLayer1Gatekeeper creates a Layer 1 gatekeeper wired to an ACID EconomyRepository.
@@ -79,6 +82,26 @@ func NewDefaultLayer1GatekeeperWithTimeline(
 		assetExtractor: extractor,
 		timelineRepo:   timeline,
 		worldExtractor: worldExtractor,
+	}
+}
+
+// NewDefaultLayer1GatekeeperFull creates a Layer 1 gatekeeper wired with economy, timeline,
+// NPC spawning, and memory repositories for autonomous item fate & immediate dangerous-zone theft.
+func NewDefaultLayer1GatekeeperFull(
+	eco repository.EconomyRepository,
+	extractor AssetActionExtractor,
+	timeline repository.WorldTimelineRepository,
+	worldExtractor WorldActionExtractor,
+	roomNPCRepo repository.RoomNPCRepository,
+	memRepo repository.NPCMemoryRepository,
+) *DefaultLayer1Gatekeeper {
+	return &DefaultLayer1Gatekeeper{
+		economyRepo:    eco,
+		assetExtractor: extractor,
+		timelineRepo:   timeline,
+		worldExtractor: worldExtractor,
+		roomNPCRepo:    roomNPCRepo,
+		memRepo:        memRepo,
 	}
 }
 
@@ -116,22 +139,29 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 			"Player referenced a concept outside the active world rules; keep response strictly grounded in the world setting without adopting forbidden technology or meta terms.")
 	}
 
-	// 3. Layer 1 ACID Economic Settlement (BOB-17) or transitional narrative boundary
+	// 3. Layer 1 ACID Economic Settlement (BOB-17 / BOB-22) or transitional narrative boundary
 	if outcome.Status != Layer1Deflected && (intent == IntentAssetAction || (plan.AssetOp != "" && plan.AssetOp != AssetOpNone)) {
 		if g.economyRepo != nil && speaker != nil && speaker.ID != "" {
-			settled, failed, deflected, note := settleAssetActionWithLayer1(
-				ctx, g.economyRepo, g.assetExtractor, plan, rc, speaker, wp, userContent, canonicalContent,
+			res := settleAssetActionWithLayer1(
+				ctx, g.economyRepo, g.assetExtractor, g.timelineRepo, g.roomNPCRepo, g.memRepo, plan, rc, speaker, wp, userContent, canonicalContent,
 			)
-			if note != "" {
-				outcome.FactNotes = append(outcome.FactNotes, note)
+			if res.FactNote != "" {
+				outcome.FactNotes = append(outcome.FactNotes, res.FactNote)
 			}
-			if deflected {
+			if len(res.SpawnedNPCs) > 0 {
+				outcome.SpawnedNPCs = append(outcome.SpawnedNPCs, res.SpawnedNPCs...)
+				outcome.NotifyAssetsUpdated = true
+			}
+			if res.CausalityIntervention {
 				outcome.Status = Layer1Deflected
-			} else if settled {
+				outcome.CausalityIntervention = true
+			} else if res.Deflected {
+				outcome.Status = Layer1Deflected
+			} else if res.Settled {
 				outcome.Status = Layer1Approved
 				outcome.AssetSettled = true
 				outcome.NotifyAssetsUpdated = true
-			} else if failed {
+			} else if res.Failed {
 				outcome.Status = Layer1NarrativeOnly
 				outcome.AssetFailed = true
 			} else if outcome.Status == Layer1Approved {

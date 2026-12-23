@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
@@ -309,6 +310,99 @@ func (r *MemoryMessageRepository) ListInventories(_ context.Context, worldID, ow
 	return out, nil
 }
 
+func (r *MemoryMessageRepository) GetInventoryItemByID(_ context.Context, worldID, inventoryID string) (*domain.InventoryItem, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	item, ok := r.inventories[inventoryID]
+	if !ok || item.WorldID != worldID {
+		return nil, nil
+	}
+	cp := item
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) ListLocationLazyFateCandidates(_ context.Context, worldID, locationID, locationName string) ([]domain.InventoryItem, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	locNPCIDs := make(map[string]bool)
+	for _, list := range r.roomNPCs {
+		for _, n := range list {
+			if (n.WorldID == "" || n.WorldID == worldID) &&
+				(isLocationMatch(n.HomeLocation, locationID, locationName, locationName) ||
+					isLocationMatch(n.Location, locationID, locationName, locationName)) {
+				locNPCIDs[n.ID] = true
+			}
+		}
+	}
+
+	var out []domain.InventoryItem
+	for _, item := range r.inventories {
+		if item.WorldID != worldID || item.TerminatedStarTimestamp != nil || item.Quantity <= 0 {
+			continue
+		}
+		if item.OwnerType == domain.OwnerTypeLocation && isLocationMatch(item.OwnerID, locationID, locationName, locationName) {
+			out = append(out, item)
+			continue
+		}
+		if item.IsTrackable && item.OwnerType == domain.OwnerTypeNPC && item.ItemStatus == domain.ItemEventStolen {
+			if locNPCIDs[item.OwnerID] {
+				out = append(out, item)
+				continue
+			}
+			// Also match by stolen event location_id in entityStates
+			for _, st := range r.entityStates {
+				if st.WorldID == worldID && st.EntityType == domain.EntityTypeItem && st.EntityID == item.ID && st.Status == domain.ItemEventStolen {
+					locID := payloadString(st.StatePayload, "location_id")
+					locNm := payloadString(st.StatePayload, "location_name")
+					if isLocationMatch(locID, locationID, locationName, locationName) || isLocationMatch(locNm, locationID, locationName, locationName) {
+						out = append(out, item)
+						break
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AcquiredStarTimestamp != out[j].AcquiredStarTimestamp {
+			return out[i].AcquiredStarTimestamp < out[j].AcquiredStarTimestamp
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) ListItemEntityStates(_ context.Context, worldID, inventoryID string, maxStarTs int64) ([]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.WorldEntityState
+	for _, st := range r.entityStates {
+		if st.WorldID != worldID || st.EntityType != domain.EntityTypeItem || st.EntityID != inventoryID {
+			continue
+		}
+		if maxStarTs > 0 && st.EffectiveStarTimestamp > maxStarTs {
+			continue
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
+			return out[i].EffectiveStarTimestamp < out[j].EffectiveStarTimestamp
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (r *MemoryMessageRepository) UpsertInventoryItem(_ context.Context, item domain.InventoryItem) error {
 	if item.WorldID == "" {
 		item.WorldID = domain.DefaultWorldID
@@ -324,7 +418,35 @@ func (r *MemoryMessageRepository) UpsertInventoryItem(_ context.Context, item do
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	_, existed := r.inventories[item.ID]
 	r.inventories[item.ID] = item
+	if item.IsTrackable && !existed {
+		hasState := false
+		for _, st := range r.entityStates {
+			if st.WorldID == item.WorldID && st.EntityType == domain.EntityTypeItem && st.EntityID == item.ID {
+				hasState = true
+				break
+			}
+		}
+		if !hasState {
+			r.entityStates = append(r.entityStates, buildItemAcquisitionTimelineEntry(item, "", 0, "", ""))
+			if item.OwnerType == domain.OwnerTypeLocation {
+				ts := item.AcquiredStarTimestamp
+				if item.DroppedAtStarTimestamp != nil {
+					ts = *item.DroppedAtStarTimestamp
+				}
+				r.entityStates = append(r.entityStates, buildItemTransferTimelineEntry(item, ItemTransferRequest{
+					WorldID:        item.WorldID,
+					ToOwnerType:    domain.OwnerTypeLocation,
+					ToOwnerID:      item.OwnerID,
+					LocationID:     item.OwnerID,
+					PlacementState: item.PlacementState,
+					PlacementNote:  item.PlacementNote,
+					StarTimestamp:  ts,
+				}, item.Quantity, domain.EntityStatusIntact))
+			}
+		}
+	}
 	return nil
 }
 
@@ -413,7 +535,12 @@ func (r *MemoryMessageRepository) TransferItemACID(_ context.Context, req ItemTr
 
 	var matched *domain.InventoryItem
 	for id, item := range r.inventories {
-		if item.WorldID != req.WorldID || item.OwnerType != req.FromOwnerType || item.OwnerID != req.FromOwnerID {
+		if item.WorldID != req.WorldID || item.OwnerType != req.FromOwnerType {
+			continue
+		}
+		ownerMatched := item.OwnerID == req.FromOwnerID ||
+			(req.FromOwnerType == domain.OwnerTypeLocation && isLocationMatch(item.OwnerID, req.FromOwnerID, req.LocationName, req.LocationName))
+		if !ownerMatched {
 			continue
 		}
 		if item.TerminatedStarTimestamp != nil || item.Quantity <= 0 {
@@ -427,6 +554,25 @@ func (r *MemoryMessageRepository) TransferItemACID(_ context.Context, req ItemTr
 		}
 	}
 
+	// Cross-timeline check: if picking up from a location at StarTimestamp T, check if item existed there at <= T
+	// even though it moved/terminated at > T, so we trigger ItemCausalityError instead of missing-item narration.
+	if matched == nil && req.FromOwnerType == domain.OwnerTypeLocation && req.StarTimestamp > 0 {
+		for id, item := range r.inventories {
+			if item.WorldID != req.WorldID || !item.IsTrackable {
+				continue
+			}
+			if !inventoryMatchesQuery(item, req.InventoryID, req.TemplateCode, req.ItemQuery) {
+				continue
+			}
+			states := r.listItemStatesLocked(req.WorldID, id)
+			if _, vis := resolveLocationObjectAtFromTimeline(item, states, req.FromOwnerID, req.LocationName, req.LocationName, req.StarTimestamp); vis {
+				if cErr := checkItemFutureCausality(states, item, domain.ItemEventPickedUp, req.StarTimestamp); cErr != nil {
+					return nil, cErr
+				}
+			}
+		}
+	}
+
 	if matched == nil {
 		return nil, &InsufficientItemError{ItemQuery: fallbackItemLabel(req.ItemQuery, req.TemplateCode), Required: qty, Available: 0}
 	}
@@ -434,22 +580,44 @@ func (r *MemoryMessageRepository) TransferItemACID(_ context.Context, req ItemTr
 		return nil, &InsufficientItemError{ItemQuery: fallbackItemLabel(req.ItemQuery, req.TemplateCode), Required: qty, Available: matched.Quantity}
 	}
 
+	existingStates := r.listItemStatesLocked(req.WorldID, matched.ID)
+	targetEventStatus := strings.TrimSpace(req.EventStatus)
+	if targetEventStatus == "" {
+		if req.ToOwnerType == domain.OwnerTypeLocation {
+			targetEventStatus = domain.ItemEventDropped
+		} else if req.FromOwnerType == domain.OwnerTypeLocation && req.ToOwnerType == domain.OwnerTypeCharacter {
+			targetEventStatus = domain.ItemEventPickedUp
+		} else {
+			targetEventStatus = domain.ItemEventTransferred
+		}
+	}
+	if matched.IsTrackable {
+		if cErr := checkItemFutureCausality(existingStates, *matched, targetEventStatus, req.StarTimestamp); cErr != nil {
+			return nil, cErr
+		}
+	}
+	pastStatus := domain.EntityStatusIntact
+	if len(existingStates) > 0 {
+		pastStatus = existingStates[len(existingStates)-1].Status
+	}
+
 	if matched.IsStackable && matched.Quantity > qty {
 		matched.Quantity -= qty
 		matched.UpdatedStarTimestamp = req.StarTimestamp
 		r.inventories[matched.ID] = *matched
 
-		// Stack into destination if matching template/name exists, else create new row
-		for destID, dest := range r.inventories {
-			if dest.WorldID == req.WorldID && dest.OwnerType == req.ToOwnerType && dest.OwnerID == req.ToOwnerID &&
-				dest.IsStackable && dest.TerminatedStarTimestamp == nil &&
-				((matched.TemplateCode != "" && dest.TemplateCode == matched.TemplateCode) ||
-					(matched.TemplateCode == "" && strings.EqualFold(dest.CanonicalName, matched.CanonicalName))) &&
-				req.ToOwnerType != domain.OwnerTypeLocation {
-				dest.Quantity += qty
-				dest.UpdatedStarTimestamp = req.StarTimestamp
-				r.inventories[destID] = dest
-				return &ItemTransferResult{Item: dest, Quantity: qty}, nil
+		// For non-trackable stackables, allow merging into destination stack; trackable stacks stay Option A per-batch.
+		if !matched.IsTrackable && req.ToOwnerType != domain.OwnerTypeLocation {
+			for destID, dest := range r.inventories {
+				if dest.WorldID == req.WorldID && dest.OwnerType == req.ToOwnerType && dest.OwnerID == req.ToOwnerID &&
+					dest.IsStackable && dest.TerminatedStarTimestamp == nil &&
+					((matched.TemplateCode != "" && dest.TemplateCode == matched.TemplateCode) ||
+						(matched.TemplateCode == "" && strings.EqualFold(dest.CanonicalName, matched.CanonicalName))) {
+					dest.Quantity += qty
+					dest.UpdatedStarTimestamp = req.StarTimestamp
+					r.inventories[destID] = dest
+					return &ItemTransferResult{Item: dest, Quantity: qty}, nil
+				}
 			}
 		}
 
@@ -462,6 +630,13 @@ func (r *MemoryMessageRepository) TransferItemACID(_ context.Context, req ItemTr
 		newItem.UpdatedStarTimestamp = req.StarTimestamp
 		applyTransferPlacement(&newItem, req)
 		r.inventories[newItem.ID] = newItem
+		if newItem.IsTrackable {
+			r.entityStates = append(r.entityStates, buildItemSplitOutTimelineEntry(*matched, newItem, req, qty, pastStatus))
+			r.entityStates = append(r.entityStates, buildItemAcquisitionTimelineEntry(newItem, matched.ID, qty, req.FromOwnerType, req.FromOwnerID))
+			if req.ToOwnerType == domain.OwnerTypeLocation {
+				r.entityStates = append(r.entityStates, buildItemTransferTimelineEntry(newItem, req, qty, domain.ItemEventAcquired))
+			}
+		}
 		return &ItemTransferResult{Item: newItem, Quantity: qty}, nil
 	}
 
@@ -470,8 +645,27 @@ func (r *MemoryMessageRepository) TransferItemACID(_ context.Context, req ItemTr
 	matched.UpdatedStarTimestamp = req.StarTimestamp
 	applyTransferPlacement(matched, req)
 	r.inventories[matched.ID] = *matched
+	if matched.IsTrackable {
+		r.entityStates = append(r.entityStates, buildItemTransferTimelineEntry(*matched, req, qty, pastStatus))
+	}
 
 	return &ItemTransferResult{Item: *matched, Quantity: qty}, nil
+}
+
+func (r *MemoryMessageRepository) listItemStatesLocked(worldID, itemID string) []domain.WorldEntityState {
+	var out []domain.WorldEntityState
+	for _, st := range r.entityStates {
+		if st.WorldID == worldID && st.EntityType == domain.EntityTypeItem && st.EntityID == itemID {
+			out = append(out, st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
+			return out[i].EffectiveStarTimestamp < out[j].EffectiveStarTimestamp
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (r *MemoryMessageRepository) ConsumeOrUseItemACID(_ context.Context, req ItemUseRequest) (*ItemUseResult, error) {
@@ -516,10 +710,20 @@ func (r *MemoryMessageRepository) ConsumeOrUseItemACID(_ context.Context, req It
 		matched.Quantity -= qty
 		matched.UpdatedStarTimestamp = req.StarTimestamp
 		if matched.Quantity <= 0 {
-			delete(r.inventories, matched.ID)
+			ts := req.StarTimestamp
+			matched.TerminatedStarTimestamp = &ts
+			if matched.IsTrackable {
+				r.inventories[matched.ID] = *matched
+				r.entityStates = append(r.entityStates, buildItemUseTimelineEntry(*matched, req, true, qty))
+			} else {
+				delete(r.inventories, matched.ID)
+			}
 			return &ItemUseResult{Item: *matched, Consumed: true, RemainingQuantity: 0}, nil
 		}
 		r.inventories[matched.ID] = *matched
+		if matched.IsTrackable {
+			r.entityStates = append(r.entityStates, buildItemUseTimelineEntry(*matched, req, true, qty))
+		}
 		return &ItemUseResult{Item: *matched, Consumed: true, RemainingQuantity: matched.Quantity}, nil
 	}
 
@@ -528,7 +732,109 @@ func (r *MemoryMessageRepository) ConsumeOrUseItemACID(_ context.Context, req It
 	}
 	matched.UpdatedStarTimestamp = req.StarTimestamp
 	r.inventories[matched.ID] = *matched
+	if matched.IsTrackable {
+		r.entityStates = append(r.entityStates, buildItemUseTimelineEntry(*matched, req, false, qty))
+	}
 	return &ItemUseResult{Item: *matched, Consumed: false, RemainingQuantity: matched.Quantity}, nil
+}
+
+func (r *MemoryMessageRepository) ApplyItemFateUpdateACID(_ context.Context, req ItemFateUpdateRequest) (*ItemFateUpdateResult, error) {
+	if req.WorldID == "" {
+		req.WorldID = domain.DefaultWorldID
+	}
+	if req.InventoryID == "" {
+		return nil, ErrInvalidAssetTransfer
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	item, ok := r.inventories[req.InventoryID]
+	if !ok || item.WorldID != req.WorldID {
+		return &ItemFateUpdateResult{Applied: false}, nil
+	}
+	if item.TerminatedStarTimestamp != nil {
+		return &ItemFateUpdateResult{Applied: false, Item: item}, nil
+	}
+	if item.LastEvaluatedStarTimestamp != nil && req.EvaluatedStarTimestamp > 0 && *item.LastEvaluatedStarTimestamp >= req.EvaluatedStarTimestamp {
+		return &ItemFateUpdateResult{Applied: false, Item: item}, nil
+	}
+
+	existingStates := r.listItemStatesLocked(req.WorldID, item.ID)
+	if item.IsTrackable && !req.SkipEntityTimelineWrite && req.EventStatus != "" {
+		if cErr := checkItemFutureCausality(existingStates, item, req.EventStatus, req.EvaluatedStarTimestamp); cErr != nil {
+			return nil, cErr
+		}
+	}
+
+	if req.NewOwnerType != "" && req.NewOwnerID != "" {
+		item.OwnerType = req.NewOwnerType
+		item.OwnerID = req.NewOwnerID
+	}
+	if req.NewItemStatus != "" {
+		item.ItemStatus = req.NewItemStatus
+	}
+	if req.NewConditionScore > 0 {
+		item.ConditionScore = req.NewConditionScore
+	}
+	if req.ClearPlacement {
+		item.PlacementState = ""
+		item.PlacementNote = ""
+		item.DroppedAtStarTimestamp = nil
+	} else {
+		if req.NewPlacementState != "" {
+			item.PlacementState = req.NewPlacementState
+		}
+		if req.NewPlacementNote != "" {
+			item.PlacementNote = req.NewPlacementNote
+		}
+	}
+	if req.EvaluatedStarTimestamp > 0 {
+		evTs := req.EvaluatedStarTimestamp
+		item.LastEvaluatedStarTimestamp = &evTs
+		item.UpdatedStarTimestamp = evTs
+	}
+	if req.Terminate {
+		termTs := req.TerminatedStarTimestamp
+		if termTs <= 0 {
+			termTs = req.EvaluatedStarTimestamp
+		}
+		item.TerminatedStarTimestamp = &termTs
+		if !item.IsTrackable {
+			item.Quantity = 0
+		}
+	}
+	r.inventories[item.ID] = item
+
+	var appended *domain.WorldEntityState
+	if item.IsTrackable && !req.SkipEntityTimelineWrite && req.EventStatus != "" {
+		st := domain.WorldEntityState{
+			ID:                     domain.NewULID(),
+			WorldID:                req.WorldID,
+			EntityType:             domain.EntityTypeItem,
+			EntityID:               item.ID,
+			Status:                 req.EventStatus,
+			PrerequisiteStatus:     req.PrerequisiteStatus,
+			StatePayload:           req.StatePayload,
+			SummaryEN:              strings.TrimSpace(req.SummaryEN),
+			SummaryOriginal:        strings.TrimSpace(req.SummaryOriginal),
+			SummaryTranslations:    req.SummaryTranslations,
+			SourceLocale:           fallbackStrRepo(req.SourceLocale, domain.DefaultLocale),
+			EffectiveStarTime:      resolveStarTimePtr(req.EvaluatedStarTimestamp),
+			EffectiveStarTimestamp: req.EvaluatedStarTimestamp,
+			CausalCharacterID:      req.CausalCharacterID,
+			SourceMessageID:        req.SourceMessageID,
+			CreatedAt:              time.Now().UTC().Format(time.RFC3339),
+		}
+		r.entityStates = append(r.entityStates, st)
+		appended = &st
+	}
+
+	return &ItemFateUpdateResult{
+		Applied: true,
+		Item:    item,
+		State:   appended,
+	}, nil
 }
 
 func inventoryMatchesQuery(item domain.InventoryItem, inventoryID, templateCode, query string) bool {
@@ -565,6 +871,7 @@ func applyTransferPlacement(item *domain.InventoryItem, req ItemTransferRequest)
 		item.PlacementNote = strings.TrimSpace(req.PlacementNote)
 		ts := req.StarTimestamp
 		item.DroppedAtStarTimestamp = &ts
+		item.LastEvaluatedStarTimestamp = &ts
 		if item.ItemStatus == domain.ItemStatusEquipped {
 			item.ItemStatus = domain.ItemStatusIntact
 		}
@@ -573,6 +880,10 @@ func applyTransferPlacement(item *domain.InventoryItem, req ItemTransferRequest)
 	item.PlacementState = ""
 	item.PlacementNote = ""
 	item.DroppedAtStarTimestamp = nil
+	if req.StarTimestamp > 0 {
+		ts := req.StarTimestamp
+		item.LastEvaluatedStarTimestamp = &ts
+	}
 	if item.ItemStatus == domain.ItemStatusEquipped && req.FromOwnerID != req.ToOwnerID {
 		item.ItemStatus = domain.ItemStatusIntact
 	}

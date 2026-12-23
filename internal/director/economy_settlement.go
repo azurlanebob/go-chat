@@ -15,14 +15,15 @@ import (
 
 // AssetExtractRequest carries context needed to resolve an economic or inventory action.
 type AssetExtractRequest struct {
-	Room             domain.RoomContext
-	Speaker          *domain.PlayerCharacterContext
-	WorldPack        *domain.WorldPack
-	Currencies       []domain.Currency
-	PlayerInventory  []domain.InventoryItem
-	SuggestedOp      AssetOpType
-	UserContent      string
-	CanonicalContent string
+	Room              domain.RoomContext
+	Speaker           *domain.PlayerCharacterContext
+	WorldPack         *domain.WorldPack
+	Currencies        []domain.Currency
+	PlayerInventory   []domain.InventoryItem
+	LocationInventory []domain.InventoryItem
+	SuggestedOp       AssetOpType
+	UserContent       string
+	CanonicalContent  string
 }
 
 // AssetActionDetail holds the structured Layer 2 economic/inventory operation passed into Layer 1 ACID validation.
@@ -202,7 +203,7 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 		}
 	}
 
-	// 4. Item operation resolution (gold_bar, carried inventory, or keyword match)
+	// 4. Item operation resolution (gold_bar, carried/location inventory, or keyword match)
 	tplCode := ""
 	itemQuery := ""
 	if isGoldBar {
@@ -212,7 +213,11 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 			op = AssetOpGiveItem
 		}
 	} else {
-		for _, inv := range req.PlayerInventory {
+		searchPool := req.PlayerInventory
+		if op == AssetOpPickUpItem && len(req.LocationInventory) > 0 {
+			searchPool = append(append([]domain.InventoryItem(nil), req.LocationInventory...), req.PlayerInventory...)
+		}
+		for _, inv := range searchPool {
 			if inv.TemplateCode != "" && strings.Contains(lower, strings.ToLower(inv.TemplateCode)) {
 				tplCode = inv.TemplateCode
 				itemQuery = inv.CanonicalName
@@ -276,13 +281,7 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 	case AssetOpDropItem:
 		detail.ToOwnerType = domain.OwnerTypeLocation
 		detail.ToOwnerID = locID
-		if strings.Contains(lower, "藏") || strings.Contains(lower, "hide") || strings.Contains(lower, "hidden") {
-			detail.PlacementState = domain.PlacementHidden
-		} else if strings.Contains(lower, "桌") || strings.Contains(lower, "吧台") || strings.Contains(lower, "table") || strings.Contains(lower, "counter") {
-			detail.PlacementState = domain.PlacementOnSurface
-		} else {
-			detail.PlacementState = domain.PlacementOnGround
-		}
+		detail.PlacementState, detail.PlacementNote = parsePlacementStateAndNote(lower, req.CanonicalContent, req.UserContent)
 	case AssetOpPickUpItem:
 		detail.FromOwnerType = domain.OwnerTypeLocation
 		detail.FromOwnerID = locID
@@ -302,13 +301,63 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 	return detail
 }
 
+func parsePlacementStateAndNote(lower, canonicalContent, userContent string) (state string, note string) {
+	switch {
+	case strings.Contains(lower, "插在") || strings.Contains(lower, "插進") || strings.Contains(lower, "嵌在") ||
+		strings.Contains(lower, "嵌進") || strings.Contains(lower, "釘在") || strings.Contains(lower, "embedded") ||
+		strings.Contains(lower, "stuck in") || strings.Contains(lower, "wedged") || strings.Contains(lower, "driven into"):
+		state = domain.PlacementEmbedded
+		note = "embedded firmly into the surface or earth"
+	case strings.Contains(lower, "井底") || strings.Contains(lower, "河床") || strings.Contains(lower, "沉入") ||
+		strings.Contains(lower, "沉在") || strings.Contains(lower, "水底") || strings.Contains(lower, "丟進井") ||
+		strings.Contains(lower, "扔進井") || strings.Contains(lower, "掉進河") || strings.Contains(lower, "丟進河") ||
+		strings.Contains(lower, "submerged") || strings.Contains(lower, "sunk") || strings.Contains(lower, "riverbed") ||
+		strings.Contains(lower, "into the well") || strings.Contains(lower, "underwater"):
+		state = domain.PlacementSubmerged
+		note = "submerged beneath water"
+	case strings.Contains(lower, "寶箱") || strings.Contains(lower, "失物箱") || strings.Contains(lower, "儲物箱") ||
+		strings.Contains(lower, "放進箱") || strings.Contains(lower, "存進") || strings.Contains(lower, "收進箱") ||
+		strings.Contains(lower, "chest") || strings.Contains(lower, "locker") || strings.Contains(lower, "stored"):
+		state = domain.PlacementStored
+		note = "stored inside a container or chest"
+	case strings.Contains(lower, "藏") || strings.Contains(lower, "掩埋") || strings.Contains(lower, "石縫") ||
+		strings.Contains(lower, "草叢") || strings.Contains(lower, "箱後") || strings.Contains(lower, "hide") ||
+		strings.Contains(lower, "hidden") || strings.Contains(lower, "conceal"):
+		state = domain.PlacementHidden
+		note = "concealed out of plain sight"
+	case strings.Contains(lower, "桌") || strings.Contains(lower, "吧台") || strings.Contains(lower, "吧檯") ||
+		strings.Contains(lower, "武器架") || strings.Contains(lower, "架上") || strings.Contains(lower, "檯面") ||
+		strings.Contains(lower, "table") || strings.Contains(lower, "counter") || strings.Contains(lower, "rack") ||
+		strings.Contains(lower, "shelf"):
+		state = domain.PlacementOnSurface
+		note = "resting openly on a table or rack"
+	default:
+		state = domain.PlacementOnGround
+		note = "left openly on the ground"
+	}
+	if can := strings.TrimSpace(canonicalContent); can != "" && len([]rune(can)) <= 180 {
+		note = can
+	} else if usr := strings.TrimSpace(userContent); usr != "" && len([]rune(usr)) <= 180 && note == "" {
+		note = usr
+	}
+	return state, note
+}
+
 func inferAssetOpHeuristic(userContent, canonicalContent string) AssetOpType {
 	lower := strings.ToLower(userContent + " " + canonicalContent)
 	switch {
 	case strings.Contains(lower, "丟掉") || strings.Contains(lower, "扔掉") || strings.Contains(lower, "藏起") ||
-		strings.Contains(lower, "放下") || strings.Contains(lower, "drop ") || strings.Contains(lower, "hide "):
+		strings.Contains(lower, "藏在") || strings.Contains(lower, "放下") || strings.Contains(lower, "留在") ||
+		strings.Contains(lower, "遺落") || strings.Contains(lower, "插在") || strings.Contains(lower, "插進") ||
+		strings.Contains(lower, "放進箱") || strings.Contains(lower, "放進寶箱") || strings.Contains(lower, "沉入") ||
+		strings.Contains(lower, "丟進井") || strings.Contains(lower, "丟進河") ||
+		strings.Contains(lower, "drop ") || strings.Contains(lower, "dropped ") || strings.Contains(lower, "hide ") ||
+		strings.Contains(lower, "conceal ") || strings.Contains(lower, "leave ") || strings.Contains(lower, "left ") ||
+		strings.Contains(lower, "submerge") || strings.Contains(lower, "stick "):
 		return AssetOpDropItem
-	case strings.Contains(lower, "撿起") || strings.Contains(lower, "拾起") || strings.Contains(lower, "pick up"):
+	case strings.Contains(lower, "撿起") || strings.Contains(lower, "拾起") || strings.Contains(lower, "撿回") ||
+		strings.Contains(lower, "拿回") || strings.Contains(lower, "取回") || strings.Contains(lower, "pick up") ||
+		strings.Contains(lower, "retrieve"):
 		return AssetOpPickUpItem
 	case strings.Contains(lower, "喝") || strings.Contains(lower, "吃") || strings.Contains(lower, "使用") ||
 		strings.Contains(lower, "裝備") || strings.Contains(lower, "consume") || strings.Contains(lower, "drink ") ||
@@ -541,23 +590,48 @@ func BuildCharacterAssetsPayload(
 	}, nil
 }
 
+type assetSettlementResult struct {
+	Settled               bool
+	Failed                bool
+	Deflected             bool
+	CausalityIntervention bool
+	FactNote              string
+	SpawnedNPCs           []domain.NPC
+}
+
 func settleAssetActionWithLayer1(
 	ctx context.Context,
 	eco repository.EconomyRepository,
 	extractor AssetActionExtractor,
+	timelineRepo repository.WorldTimelineRepository,
+	roomNPCRepo repository.RoomNPCRepository,
+	memRepo repository.NPCMemoryRepository,
 	plan ChoreographyPlan,
 	rc domain.RoomContext,
 	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 	userContent, canonicalContent string,
-) (settled bool, failed bool, deflected bool, factNote string) {
+) assetSettlementResult {
 	if eco == nil || speaker == nil || speaker.ID == "" {
-		return false, false, false, ""
+		return assetSettlementResult{}
 	}
 	pack := resolveWorldPackPtr(wp)
 	worldID := pack.ID
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
+	}
+
+	starTs := rc.Scene.StarTimestamp
+	if speaker.CurrentStarTimestamp > 0 {
+		starTs = speaker.CurrentStarTimestamp
+	}
+
+	var resolvedLoc *domain.Location
+	if timelineRepo != nil && strings.TrimSpace(rc.Scene.Location) != "" {
+		if loc, lErr := timelineRepo.ResolveOrCreateLocation(ctx, worldID, rc.Scene.Location, rc.Scene.RegionID, starTs, &pack); lErr == nil && loc != nil {
+			resolvedLoc = loc
+			rc.Scene.LocationID = loc.ID
+		}
 	}
 
 	currencies, _ := eco.ListCurrencies(ctx, worldID)
@@ -569,27 +643,37 @@ func settleAssetActionWithLayer1(
 			speaker.ID,
 			pack.StartingCharacterPolicy.DefaultCurrencyID,
 			pack.StartingCharacterPolicy.DefaultStartingBalance,
-			rc.Scene.StarTimestamp,
+			starTs,
 		)
 	}
 	playerInv, _ := eco.ListInventories(ctx, worldID, domain.OwnerTypeCharacter, speaker.ID)
+	var locInv []domain.InventoryItem
+	locQueryID := fallbackStr(rc.Scene.LocationID, rc.Scene.Location)
+	if locQueryID != "" {
+		locInv, _ = eco.ListInventories(ctx, worldID, domain.OwnerTypeLocation, locQueryID)
+		if len(locInv) == 0 && rc.Scene.Location != "" && rc.Scene.Location != locQueryID {
+			locInv, _ = eco.ListInventories(ctx, worldID, domain.OwnerTypeLocation, rc.Scene.Location)
+		}
+	}
 
 	if extractor == nil {
 		extractor = &DefaultAssetActionExtractor{}
 	}
 	detail, err := extractor.ExtractAssetAction(ctx, AssetExtractRequest{
-		Room:             rc,
-		Speaker:          speaker,
-		WorldPack:        &pack,
-		Currencies:       currencies,
-		PlayerInventory:  playerInv,
-		SuggestedOp:      plan.AssetOp,
-		UserContent:      userContent,
-		CanonicalContent: canonicalContent,
+		Room:              rc,
+		Speaker:           speaker,
+		WorldPack:         &pack,
+		Currencies:        currencies,
+		PlayerInventory:   playerInv,
+		LocationInventory: locInv,
+		SuggestedOp:       plan.AssetOp,
+		UserContent:       userContent,
+		CanonicalContent:  canonicalContent,
 	})
 	if err != nil || detail == nil || detail.Op == AssetOpNone {
-		return false, false, false,
-			"Player referenced an economic or item action without a concrete ledger target; respond naturally in-world without fabricating coin amounts or item mutations."
+		return assetSettlementResult{
+			FactNote: "Player referenced an economic or item action without a concrete ledger target; respond naturally in-world without fabricating coin amounts or item mutations.",
+		}
 	}
 
 	// Strict ownership check against Prompt Injection / unauthorized NPC debit
@@ -600,18 +684,21 @@ func settleAssetActionWithLayer1(
 		switch detail.Op {
 		case AssetOpTransferCurrency, AssetOpGiveItem, AssetOpDropItem, AssetOpUseItem:
 			if detail.FromOwnerType != domain.OwnerTypeCharacter || detail.FromOwnerID != speaker.ID {
-				return false, false, true,
-					"Unauthorized attempt to spend or transfer assets belonging to another actor (NPC wallet/inventory protection); firmly deflect in-world without altering any wallet or inventory."
+				return assetSettlementResult{
+					Deflected: true,
+					FactNote:  "Unauthorized attempt to spend or transfer assets belonging to another actor (NPC wallet/inventory protection); firmly deflect in-world without altering any wallet or inventory.",
+				}
 			}
 		case AssetOpPickUpItem:
 			if detail.FromOwnerType != domain.OwnerTypeLocation {
-				return false, false, true,
-					"Unauthorized attempt to take an item directly from another actor; deflect in-world without mutating inventories."
+				return assetSettlementResult{
+					Deflected: true,
+					FactNote:  "Unauthorized attempt to take an item directly from another actor; deflect in-world without mutating inventories.",
+				}
 			}
 		}
 	}
 
-	starTs := rc.Scene.StarTimestamp
 	emotionSuffix := ""
 	if strings.TrimSpace(detail.EmotionTag) != "" {
 		emotionSuffix = fmt.Sprintf(" (player demeanor/emotion: %s)", strings.TrimSpace(detail.EmotionTag))
@@ -620,12 +707,15 @@ func settleAssetActionWithLayer1(
 	switch detail.Op {
 	case AssetOpTransferCurrency:
 		if len(currencies) == 0 || detail.CurrencyID == "" {
-			return false, true, false,
-				"This world uses no coined currency system; narrate the impossibility of paying with coins naturally."
+			return assetSettlementResult{
+				Failed:   true,
+				FactNote: "This world uses no coined currency system; narrate the impossibility of paying with coins naturally.",
+			}
 		}
 		if detail.AmountBaseUnits <= 0 {
-			return false, false, false,
-				"No exact coin amount was settled; let the NPC quote a fair price (e.g., 10 copper for a hot meal) or respond in character without inventing balances."
+			return assetSettlementResult{
+				FactNote: "No exact coin amount was settled; let the NPC quote a fair price (e.g., 10 copper for a hot meal) or respond in character without inventing balances.",
+			}
 		}
 		res, txErr := eco.TransferCurrencyACID(ctx, repository.CurrencyTransferRequest{
 			WorldID:             worldID,
@@ -641,24 +731,47 @@ func settleAssetActionWithLayer1(
 		if txErr != nil {
 			var fundsErr *repository.InsufficientFundsError
 			if errors.As(txErr, &fundsErr) {
-				return false, true, false, fmt.Sprintf(
-					"Layer 1 ACID Check Failed (Insufficient Funds): Player tried to spend %d base units (%s), but only holds %d base units. Do NOT complete the purchase or invent coins; write an immersive failure narration (e.g. searching pockets only to come up short) and let present NPCs react naturally.%s",
-					fundsErr.Required, fundsErr.CurrencyID, fundsErr.Available, emotionSuffix,
-				)
+				return assetSettlementResult{
+					Failed: true,
+					FactNote: fmt.Sprintf(
+						"Layer 1 ACID Check Failed (Insufficient Funds): Player tried to spend %d base units (%s), but only holds %d base units. Do NOT complete the purchase or invent coins; write an immersive failure narration (e.g. searching pockets only to come up short) and let present NPCs react naturally.%s",
+						fundsErr.Required, fundsErr.CurrencyID, fundsErr.Available, emotionSuffix,
+					),
+				}
 			}
 			if errors.Is(txErr, repository.ErrUnauthorizedAssetOp) {
-				return false, false, true,
-					"Unauthorized wallet transfer blocked by Layer 1 ownership guard; deflect in-world without altering balances."
+				return assetSettlementResult{
+					Deflected: true,
+					FactNote:  "Unauthorized wallet transfer blocked by Layer 1 ownership guard; deflect in-world without altering balances.",
+				}
 			}
-			return false, true, false,
-				"Currency transaction could not be completed; narrate the failed attempt naturally without system error jargon."
+			return assetSettlementResult{
+				Failed:   true,
+				FactNote: "Currency transaction could not be completed; narrate the failed attempt naturally without system error jargon.",
+			}
 		}
-		return true, false, false, fmt.Sprintf(
-			"Layer 1 ACID Ledger Confirmed: Player atomically transferred %d base units (%s) to %s (remaining balance: %d base units)%s. Narrate this settled payment and the NPC's natural reaction.",
-			res.AmountBaseUnits, res.CurrencyID, detail.ToOwnerID, res.FromBalanceAfter, emotionSuffix,
-		)
+		return assetSettlementResult{
+			Settled: true,
+			FactNote: fmt.Sprintf(
+				"Layer 1 ACID Ledger Confirmed: Player atomically transferred %d base units (%s) to %s (remaining balance: %d base units)%s. Narrate this settled payment and the NPC's natural reaction.",
+				res.AmountBaseUnits, res.CurrencyID, detail.ToOwnerID, res.FromBalanceAfter, emotionSuffix,
+			),
+		}
 
 	case AssetOpGiveItem, AssetOpDropItem, AssetOpPickUpItem:
+		locID := ""
+		locName := rc.Scene.Location
+		if resolvedLoc != nil {
+			locID = resolvedLoc.ID
+			locName = resolvedLoc.Name
+		}
+		if detail.Op == AssetOpDropItem && locID != "" {
+			detail.ToOwnerID = locID
+		}
+		if detail.Op == AssetOpPickUpItem && locID != "" {
+			detail.FromOwnerID = locID
+		}
+
 		res, txErr := eco.TransferItemACID(ctx, repository.ItemTransferRequest{
 			WorldID:             worldID,
 			FromOwnerType:       detail.FromOwnerType,
@@ -670,53 +783,100 @@ func settleAssetActionWithLayer1(
 			Quantity:            detail.Quantity,
 			PlacementState:      detail.PlacementState,
 			PlacementNote:       detail.PlacementNote,
+			LocationID:          locID,
+			LocationName:        locName,
+			CausalCharacterID:   speaker.ID,
 			StarTimestamp:       starTs,
 			AuthorizationSource: detail.AuthorizationSource,
 		})
 		if txErr != nil {
+			var causErr *repository.ItemCausalityError
+			if errors.As(txErr, &causErr) {
+				return assetSettlementResult{
+					Deflected:             true,
+					CausalityIntervention: true,
+					FactNote: fmt.Sprintf(
+						"Layer 1 Causality Intervention (STRICT WORLD RULE BLOCK): Just as the player attempts to claim or alter %q at %s, an established future timeline event (%s) intervenes—for example, a nimble street thief darts out and snatches it away into the shadows before the player's fingers close on it. Narrate this unstoppable in-world event with ZERO system/technical terms.",
+						causErr.ItemName, fallbackStr(locName, "this place"), causErr.ConflictStatus,
+					),
+				}
+			}
 			var itemErr *repository.InsufficientItemError
 			if errors.As(txErr, &itemErr) {
-				return false, true, false, fmt.Sprintf(
-					"Layer 1 ACID Check Failed (Missing/Insufficient Item): Player does not possess %d x %q (available: %d). Do NOT fabricate the item; generate an immersive failure narration (empty satchel / cannot find item) and let NPCs react naturally.%s",
-					itemErr.Required, itemErr.ItemQuery, itemErr.Available, emotionSuffix,
-				)
+				return assetSettlementResult{
+					Failed: true,
+					FactNote: fmt.Sprintf(
+						"Layer 1 ACID Check Failed (Missing/Insufficient Item): Player does not possess %d x %q (available: %d). Do NOT fabricate the item; generate an immersive failure narration (empty satchel / cannot find item) and let NPCs react naturally.%s",
+						itemErr.Required, itemErr.ItemQuery, itemErr.Available, emotionSuffix,
+					),
+				}
 			}
-			return false, true, false,
-				"Item transfer could not be completed; narrate the failed attempt naturally without system error jargon."
+			return assetSettlementResult{
+				Failed:   true,
+				FactNote: "Item transfer could not be completed; narrate the failed attempt naturally without system error jargon.",
+			}
 		}
-		return true, false, false, fmt.Sprintf(
-			"Layer 1 ACID Ledger Confirmed: %d x %s transferred from %s:%s to %s:%s%s. Narrate the physical handover/placement and natural NPC reaction.",
-			res.Quantity, res.Item.CanonicalName, detail.FromOwnerType, detail.FromOwnerID, detail.ToOwnerType, detail.ToOwnerID, emotionSuffix,
-		)
+
+		out := assetSettlementResult{
+			Settled: true,
+			FactNote: fmt.Sprintf(
+				"Layer 1 ACID Ledger Confirmed: %d x %s transferred from %s:%s to %s:%s%s. Narrate the physical handover/placement and natural NPC reaction.",
+				res.Quantity, res.Item.CanonicalName, detail.FromOwnerType, detail.FromOwnerID, detail.ToOwnerType, detail.ToOwnerID, emotionSuffix,
+			),
+		}
+		if detail.Op == AssetOpDropItem && resolvedLoc != nil {
+			var spawned []domain.NPC
+			rcCopy := rc
+			stolen, _, thiefNote := MaybeTriggerImmediateDangerousDropTheft(
+				ctx, eco, timelineRepo, roomNPCRepo, memRepo, &rcCopy, resolvedLoc, res.Item, starTs, &pack,
+				func(n domain.NPC) { spawned = append(spawned, n) },
+			)
+			if stolen {
+				out.SpawnedNPCs = spawned
+				if thiefNote != "" {
+					out.FactNote = out.FactNote + "\n" + thiefNote
+				}
+			}
+		}
+		return out
 
 	case AssetOpUseItem:
 		res, txErr := eco.ConsumeOrUseItemACID(ctx, repository.ItemUseRequest{
-			WorldID:       worldID,
-			OwnerType:     domain.OwnerTypeCharacter,
-			OwnerID:       speaker.ID,
-			TemplateCode:  detail.TemplateCode,
-			ItemQuery:     detail.ItemQuery,
-			Quantity:      detail.Quantity,
-			Consume:       detail.IsConsume,
-			TargetStatus:  detail.TargetStatus,
-			StarTimestamp: starTs,
+			WorldID:           worldID,
+			OwnerType:         domain.OwnerTypeCharacter,
+			OwnerID:           speaker.ID,
+			TemplateCode:      detail.TemplateCode,
+			ItemQuery:         detail.ItemQuery,
+			Quantity:          detail.Quantity,
+			Consume:           detail.IsConsume,
+			TargetStatus:      detail.TargetStatus,
+			CausalCharacterID: speaker.ID,
+			StarTimestamp:     starTs,
 		})
 		if txErr != nil {
 			var itemErr *repository.InsufficientItemError
 			if errors.As(txErr, &itemErr) {
-				return false, true, false, fmt.Sprintf(
-					"Layer 1 ACID Check Failed (Missing Item to Use): Player does not possess %q. Do NOT invent the item; narrate reaching into an empty pouch instead.%s",
-					itemErr.ItemQuery, emotionSuffix,
-				)
+				return assetSettlementResult{
+					Failed: true,
+					FactNote: fmt.Sprintf(
+						"Layer 1 ACID Check Failed (Missing Item to Use): Player does not possess %q. Do NOT invent the item; narrate reaching into an empty pouch instead.%s",
+						itemErr.ItemQuery, emotionSuffix,
+					),
+				}
 			}
-			return false, true, false,
-				"Item usage could not be completed; narrate naturally without system error jargon."
+			return assetSettlementResult{
+				Failed:   true,
+				FactNote: "Item usage could not be completed; narrate naturally without system error jargon.",
+			}
 		}
-		return true, false, false, fmt.Sprintf(
-			"Layer 1 ACID Ledger Confirmed: Used %s (consumed=%v, remaining=%d, status=%s)%s. Narrate the action naturally.",
-			res.Item.CanonicalName, res.Consumed, res.RemainingQuantity, res.Item.ItemStatus, emotionSuffix,
-		)
+		return assetSettlementResult{
+			Settled: true,
+			FactNote: fmt.Sprintf(
+				"Layer 1 ACID Ledger Confirmed: Used %s (consumed=%v, remaining=%d, status=%s)%s. Narrate the action naturally.",
+				res.Item.CanonicalName, res.Consumed, res.RemainingQuantity, res.Item.ItemStatus, emotionSuffix,
+			),
+		}
 	}
 
-	return false, false, false, ""
+	return assetSettlementResult{}
 }

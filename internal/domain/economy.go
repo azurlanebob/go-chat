@@ -12,13 +12,69 @@ const (
 )
 
 const (
-	ItemStatusIntact    = "intact"
-	ItemStatusEquipped  = "equipped"
-	ItemStatusDamaged   = "damaged"
-	ItemStatusRusty     = "rusty"
-	ItemStatusBroken    = "broken"
-	ItemStatusDestroyed = "destroyed"
+	ItemStatusIntact      = "intact"
+	ItemStatusEquipped    = "equipped"
+	ItemStatusWeathered   = "weathered"
+	ItemStatusDamaged     = "damaged"
+	ItemStatusRusty       = "rusty"
+	ItemStatusMaintained  = "maintained"
+	ItemStatusSafekeeping = "safekeeping"
+	ItemStatusBroken      = "broken"
+	ItemStatusDestroyed   = "destroyed"
+	ItemStatusMelted      = "melted"
 )
+
+const (
+	ItemEventAcquired    = "acquired"
+	ItemEventTransferred = "transferred"
+	ItemEventUsed        = "used"
+	ItemEventConsumed    = "consumed"
+	ItemEventSplitOut    = "split_out"
+	ItemEventDropped     = "dropped"
+	ItemEventPlaced      = "placed"
+	ItemEventPickedUp    = "picked_up"
+	ItemEventWeathered   = "weathered"
+	ItemEventRusty       = "rusty"
+	ItemEventSafekeeping = "safekeeping"
+	ItemEventStolen      = "stolen"
+	ItemEventMaintained  = "maintained"
+	ItemEventMelted      = "melted"
+	ItemEventDestroyed   = "destroyed"
+)
+
+// EffectiveItemValue returns the estimated copper value of an inventory item for theft/risk checks.
+func EffectiveItemValue(item InventoryItem) int64 {
+	val := item.BaseValue
+	if item.InstanceStats != nil {
+		if raw, ok := item.InstanceStats["face_value_copper"]; ok {
+			switch v := raw.(type) {
+			case float64:
+				if int64(v) > val {
+					val = int64(v)
+				}
+			case int64:
+				if v > val {
+					val = v
+				}
+			case int:
+				if int64(v) > val {
+					val = int64(v)
+				}
+			}
+		}
+	}
+	if item.TemplateCode == "gold_bar" && val < 1000000 {
+		val = 1000000
+	}
+	if val <= 0 && item.RarityTier >= 2 {
+		val = int64(item.RarityTier) * 500
+	}
+	qty := int64(item.Quantity)
+	if qty <= 0 {
+		qty = 1
+	}
+	return val * qty
+}
 
 const (
 	PlacementOnGround  = "on_ground"

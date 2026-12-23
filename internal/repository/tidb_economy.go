@@ -298,6 +298,191 @@ func scanInventoryRow(scanner interface{ Scan(dest ...any) error }) (domain.Inve
 	return item, nil
 }
 
+func (r *TiDBMessageRepository) GetInventoryItemByID(ctx context.Context, worldID, inventoryID string) (*domain.InventoryItem, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	row := r.db.QueryRowContext(ctx, `
+		SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
+		       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
+		       COALESCE(i.original_name, ''), COALESCE(i.source_locale, 'en'),
+		       i.translations, t.translations, i.category, COALESCE(t.rarity_tier, 1),
+		       COALESCE(t.is_stackable, 0), i.quantity, i.item_status, i.instance_stats, t.base_stats,
+		       COALESCE(t.base_value, 0), i.acquired_star_timestamp, i.updated_star_timestamp,
+		       i.is_trackable, i.condition_score, COALESCE(i.placement_state, ''), COALESCE(i.placement_note, ''),
+		       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
+		FROM inventories i
+		LEFT JOIN item_templates t ON t.id = i.template_id
+		WHERE i.world_id = ? AND i.id = ?
+		LIMIT 1
+	`, worldID, inventoryID)
+	item, err := scanInventoryRow(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (r *TiDBMessageRepository) ListLocationLazyFateCandidates(ctx context.Context, worldID, locationID, locationName string) ([]domain.InventoryItem, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	locName := fallbackStrRepo(locationName, locationID)
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
+		       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
+		       COALESCE(i.original_name, ''), COALESCE(i.source_locale, 'en'),
+		       i.translations, t.translations, i.category, COALESCE(t.rarity_tier, 1),
+		       COALESCE(t.is_stackable, 0), i.quantity, i.item_status, i.instance_stats, t.base_stats,
+		       COALESCE(t.base_value, 0), i.acquired_star_timestamp, i.updated_star_timestamp,
+		       i.is_trackable, i.condition_score, COALESCE(i.placement_state, ''), COALESCE(i.placement_note, ''),
+		       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
+		FROM inventories i
+		LEFT JOIN item_templates t ON t.id = i.template_id
+		WHERE i.world_id = ? AND i.terminated_star_timestamp IS NULL AND i.quantity > 0
+		  AND (
+		    (i.owner_type = ? AND (i.owner_id = ? OR i.owner_id = ?))
+		    OR (i.is_trackable = 1 AND i.owner_type = ? AND i.item_status = ?)
+		  )
+		ORDER BY i.acquired_star_timestamp ASC, i.id ASC
+	`, worldID, domain.OwnerTypeLocation, locationID, locName, domain.OwnerTypeNPC, domain.ItemEventStolen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.InventoryItem
+	for rows.Next() {
+		item, scanErr := scanInventoryRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if item.OwnerType == domain.OwnerTypeLocation {
+			out = append(out, item)
+			continue
+		}
+		// Match stolen NPC item only if stolen at this location or thief lives here
+		states, stErr := r.ListItemEntityStates(ctx, worldID, item.ID, 0)
+		if stErr == nil {
+			matchedLoc := false
+			for _, st := range states {
+				if st.Status == domain.ItemEventStolen {
+					locID := payloadString(st.StatePayload, "location_id")
+					locNm := payloadString(st.StatePayload, "location_name")
+					if isLocationMatch(locID, locationID, locName, locName) || isLocationMatch(locNm, locationID, locName, locName) {
+						matchedLoc = true
+						break
+					}
+				}
+			}
+			if matchedLoc {
+				out = append(out, item)
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) ListItemEntityStates(ctx context.Context, worldID, inventoryID string, maxStarTs int64) ([]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if maxStarTs > 0 {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ? AND entity_id = ? AND effective_star_timestamp <= ?
+			ORDER BY effective_star_timestamp ASC, id ASC
+		`, worldID, domain.EntityTypeItem, inventoryID, maxStarTs)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ? AND entity_id = ?
+			ORDER BY effective_star_timestamp ASC, id ASC
+		`, worldID, domain.EntityTypeItem, inventoryID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.WorldEntityState
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func insertEntityStateTx(ctx context.Context, tx *sql.Tx, st domain.WorldEntityState) error {
+	if st.ID == "" {
+		st.ID = domain.NewULID()
+	}
+	if st.WorldID == "" {
+		st.WorldID = domain.DefaultWorldID
+	}
+	payloadJSON, _ := json.Marshal(st.StatePayload)
+	sumTransJSON, _ := json.Marshal(st.SummaryTranslations)
+	stJSON, _ := json.Marshal(st.EffectiveStarTime)
+	now := time.Now().UTC()
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO world_entity_states (
+			id, world_id, entity_type, entity_id, status, prerequisite_status,
+			state_payload, summary_en, summary_original, summary_translations,
+			source_locale, is_major_event, effective_star_time, effective_star_timestamp,
+			causal_character_id, source_message_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, st.ID, st.WorldID, st.EntityType, st.EntityID, st.Status, nullableStr(st.PrerequisiteStatus),
+		nullableBytes(payloadJSON), nullableStr(strings.TrimSpace(st.SummaryEN)),
+		nullableStr(strings.TrimSpace(st.SummaryOriginal)), nullableBytes(sumTransJSON),
+		fallbackStrRepo(st.SourceLocale, domain.DefaultLocale), st.IsMajorEvent, nullableBytes(stJSON),
+		st.EffectiveStarTimestamp, nullableStr(st.CausalCharacterID), nullableStr(st.SourceMessageID), now)
+	return err
+}
+
+func listItemStatesForUpdateTx(ctx context.Context, tx *sql.Tx, worldID, inventoryID string) ([]domain.WorldEntityState, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+		       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+		       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+		       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+		FROM world_entity_states
+		WHERE world_id = ? AND entity_type = ? AND entity_id = ?
+		ORDER BY effective_star_timestamp ASC, id ASC
+		FOR UPDATE
+	`, worldID, domain.EntityTypeItem, inventoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.WorldEntityState
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
 func (r *TiDBMessageRepository) UpsertInventoryItem(ctx context.Context, item domain.InventoryItem) error {
 	if item.WorldID == "" {
 		item.WorldID = domain.DefaultWorldID
@@ -317,7 +502,14 @@ func (r *TiDBMessageRepository) UpsertInventoryItem(ctx context.Context, item do
 		instJSON = []byte("{}")
 	}
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(ctx, `
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO inventories (
 			id, world_id, owner_type, owner_id, template_id, custom_name, original_name, source_locale,
 			translations, category, quantity, item_status, instance_stats, acquired_star_timestamp, updated_star_timestamp,
@@ -333,14 +525,49 @@ func (r *TiDBMessageRepository) UpsertInventoryItem(ctx context.Context, item do
 			placement_state = VALUES(placement_state),
 			placement_note = VALUES(placement_note),
 			dropped_at_star_timestamp = VALUES(dropped_at_star_timestamp),
+			last_evaluated_star_timestamp = VALUES(last_evaluated_star_timestamp),
 			updated_at = VALUES(updated_at)
 	`, item.ID, item.WorldID, item.OwnerType, item.OwnerID, nullableStr(item.TemplateID),
 		nullableStr(item.CanonicalName), nullableStr(item.OriginalName), fallbackStrRepo(item.SourceLocale, domain.DefaultLocale),
 		nullableBytes(trJSON), fallbackStrRepo(item.Category, "narrative"), item.Quantity, item.ItemStatus, instJSON,
 		item.AcquiredStarTimestamp, item.UpdatedStarTimestamp, item.IsTrackable, item.ConditionScore,
 		nullableStr(item.PlacementState), nullableStr(item.PlacementNote),
-		item.DroppedAtStarTimestamp, item.LastEvaluatedStarTimestamp, item.TerminatedStarTimestamp, now, now)
-	return err
+		item.DroppedAtStarTimestamp, item.LastEvaluatedStarTimestamp, item.TerminatedStarTimestamp, now, now); err != nil {
+		return err
+	}
+
+	if item.IsTrackable {
+		var existingCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM world_entity_states WHERE world_id = ? AND entity_type = ? AND entity_id = ?
+		`, item.WorldID, domain.EntityTypeItem, item.ID).Scan(&existingCount); err != nil {
+			return err
+		}
+		if existingCount == 0 {
+			if err := insertEntityStateTx(ctx, tx, buildItemAcquisitionTimelineEntry(item, "", 0, "", "")); err != nil {
+				return err
+			}
+			if item.OwnerType == domain.OwnerTypeLocation {
+				ts := item.AcquiredStarTimestamp
+				if item.DroppedAtStarTimestamp != nil {
+					ts = *item.DroppedAtStarTimestamp
+				}
+				if err := insertEntityStateTx(ctx, tx, buildItemTransferTimelineEntry(item, ItemTransferRequest{
+					WorldID:        item.WorldID,
+					ToOwnerType:    domain.OwnerTypeLocation,
+					ToOwnerID:      item.OwnerID,
+					LocationID:     item.OwnerID,
+					PlacementState: item.PlacementState,
+					PlacementNote:  item.PlacementNote,
+					StarTimestamp:  ts,
+				}, item.Quantity, domain.EntityStatusIntact)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return tx.Commit()
 }
 
 func (r *TiDBMessageRepository) TransferCurrencyACID(ctx context.Context, req CurrencyTransferRequest) (*CurrencyTransferResult, error) {
@@ -490,6 +717,7 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	locAlt := fallbackStrRepo(req.LocationName, req.FromOwnerID)
 	rows, err := tx.QueryContext(ctx, `
 		SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
 		       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
@@ -501,11 +729,11 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 		       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
 		FROM inventories i
 		LEFT JOIN item_templates t ON t.id = i.template_id
-		WHERE i.world_id = ? AND i.owner_type = ? AND i.owner_id = ?
+		WHERE i.world_id = ? AND i.owner_type = ? AND (i.owner_id = ? OR (? = 'location' AND i.owner_id = ?))
 		  AND i.terminated_star_timestamp IS NULL AND i.quantity > 0
 		ORDER BY i.id ASC
 		FOR UPDATE
-	`, req.WorldID, req.FromOwnerType, req.FromOwnerID)
+	`, req.WorldID, req.FromOwnerType, req.FromOwnerID, req.FromOwnerType, locAlt)
 	if err != nil {
 		return nil, err
 	}
@@ -526,6 +754,44 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 		return nil, err
 	}
 
+	// Cross-timeline check: if picking up from a location at StarTimestamp T, inspect trackable items
+	// that moved/terminated after T to surface ItemCausalityError instead of missing-item narration.
+	if matched == nil && req.FromOwnerType == domain.OwnerTypeLocation && req.StarTimestamp > 0 {
+		candRows, cErr := tx.QueryContext(ctx, `
+			SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
+			       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
+			       COALESCE(i.original_name, ''), COALESCE(i.source_locale, 'en'),
+			       i.translations, t.translations, i.category, COALESCE(t.rarity_tier, 1),
+			       COALESCE(t.is_stackable, 0), i.quantity, i.item_status, i.instance_stats, t.base_stats,
+			       COALESCE(t.base_value, 0), i.acquired_star_timestamp, i.updated_star_timestamp,
+			       i.is_trackable, i.condition_score, COALESCE(i.placement_state, ''), COALESCE(i.placement_note, ''),
+			       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
+			FROM inventories i
+			LEFT JOIN item_templates t ON t.id = i.template_id
+			WHERE i.world_id = ? AND i.is_trackable = 1
+			ORDER BY i.id ASC
+		`, req.WorldID)
+		if cErr == nil {
+			var candidates []domain.InventoryItem
+			for candRows.Next() {
+				if it, sErr := scanInventoryRow(candRows); sErr == nil && inventoryMatchesQuery(it, req.InventoryID, req.TemplateCode, req.ItemQuery) {
+					candidates = append(candidates, it)
+				}
+			}
+			_ = candRows.Close()
+			for _, cand := range candidates {
+				states, sErr := listItemStatesForUpdateTx(ctx, tx, req.WorldID, cand.ID)
+				if sErr == nil {
+					if _, vis := resolveLocationObjectAtFromTimeline(cand, states, req.FromOwnerID, req.LocationName, req.LocationName, req.StarTimestamp); vis {
+						if causErr := checkItemFutureCausality(states, cand, domain.ItemEventPickedUp, req.StarTimestamp); causErr != nil {
+							return nil, causErr
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if matched == nil {
 		return nil, &InsufficientItemError{ItemQuery: fallbackItemLabel(req.ItemQuery, req.TemplateCode), Required: qty, Available: 0}
 	}
@@ -533,13 +799,40 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 		return nil, &InsufficientItemError{ItemQuery: fallbackItemLabel(req.ItemQuery, req.TemplateCode), Required: qty, Available: matched.Quantity}
 	}
 
+	var existingStates []domain.WorldEntityState
+	pastStatus := domain.EntityStatusIntact
+	if matched.IsTrackable {
+		existingStates, err = listItemStatesForUpdateTx(ctx, tx, req.WorldID, matched.ID)
+		if err != nil {
+			return nil, err
+		}
+		targetEventStatus := strings.TrimSpace(req.EventStatus)
+		if targetEventStatus == "" {
+			if req.ToOwnerType == domain.OwnerTypeLocation {
+				targetEventStatus = domain.ItemEventDropped
+			} else if req.FromOwnerType == domain.OwnerTypeLocation && req.ToOwnerType == domain.OwnerTypeCharacter {
+				targetEventStatus = domain.ItemEventPickedUp
+			} else {
+				targetEventStatus = domain.ItemEventTransferred
+			}
+		}
+		if causErr := checkItemFutureCausality(existingStates, *matched, targetEventStatus, req.StarTimestamp); causErr != nil {
+			return nil, causErr
+		}
+		if len(existingStates) > 0 {
+			pastStatus = existingStates[len(existingStates)-1].Status
+		}
+	}
+
 	now := time.Now().UTC()
 	var resultItem domain.InventoryItem
 
 	if matched.IsStackable && matched.Quantity > qty {
+		matched.Quantity -= qty
+		matched.UpdatedStarTimestamp = req.StarTimestamp
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE inventories SET quantity = quantity - ?, updated_star_timestamp = ?, updated_at = ? WHERE id = ?
-		`, qty, req.StarTimestamp, now, matched.ID); err != nil {
+			UPDATE inventories SET quantity = ?, updated_star_timestamp = ?, updated_at = ? WHERE id = ?
+		`, matched.Quantity, req.StarTimestamp, now, matched.ID); err != nil {
 			return nil, err
 		}
 		newItem := *matched
@@ -559,14 +852,29 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 			INSERT INTO inventories (
 				id, world_id, owner_type, owner_id, template_id, custom_name, original_name, source_locale,
 				translations, category, quantity, item_status, instance_stats, acquired_star_timestamp, updated_star_timestamp,
-				is_trackable, condition_score, placement_state, placement_note, dropped_at_star_timestamp, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				is_trackable, condition_score, placement_state, placement_note, dropped_at_star_timestamp,
+				last_evaluated_star_timestamp, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, newItem.ID, newItem.WorldID, newItem.OwnerType, newItem.OwnerID, nullableStr(newItem.TemplateID),
 			nullableStr(newItem.CanonicalName), nullableStr(newItem.OriginalName), fallbackStrRepo(newItem.SourceLocale, domain.DefaultLocale),
 			nullableBytes(trJSON), fallbackStrRepo(newItem.Category, "narrative"), newItem.Quantity, newItem.ItemStatus, instJSON,
 			newItem.AcquiredStarTimestamp, newItem.UpdatedStarTimestamp, newItem.IsTrackable, newItem.ConditionScore,
-			nullableStr(newItem.PlacementState), nullableStr(newItem.PlacementNote), newItem.DroppedAtStarTimestamp, now, now); err != nil {
+			nullableStr(newItem.PlacementState), nullableStr(newItem.PlacementNote), newItem.DroppedAtStarTimestamp,
+			newItem.LastEvaluatedStarTimestamp, now, now); err != nil {
 			return nil, err
+		}
+		if newItem.IsTrackable {
+			if err := insertEntityStateTx(ctx, tx, buildItemSplitOutTimelineEntry(*matched, newItem, req, qty, pastStatus)); err != nil {
+				return nil, err
+			}
+			if err := insertEntityStateTx(ctx, tx, buildItemAcquisitionTimelineEntry(newItem, matched.ID, qty, req.FromOwnerType, req.FromOwnerID)); err != nil {
+				return nil, err
+			}
+			if req.ToOwnerType == domain.OwnerTypeLocation {
+				if err := insertEntityStateTx(ctx, tx, buildItemTransferTimelineEntry(newItem, req, qty, domain.ItemEventAcquired)); err != nil {
+					return nil, err
+				}
+			}
 		}
 		resultItem = newItem
 	} else {
@@ -577,11 +885,18 @@ func (r *TiDBMessageRepository) TransferItemACID(ctx context.Context, req ItemTr
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE inventories
 			SET owner_type = ?, owner_id = ?, item_status = ?, updated_star_timestamp = ?,
-			    placement_state = ?, placement_note = ?, dropped_at_star_timestamp = ?, updated_at = ?
+			    placement_state = ?, placement_note = ?, dropped_at_star_timestamp = ?,
+			    last_evaluated_star_timestamp = ?, updated_at = ?
 			WHERE id = ?
 		`, matched.OwnerType, matched.OwnerID, matched.ItemStatus, matched.UpdatedStarTimestamp,
-			nullableStr(matched.PlacementState), nullableStr(matched.PlacementNote), matched.DroppedAtStarTimestamp, now, matched.ID); err != nil {
+			nullableStr(matched.PlacementState), nullableStr(matched.PlacementNote), matched.DroppedAtStarTimestamp,
+			matched.LastEvaluatedStarTimestamp, now, matched.ID); err != nil {
 			return nil, err
+		}
+		if matched.IsTrackable {
+			if err := insertEntityStateTx(ctx, tx, buildItemTransferTimelineEntry(*matched, req, qty, pastStatus)); err != nil {
+				return nil, err
+			}
 		}
 		resultItem = *matched
 	}
@@ -658,10 +973,19 @@ func (r *TiDBMessageRepository) ConsumeOrUseItemACID(ctx context.Context, req It
 	if consumed {
 		matched.Quantity -= qty
 		matched.UpdatedStarTimestamp = req.StarTimestamp
+		if matched.Quantity <= 0 {
+			ts := req.StarTimestamp
+			matched.TerminatedStarTimestamp = &ts
+		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE inventories SET quantity = ?, updated_star_timestamp = ?, updated_at = ? WHERE id = ?
-		`, matched.Quantity, req.StarTimestamp, now, matched.ID); err != nil {
+			UPDATE inventories SET quantity = ?, updated_star_timestamp = ?, terminated_star_timestamp = ?, updated_at = ? WHERE id = ?
+		`, matched.Quantity, req.StarTimestamp, matched.TerminatedStarTimestamp, now, matched.ID); err != nil {
 			return nil, err
+		}
+		if matched.IsTrackable {
+			if err := insertEntityStateTx(ctx, tx, buildItemUseTimelineEntry(*matched, req, true, qty)); err != nil {
+				return nil, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
@@ -678,10 +1002,156 @@ func (r *TiDBMessageRepository) ConsumeOrUseItemACID(ctx context.Context, req It
 	`, matched.ItemStatus, req.StarTimestamp, now, matched.ID); err != nil {
 		return nil, err
 	}
+	if matched.IsTrackable {
+		if err := insertEntityStateTx(ctx, tx, buildItemUseTimelineEntry(*matched, req, false, qty)); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &ItemUseResult{Item: *matched, Consumed: false, RemainingQuantity: matched.Quantity}, nil
+}
+
+func (r *TiDBMessageRepository) ApplyItemFateUpdateACID(ctx context.Context, req ItemFateUpdateRequest) (*ItemFateUpdateResult, error) {
+	if req.WorldID == "" {
+		req.WorldID = domain.DefaultWorldID
+	}
+	if req.InventoryID == "" {
+		return nil, ErrInvalidAssetTransfer
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+		SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
+		       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
+		       COALESCE(i.original_name, ''), COALESCE(i.source_locale, 'en'),
+		       i.translations, t.translations, i.category, COALESCE(t.rarity_tier, 1),
+		       COALESCE(t.is_stackable, 0), i.quantity, i.item_status, i.instance_stats, t.base_stats,
+		       COALESCE(t.base_value, 0), i.acquired_star_timestamp, i.updated_star_timestamp,
+		       i.is_trackable, i.condition_score, COALESCE(i.placement_state, ''), COALESCE(i.placement_note, ''),
+		       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
+		FROM inventories i
+		LEFT JOIN item_templates t ON t.id = i.template_id
+		WHERE i.world_id = ? AND i.id = ?
+		FOR UPDATE
+	`, req.WorldID, req.InventoryID)
+	item, err := scanInventoryRow(row)
+	if err == sql.ErrNoRows {
+		return &ItemFateUpdateResult{Applied: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if item.TerminatedStarTimestamp != nil {
+		return &ItemFateUpdateResult{Applied: false, Item: item}, nil
+	}
+	if item.LastEvaluatedStarTimestamp != nil && req.EvaluatedStarTimestamp > 0 && *item.LastEvaluatedStarTimestamp >= req.EvaluatedStarTimestamp {
+		return &ItemFateUpdateResult{Applied: false, Item: item}, nil
+	}
+
+	if item.IsTrackable && !req.SkipEntityTimelineWrite && req.EventStatus != "" {
+		existingStates, sErr := listItemStatesForUpdateTx(ctx, tx, req.WorldID, item.ID)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if cErr := checkItemFutureCausality(existingStates, item, req.EventStatus, req.EvaluatedStarTimestamp); cErr != nil {
+			return nil, cErr
+		}
+	}
+
+	if req.NewOwnerType != "" && req.NewOwnerID != "" {
+		item.OwnerType = req.NewOwnerType
+		item.OwnerID = req.NewOwnerID
+	}
+	if req.NewItemStatus != "" {
+		item.ItemStatus = req.NewItemStatus
+	}
+	if req.NewConditionScore > 0 {
+		item.ConditionScore = req.NewConditionScore
+	}
+	if req.ClearPlacement {
+		item.PlacementState = ""
+		item.PlacementNote = ""
+		item.DroppedAtStarTimestamp = nil
+	} else {
+		if req.NewPlacementState != "" {
+			item.PlacementState = req.NewPlacementState
+		}
+		if req.NewPlacementNote != "" {
+			item.PlacementNote = req.NewPlacementNote
+		}
+	}
+	if req.EvaluatedStarTimestamp > 0 {
+		evTs := req.EvaluatedStarTimestamp
+		item.LastEvaluatedStarTimestamp = &evTs
+		item.UpdatedStarTimestamp = evTs
+	}
+	if req.Terminate {
+		termTs := req.TerminatedStarTimestamp
+		if termTs <= 0 {
+			termTs = req.EvaluatedStarTimestamp
+		}
+		item.TerminatedStarTimestamp = &termTs
+		if !item.IsTrackable {
+			item.Quantity = 0
+		}
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE inventories
+		SET owner_type = ?, owner_id = ?, quantity = ?, item_status = ?, condition_score = ?,
+		    placement_state = ?, placement_note = ?, dropped_at_star_timestamp = ?,
+		    last_evaluated_star_timestamp = ?, terminated_star_timestamp = ?,
+		    updated_star_timestamp = ?, updated_at = ?
+		WHERE id = ?
+	`, item.OwnerType, item.OwnerID, item.Quantity, item.ItemStatus, item.ConditionScore,
+		nullableStr(item.PlacementState), nullableStr(item.PlacementNote), item.DroppedAtStarTimestamp,
+		item.LastEvaluatedStarTimestamp, item.TerminatedStarTimestamp,
+		item.UpdatedStarTimestamp, now, item.ID); err != nil {
+		return nil, err
+	}
+
+	var appended *domain.WorldEntityState
+	if item.IsTrackable && !req.SkipEntityTimelineWrite && req.EventStatus != "" {
+		st := domain.WorldEntityState{
+			ID:                     domain.NewULID(),
+			WorldID:                req.WorldID,
+			EntityType:             domain.EntityTypeItem,
+			EntityID:               item.ID,
+			Status:                 req.EventStatus,
+			PrerequisiteStatus:     req.PrerequisiteStatus,
+			StatePayload:           req.StatePayload,
+			SummaryEN:              strings.TrimSpace(req.SummaryEN),
+			SummaryOriginal:        strings.TrimSpace(req.SummaryOriginal),
+			SummaryTranslations:    req.SummaryTranslations,
+			SourceLocale:           fallbackStrRepo(req.SourceLocale, domain.DefaultLocale),
+			EffectiveStarTime:      resolveStarTimePtr(req.EvaluatedStarTimestamp),
+			EffectiveStarTimestamp: req.EvaluatedStarTimestamp,
+			CausalCharacterID:      req.CausalCharacterID,
+			SourceMessageID:        req.SourceMessageID,
+			CreatedAt:              now.Format(time.RFC3339),
+		}
+		if err := insertEntityStateTx(ctx, tx, st); err != nil {
+			return nil, err
+		}
+		appended = &st
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &ItemFateUpdateResult{
+		Applied: true,
+		Item:    item,
+		State:   appended,
+	}, nil
 }
 
 // StarTimeFromTimestamp is re-exported cleanly via domain package helper if needed.

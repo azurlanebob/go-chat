@@ -187,47 +187,21 @@ func (r *MemoryMessageRepository) ListLocationObjectsAt(_ context.Context, world
 	defer r.mu.RUnlock()
 
 	locName := ""
+	locCanonical := ""
 	if loc, ok := r.locations[worldID+"|"+locationID]; ok {
 		locName = loc.Name
+		locCanonical = loc.CanonicalName
 	}
 
 	var out []domain.VisibleLocationObject
 	for _, inv := range r.inventories {
-		if inv.WorldID != worldID || inv.OwnerType != domain.OwnerTypeLocation || inv.Quantity <= 0 {
+		if inv.WorldID != worldID {
 			continue
 		}
-		if inv.OwnerID != locationID && (locName == "" || inv.OwnerID != locName) {
-			continue
+		states := r.listItemStatesLocked(worldID, inv.ID)
+		if obj, ok := resolveLocationObjectAtFromTimeline(inv, states, locationID, locName, locCanonical, asOfStarTs); ok {
+			out = append(out, obj)
 		}
-		if inv.TerminatedStarTimestamp != nil && *inv.TerminatedStarTimestamp > 0 {
-			continue
-		}
-		if strings.EqualFold(inv.PlacementState, domain.PlacementHidden) {
-			continue
-		}
-		var effTs int64
-		if inv.DroppedAtStarTimestamp != nil {
-			effTs = *inv.DroppedAtStarTimestamp
-		}
-		if effTs == 0 {
-			effTs = inv.AcquiredStarTimestamp
-		}
-		if asOfStarTs > 0 && effTs > asOfStarTs {
-			continue
-		}
-		name := inv.CanonicalName
-		if name == "" {
-			name = inv.OriginalName
-		}
-		out = append(out, domain.VisibleLocationObject{
-			ID:                     inv.ID,
-			EntityType:             domain.EntityTypeItem,
-			Name:                   name,
-			Translations:           inv.Translations,
-			Status:                 inv.ItemStatus,
-			PlacementState:         inv.PlacementState,
-			EffectiveStarTimestamp: effTs,
-		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
@@ -237,6 +211,86 @@ func (r *MemoryMessageRepository) ListLocationObjectsAt(_ context.Context, world
 	})
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) GetActiveWeatherAt(_ context.Context, worldID, locationID string, asOfStarTs int64) (*domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	st := r.getEntityStateAtLocked(worldID, domain.EntityTypeLocationWeather, locationID, asOfStarTs)
+	if st == nil {
+		return nil, nil
+	}
+	if asOfStarTs > 0 {
+		endsAt := payloadInt64(st.StatePayload, "ends_at_star_timestamp")
+		if endsAt > 0 && asOfStarTs > endsAt {
+			return nil, nil
+		}
+	}
+	return st, nil
+}
+
+func (r *MemoryMessageRepository) ListWeatherOverlapping(_ context.Context, worldID, locationID string, fromStarTs, toStarTs int64) ([]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.WorldEntityState
+	for _, st := range r.entityStates {
+		if st.WorldID != worldID || st.EntityType != domain.EntityTypeLocationWeather || st.EntityID != locationID {
+			continue
+		}
+		if toStarTs > 0 && st.EffectiveStarTimestamp >= toStarTs {
+			continue
+		}
+		endsAt := payloadInt64(st.StatePayload, "ends_at_star_timestamp")
+		if endsAt <= 0 {
+			dur := payloadInt64(st.StatePayload, "duration_minutes")
+			if dur <= 0 {
+				dur = 180
+			}
+			endsAt = st.EffectiveStarTimestamp + dur
+		}
+		if endsAt > fromStarTs {
+			out = append(out, st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
+			return out[i].EffectiveStarTimestamp < out[j].EffectiveStarTimestamp
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) ListWorldNPCsAtLocation(_ context.Context, worldID, locationID, locationName string) ([]domain.NPC, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []domain.NPC
+	for _, list := range r.roomNPCs {
+		for _, n := range list {
+			if seen[n.ID] {
+				continue
+			}
+			if n.WorldID != "" && n.WorldID != worldID {
+				continue
+			}
+			if isLocationMatch(n.HomeLocation, locationID, locationName, locationName) ||
+				isLocationMatch(n.Location, locationID, locationName, locationName) {
+				seen[n.ID] = true
+				out = append(out, n)
+			}
+		}
 	}
 	return out, nil
 }

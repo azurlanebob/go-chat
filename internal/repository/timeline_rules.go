@@ -9,10 +9,40 @@ import (
 // IsDestructiveStatus reports whether a status represents damage/destruction of an intact entity.
 func IsDestructiveStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case domain.EntityStatusBurning, domain.EntityStatusRuins, domain.EntityStatusDestroyed:
+	case domain.EntityStatusBurning, domain.EntityStatusRuins, domain.EntityStatusDestroyed,
+		domain.ItemEventMelted, domain.EntityStatusDead:
 		return true
 	default:
 		return false
+	}
+}
+
+func isTerminalItemStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case domain.ItemEventMelted, domain.ItemStatusDestroyed, domain.ItemEventConsumed:
+		return true
+	default:
+		return false
+	}
+}
+
+func payloadInt64(payload map[string]any, key string) int64 {
+	if payload == nil {
+		return 0
+	}
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
 	}
 }
 
@@ -26,12 +56,21 @@ func IsValidEntityStateTransition(entityType, current, target string) bool {
 	if tgt == "" {
 		return false
 	}
-	if entityType == domain.EntityTypeNPC && tgt == domain.EntityStatusGoalUpdated {
+	if entityType == domain.EntityTypeLocationWeather {
 		return true
 	}
+	if entityType == domain.EntityTypeNPC {
+		if cur == domain.EntityStatusDead {
+			return false
+		}
+		if tgt == domain.EntityStatusGoalUpdated || tgt == domain.EntityStatusDead || tgt == domain.EntityStatusAlive {
+			return true
+		}
+		return cur != tgt
+	}
 	if entityType == domain.EntityTypeItem || entityType == domain.EntityTypeObject {
-		// Items/objects can move through intact/damaged/repaired/destroyed/dropped/picked_up
-		if cur == domain.EntityStatusDestroyed && tgt != domain.EntityStatusDestroyed {
+		// Once melted/destroyed/consumed, an item timeline is permanently terminated
+		if isTerminalItemStatus(cur) {
 			return false
 		}
 		return true
@@ -74,6 +113,9 @@ func statusesCompatible(actual, required string) bool {
 	if a == domain.EntityStatusIntact && r == domain.EntityStatusRebuilt {
 		return true
 	}
+	if (a == domain.EntityStatusAlive || a == domain.EntityStatusGoalUpdated || a == domain.EntityStatusIntact) && r == domain.EntityStatusAlive {
+		return true
+	}
 	return false
 }
 
@@ -85,10 +127,73 @@ func EvaluateBidirectionalTransition(
 	req EntityStateTransitionRequest,
 ) EntityStateTransitionResult {
 	currentStatus := domain.EntityStatusIntact
+	if req.EntityType == domain.EntityTypeNPC {
+		currentStatus = domain.EntityStatusAlive
+	}
 	if pastState != nil && strings.TrimSpace(pastState.Status) != "" {
 		currentStatus = strings.ToLower(strings.TrimSpace(pastState.Status))
 	}
 	targetStatus := strings.ToLower(strings.TrimSpace(req.TargetStatus))
+
+	// Special handling for location_weather with bounded [effective_star_timestamp, ends_at_star_timestamp]
+	if req.EntityType == domain.EntityTypeLocationWeather {
+		if pastState != nil {
+			endsAt := payloadInt64(pastState.StatePayload, "ends_at_star_timestamp")
+			if endsAt <= 0 {
+				dur := payloadInt64(pastState.StatePayload, "duration_minutes")
+				if dur <= 0 {
+					dur = 180
+				}
+				endsAt = pastState.EffectiveStarTimestamp + dur
+			}
+			if req.EffectiveStarTimestamp <= endsAt {
+				if strings.EqualFold(pastState.Status, targetStatus) {
+					return EntityStateTransitionResult{
+						Approved:         true,
+						NoOp:             true,
+						CurrentStatusAtT: currentStatus,
+					}
+				}
+				return EntityStateTransitionResult{
+					Approved:              false,
+					CausalityIntervention: true,
+					CurrentStatusAtT:      currentStatus,
+					ConflictingState:      pastState,
+				}
+			}
+		}
+		if req.AssertionOnly {
+			return EntityStateTransitionResult{
+				Approved:         true,
+				NoOp:             true,
+				CurrentStatusAtT: currentStatus,
+			}
+		}
+		reqEnd := payloadInt64(req.StatePayload, "ends_at_star_timestamp")
+		if reqEnd <= req.EffectiveStarTimestamp {
+			reqDur := payloadInt64(req.StatePayload, "duration_minutes")
+			if reqDur <= 0 {
+				reqDur = 180
+			}
+			reqEnd = req.EffectiveStarTimestamp + reqDur
+		}
+		for i := range futureStates {
+			fs := futureStates[i]
+			if fs.EffectiveStarTimestamp <= reqEnd && !strings.EqualFold(fs.Status, targetStatus) {
+				conflict := fs
+				return EntityStateTransitionResult{
+					Approved:               false,
+					CausalityIntervention:  true,
+					CurrentStatusAtT:       currentStatus,
+					ConflictingFutureState: &conflict,
+				}
+			}
+		}
+		return EntityStateTransitionResult{
+			Approved:         true,
+			CurrentStatusAtT: currentStatus,
+		}
+	}
 
 	// 1. Assertion-only check (e.g., player claims "the tavern is bustling/intact")
 	if req.AssertionOnly {
@@ -126,15 +231,43 @@ func EvaluateBidirectionalTransition(
 	}
 
 	// 3. Forward check (> T_B): reject if changing state at T_B breaks any future historical prerequisite
-	if req.EntityType != domain.EntityTypeNPC {
+	if req.EntityType == domain.EntityTypeNPC {
+		if targetStatus == domain.EntityStatusDead && len(futureStates) > 0 {
+			// Any future witness/goal/death at > T_B proves NPC was alive after T_B
+			conflict := futureStates[0]
+			return EntityStateTransitionResult{
+				Approved:               false,
+				CausalityIntervention:  true,
+				CurrentStatusAtT:       currentStatus,
+				ConflictingFutureState: &conflict,
+			}
+		}
+		return EntityStateTransitionResult{
+			Approved:         true,
+			CurrentStatusAtT: currentStatus,
+		}
+	}
+
+	if req.EntityType == domain.EntityTypeItem {
+		// Any future item event (stolen, melted, transferred, picked_up, safekeeping, maintained, etc.)
+		// depends on the item not being prematurely removed/destroyed at an earlier time.
+		removesOrDestroys := isTerminalItemStatus(targetStatus) ||
+			targetStatus == domain.ItemEventPickedUp ||
+			targetStatus == domain.ItemEventTransferred ||
+			targetStatus == domain.ItemEventStolen
+		if removesOrDestroys && len(futureStates) > 0 {
+			conflict := futureStates[0]
+			return EntityStateTransitionResult{
+				Approved:               false,
+				CausalityIntervention:  true,
+				CurrentStatusAtT:       currentStatus,
+				ConflictingFutureState: &conflict,
+			}
+		}
 		for i := range futureStates {
 			fs := futureStates[i]
 			reqPrereq := strings.ToLower(strings.TrimSpace(fs.PrerequisiteStatus))
-			if reqPrereq == "" && IsDestructiveStatus(fs.Status) {
-				reqPrereq = domain.EntityStatusIntact
-			}
 			if reqPrereq != "" && !statusesCompatible(targetStatus, reqPrereq) {
-				// Future event directly depends on a prerequisite status that targetStatus would destroy/violate
 				conflict := fs
 				return EntityStateTransitionResult{
 					Approved:               false,
@@ -143,10 +276,32 @@ func EvaluateBidirectionalTransition(
 					ConflictingFutureState: &conflict,
 				}
 			}
-			// If an intervening future state restores compatibility (e.g., rebuilt), later events after that are safe
-			if statusesCompatible(fs.Status, domain.EntityStatusRebuilt) && reqPrereq == "" {
-				break
+		}
+		return EntityStateTransitionResult{
+			Approved:         true,
+			CurrentStatusAtT: currentStatus,
+		}
+	}
+
+	for i := range futureStates {
+		fs := futureStates[i]
+		reqPrereq := strings.ToLower(strings.TrimSpace(fs.PrerequisiteStatus))
+		if reqPrereq == "" && IsDestructiveStatus(fs.Status) {
+			reqPrereq = domain.EntityStatusIntact
+		}
+		if reqPrereq != "" && !statusesCompatible(targetStatus, reqPrereq) {
+			// Future event directly depends on a prerequisite status that targetStatus would destroy/violate
+			conflict := fs
+			return EntityStateTransitionResult{
+				Approved:               false,
+				CausalityIntervention:  true,
+				CurrentStatusAtT:       currentStatus,
+				ConflictingFutureState: &conflict,
 			}
+		}
+		// If an intervening future state restores compatibility (e.g., rebuilt), later events after that are safe
+		if statusesCompatible(fs.Status, domain.EntityStatusRebuilt) && reqPrereq == "" {
+			break
 		}
 	}
 

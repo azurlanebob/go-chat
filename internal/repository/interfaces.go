@@ -138,10 +138,14 @@ type EconomyRepository interface {
 	ListWallets(ctx context.Context, worldID, ownerType, ownerID string) ([]domain.Wallet, error)
 	EnsureWallet(ctx context.Context, worldID, ownerType, ownerID, currencyID string, initialBalance int64, starTs int64) (*domain.Wallet, error)
 	ListInventories(ctx context.Context, worldID, ownerType, ownerID string) ([]domain.InventoryItem, error)
+	GetInventoryItemByID(ctx context.Context, worldID, inventoryID string) (*domain.InventoryItem, error)
+	ListLocationLazyFateCandidates(ctx context.Context, worldID, locationID, locationName string) ([]domain.InventoryItem, error)
+	ListItemEntityStates(ctx context.Context, worldID, inventoryID string, maxStarTs int64) ([]domain.WorldEntityState, error)
 	UpsertInventoryItem(ctx context.Context, item domain.InventoryItem) error
 	TransferCurrencyACID(ctx context.Context, req CurrencyTransferRequest) (*CurrencyTransferResult, error)
 	TransferItemACID(ctx context.Context, req ItemTransferRequest) (*ItemTransferResult, error)
 	ConsumeOrUseItemACID(ctx context.Context, req ItemUseRequest) (*ItemUseResult, error)
+	ApplyItemFateUpdateACID(ctx context.Context, req ItemFateUpdateRequest) (*ItemFateUpdateResult, error)
 }
 
 // WorldTimelineRepository persists locations, append-only world_entity_states with bidirectional
@@ -152,6 +156,9 @@ type WorldTimelineRepository interface {
 	UpdateLocationVisualSeed(ctx context.Context, worldID, locationID, seedPrompt string, visualSeed int64) error
 	GetEntityStateAt(ctx context.Context, worldID, entityType, entityID string, asOfStarTs int64) (*domain.WorldEntityState, error)
 	ListEntityStatesAfter(ctx context.Context, worldID, entityType, entityID string, afterStarTs int64) ([]domain.WorldEntityState, error)
+	GetActiveWeatherAt(ctx context.Context, worldID, locationID string, asOfStarTs int64) (*domain.WorldEntityState, error)
+	ListWeatherOverlapping(ctx context.Context, worldID, locationID string, fromStarTs, toStarTs int64) ([]domain.WorldEntityState, error)
+	ListWorldNPCsAtLocation(ctx context.Context, worldID, locationID, locationName string) ([]domain.NPC, error)
 	ListLocationObjectsAt(ctx context.Context, worldID, locationID string, asOfStarTs int64, limit int) ([]domain.VisibleLocationObject, error)
 	ApplyEntityStateTransitionACID(ctx context.Context, req EntityStateTransitionRequest) (*EntityStateTransitionResult, error)
 	ListLocationVisuals(ctx context.Context, worldID, locationID string, maxStarTs int64) ([]domain.LocationVisual, error)
