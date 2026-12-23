@@ -111,10 +111,21 @@ func recordLLMCallStats(ctx context.Context, stats LLMCallStats) {
 }
 
 // NamedStreamer binds a human-readable provider name & model to an LLMStreamer implementation.
+// Key uniquely identifies a routing entry (e.g. provider_key) for cooldown tracking so two nodes
+// sharing the same display Name do not lock each other out.
 type NamedStreamer struct {
+	Key      string
 	Name     string
 	Model    string
+	Cooldown time.Duration
 	Streamer LLMStreamer
+}
+
+func (p NamedStreamer) cooldownKey() string {
+	if p.Key != "" {
+		return p.Key
+	}
+	return p.Name
 }
 
 // FallbackStreamer routes LLM streaming and completion turns across an ordered list of providers.
@@ -143,6 +154,10 @@ func NewFallbackStreamer(providers []NamedStreamer, defaultCooldown time.Duratio
 	}
 }
 
+func (f *FallbackStreamer) isPrimary(p NamedStreamer) bool {
+	return len(f.providers) > 0 && p.cooldownKey() == f.providers[0].cooldownKey()
+}
+
 func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error) {
 	if len(f.providers) == 0 {
 		return "", fmt.Errorf("no llm providers configured")
@@ -156,7 +171,7 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 
 	for idx, p := range candidates {
 		emittedAny := false
-		isFallback := idx > 0 || p.Name != f.providers[0].Name
+		isFallback := idx > 0 || !f.isPrimary(p)
 		wrappedOnChunk := func(chunk string) error {
 			if !emittedAny {
 				recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
@@ -215,7 +230,7 @@ func (f *FallbackStreamer) Complete(ctx context.Context, systemPrompt, userPromp
 		if !ok {
 			continue
 		}
-		isFallback := idx > 0 || p.Name != f.providers[0].Name
+		isFallback := idx > 0 || !f.isPrimary(p)
 		out, err := completer.Complete(ctx, systemPrompt, userPrompt)
 		if err == nil && strings.TrimSpace(out) != "" {
 			recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
@@ -247,11 +262,12 @@ func (f *FallbackStreamer) Complete(ctx context.Context, systemPrompt, userPromp
 }
 
 func (f *FallbackStreamer) handleProviderFailure(p NamedStreamer, err error) {
-	cooldown := f.computeCooldown(err)
-	f.markCooldown(p.Name, cooldown)
+	cooldown := f.computeCooldown(p, err)
+	f.markCooldown(p.cooldownKey(), cooldown)
 	if f.logger != nil {
 		f.logger.Warn("llm.provider_fallback",
 			"failed_provider", p.Name,
+			"provider_key", p.cooldownKey(),
 			"model", p.Model,
 			"cooldown_sec", int(cooldown.Seconds()),
 			"error", err.Error(),
@@ -268,9 +284,10 @@ func (f *FallbackStreamer) orderedCandidates() []NamedStreamer {
 	cooling := make([]NamedStreamer, 0, len(f.providers))
 
 	for _, p := range f.providers {
-		until, ok := f.cooldownUntil[p.Name]
+		ck := p.cooldownKey()
+		until, ok := f.cooldownUntil[ck]
 		if !ok || !now.Before(until) {
-			delete(f.cooldownUntil, p.Name)
+			delete(f.cooldownUntil, ck)
 			healthy = append(healthy, p)
 		} else {
 			cooling = append(cooling, p)
@@ -290,7 +307,7 @@ func (f *FallbackStreamer) AllProvidersCooling() bool {
 	defer f.mu.Unlock()
 	now := f.nowFunc()
 	for _, p := range f.providers {
-		until, ok := f.cooldownUntil[p.Name]
+		until, ok := f.cooldownUntil[p.cooldownKey()]
 		if !ok || !now.Before(until) {
 			return false
 		}
@@ -306,9 +323,11 @@ func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 	chain := make([]domain.LLMProviderHealth, 0, len(f.providers))
 	activeProvider := ""
 	activeModel := ""
+	activeKey := ""
 
 	for _, p := range f.providers {
-		until, ok := f.cooldownUntil[p.Name]
+		ck := p.cooldownKey()
+		until, ok := f.cooldownUntil[ck]
 		healthy := !ok || !now.Before(until)
 		rem := 0
 		if !healthy {
@@ -317,10 +336,11 @@ func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 				rem = 1
 			}
 		} else {
-			delete(f.cooldownUntil, p.Name)
+			delete(f.cooldownUntil, ck)
 			if activeProvider == "" {
 				activeProvider = p.Name
 				activeModel = p.Model
+				activeKey = ck
 			}
 		}
 		chain = append(chain, domain.LLMProviderHealth{
@@ -334,9 +354,10 @@ func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 	if activeProvider == "" && len(f.providers) > 0 {
 		activeProvider = f.providers[0].Name
 		activeModel = f.providers[0].Model
+		activeKey = f.providers[0].cooldownKey()
 	}
 
-	fallbackActive := len(f.providers) > 0 && activeProvider != f.providers[0].Name
+	fallbackActive := len(f.providers) > 0 && activeKey != f.providers[0].cooldownKey()
 	return domain.LLMStatusSnapshot{
 		ActiveProvider: activeProvider,
 		ActiveModel:    activeModel,
@@ -345,13 +366,17 @@ func (f *FallbackStreamer) StatusSnapshot() domain.LLMStatusSnapshot {
 	}
 }
 
-func (f *FallbackStreamer) markCooldown(name string, d time.Duration) {
+func (f *FallbackStreamer) markCooldown(key string, d time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.cooldownUntil[name] = f.nowFunc().Add(d)
+	f.cooldownUntil[key] = f.nowFunc().Add(d)
 }
 
-func (f *FallbackStreamer) computeCooldown(err error) time.Duration {
+func (f *FallbackStreamer) computeCooldown(p NamedStreamer, err error) time.Duration {
+	fallbackCD := f.defaultCooldown
+	if p.Cooldown > 0 {
+		fallbackCD = p.Cooldown
+	}
 	var httpErr *ProviderHTTPError
 	if errors.As(err, &httpErr) {
 		switch {
@@ -365,7 +390,7 @@ func (f *FallbackStreamer) computeCooldown(err error) time.Duration {
 				}
 				return httpErr.RetryAfter
 			}
-			return f.defaultCooldown
+			return fallbackCD
 		case httpErr.StatusCode == http.StatusPaymentRequired:
 			return 15 * time.Minute
 		case httpErr.StatusCode >= 500:

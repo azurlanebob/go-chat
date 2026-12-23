@@ -1694,3 +1694,57 @@ func (r *TiDBMessageRepository) SaveLLMLog(ctx context.Context, entry domain.LLM
 	)
 	return err
 }
+
+// ListEnabledLLMProviders returns enabled LLM providers ordered by sort_order ASC, id ASC.
+func (r *TiDBMessageRepository) ListEnabledLLMProviders(ctx context.Context) ([]domain.LLMProviderConfig, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	const q = `
+		SELECT id, provider_key, display_name, tier, driver,
+		       COALESCE(base_url, ''), COALESCE(base_url_env, ''), COALESCE(api_key_env, ''),
+		       model, sort_order, is_enabled, COALESCE(timeout_sec, 0), COALESCE(cooldown_sec, 0), options
+		FROM llm_providers
+		WHERE is_enabled = 1
+		ORDER BY sort_order ASC, id ASC
+	`
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list enabled llm_providers: %w", err)
+	}
+	defer rows.Close()
+
+	var out []domain.LLMProviderConfig
+	for rows.Next() {
+		var (
+			p          domain.LLMProviderConfig
+			optionsRaw []byte
+		)
+		if err := rows.Scan(
+			&p.ID,
+			&p.ProviderKey,
+			&p.DisplayName,
+			&p.Tier,
+			&p.Driver,
+			&p.BaseURL,
+			&p.BaseURLEnv,
+			&p.APIKeyEnv,
+			&p.Model,
+			&p.SortOrder,
+			&p.IsEnabled,
+			&p.TimeoutSec,
+			&p.CooldownSec,
+			&optionsRaw,
+		); err != nil {
+			return nil, fmt.Errorf("scan llm_providers row: %w", err)
+		}
+		if len(optionsRaw) > 0 {
+			_ = json.Unmarshal(optionsRaw, &p.Options)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate llm_providers rows: %w", err)
+	}
+	return out, nil
+}

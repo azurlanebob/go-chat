@@ -40,6 +40,7 @@ type MemoryMessageRepository struct {
 	entityStates      []domain.WorldEntityState
 	locationVisuals   map[string][]domain.LocationVisual
 	llmLogs           []domain.LLMLogEntry
+	llmProviders      []domain.LLMProviderConfig
 	chapters          map[string]domain.Chapter
 	storyParticipants map[string]domain.StoryParticipant
 }
@@ -805,4 +806,28 @@ func (r *MemoryMessageRepository) ListLLMLogs() []domain.LLMLogEntry {
 	out := make([]domain.LLMLogEntry, len(r.llmLogs))
 	copy(out, r.llmLogs)
 	return out
+}
+
+func (r *MemoryMessageRepository) SetLLMProviders(providers []domain.LLMProviderConfig) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.llmProviders = append([]domain.LLMProviderConfig(nil), providers...)
+}
+
+func (r *MemoryMessageRepository) ListEnabledLLMProviders(_ context.Context) ([]domain.LLMProviderConfig, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]domain.LLMProviderConfig, 0, len(r.llmProviders))
+	for _, p := range r.llmProviders {
+		if p.IsEnabled {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }

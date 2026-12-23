@@ -80,6 +80,7 @@ type OllamaProvider struct {
 	baseURL            string
 	model              string
 	timeout            time.Duration
+	defaultThink       bool
 	vramLock           VRAMLock
 	vramLockTTL        time.Duration
 	vramAcquireTimeout time.Duration
@@ -116,6 +117,21 @@ func normalizeOllamaEndpointRoot(raw string) string {
 
 func (o *OllamaProvider) Configured() bool {
 	return o != nil && o.baseURL != ""
+}
+
+func (o *OllamaProvider) SetDefaultThink(think bool) {
+	if o != nil {
+		o.defaultThink = think
+	}
+}
+
+func (o *OllamaProvider) effectiveThink(ctx context.Context) bool {
+	if ctx != nil {
+		if v, ok := ctx.Value(ollamaThinkKey{}).(bool); ok {
+			return v
+		}
+	}
+	return o.defaultThink
 }
 
 func (o *OllamaProvider) SetVRAMLock(lock VRAMLock, ttl, acquireTimeout time.Duration) {
@@ -234,7 +250,7 @@ func (o *OllamaProvider) Complete(ctx context.Context, systemPrompt, userPrompt 
 	}
 
 	started := time.Now()
-	think := OllamaThinkFromContext(ctx)
+	think := o.effectiveThink(ctx)
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	release, err := o.acquireVRAM(ctx)
@@ -312,7 +328,7 @@ func (o *OllamaProvider) StreamTurn(ctx context.Context, room domain.RoomContext
 	}
 
 	started := time.Now()
-	think := OllamaThinkFromContext(ctx)
+	think := o.effectiveThink(ctx)
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
 	userPrompt := buildHistoryPromptWithWorld(history, wp)
