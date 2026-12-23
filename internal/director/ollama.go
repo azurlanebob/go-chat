@@ -292,6 +292,8 @@ func (o *OllamaProvider) Complete(ctx context.Context, systemPrompt, userPrompt 
 		},
 		"options": map[string]any{
 			"temperature": 0,
+			"num_ctx":     8192,
+			"num_predict": 768,
 		},
 	}
 	if format := OllamaFormatFromContext(ctx); format != nil {
@@ -373,6 +375,8 @@ func (o *OllamaProvider) StreamTurn(ctx context.Context, room domain.RoomContext
 		},
 		"options": map[string]any{
 			"temperature": 0.6,
+			"num_ctx":     8192,
+			"num_predict": 512,
 		},
 	}
 

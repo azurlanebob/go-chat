@@ -342,7 +342,7 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 
 	var lastErr error
 	attemptPrompt := userPrompt
-	callCtx := WithOllamaFormat(ctx, "json")
+	callCtx := WithOllamaFormat(ctx, buildSceneBeatsJSONSchema(beats))
 	for attempt := 0; attempt < 2; attempt++ {
 		meta := &LLMCallMeta{}
 		attemptCtx := WithLLMCallMeta(callCtx, meta)
@@ -363,6 +363,59 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 		attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
 	}
 	return nil, lastErr
+}
+
+func buildSceneBeatsJSONSchema(planned []BeatPlan) map[string]any {
+	speakerSeen := make(map[string]bool, len(planned)+1)
+	speakerIDs := make([]string, 0, len(planned)+1)
+	for _, b := range planned {
+		id := strings.TrimSpace(b.SpeakerID)
+		if b.BeatType == BeatTypeNarrator {
+			id = "narrator"
+		}
+		if id != "" && !speakerSeen[id] {
+			speakerSeen[id] = true
+			speakerIDs = append(speakerIDs, id)
+		}
+	}
+	speakerProp := map[string]any{"type": "string"}
+	if len(speakerIDs) > 0 {
+		speakerProp["enum"] = speakerIDs
+	}
+
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"beats": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"beat_type": map[string]any{
+							"type": "string",
+							"enum": []string{
+								string(BeatTypeNarrator),
+								string(BeatTypeDialogue),
+								string(BeatTypeActionOnly),
+								string(BeatTypeInterrupt),
+							},
+						},
+						"speaker_id":       speakerProp,
+						"action":           map[string]any{"type": "string"},
+						"dialogue":         map[string]any{"type": []string{"string", "null"}},
+						"internal_thought": map[string]any{"type": "string"},
+						"affinity_delta":   map[string]any{"type": "integer"},
+						"impression_tags": map[string]any{
+							"type":  "array",
+							"items": map[string]any{"type": "string"},
+						},
+					},
+					"required": []string{"beat_type", "speaker_id", "action", "dialogue"},
+				},
+			},
+		},
+		"required": []string{"beats"},
+	}
 }
 
 func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutput, error) {
