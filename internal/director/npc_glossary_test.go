@@ -3,6 +3,7 @@ package director_test
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/azurlanebob/go-chat/internal/director"
@@ -42,27 +43,45 @@ func TestMedievalDefaultNPCsHaveCanonicalNamesAnd11LocaleTranslations(t *testing
 	}
 }
 
+type glossarySpyCall struct {
+	sys  string
+	user string
+}
+
 type glossarySpyCompleter struct {
-	calls []struct {
-		sys  string
-		user string
-	}
-	fn func(callIdx int, sys, user string) string
+	mu    sync.Mutex
+	calls []glossarySpyCall
+	fn    func(callIdx int, sys, user string) string
 }
 
 func (g *glossarySpyCompleter) Complete(_ context.Context, sys, user string) (string, error) {
+	g.mu.Lock()
 	idx := len(g.calls)
-	g.calls = append(g.calls, struct {
-		sys  string
-		user string
-	}{sys: sys, user: user})
-	if g.fn != nil {
-		return g.fn(idx, sys, user), nil
+	g.calls = append(g.calls, glossarySpyCall{sys: sys, user: user})
+	fn := g.fn
+	g.mu.Unlock()
+	if fn != nil {
+		return fn(idx, sys, user), nil
 	}
 	return `{"translated_text":"ok"}`, nil
 }
 
+func (g *glossarySpyCompleter) Calls() []glossarySpyCall {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]glossarySpyCall, len(g.calls))
+	copy(out, g.calls)
+	return out
+}
+
+func (g *glossarySpyCompleter) Reset() {
+	g.mu.Lock()
+	g.calls = nil
+	g.mu.Unlock()
+}
+
 type recordingStreamer struct {
+	mu      sync.Mutex
 	prompts []string
 	reply   string
 }
@@ -70,13 +89,24 @@ type recordingStreamer struct {
 func (r *recordingStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn director.TurnSpec, triggerReason string, onChunk func(chunk string) error) (string, error) {
 	wp := director.WorldPackFromContext(ctx)
 	sys := director.BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
+	r.mu.Lock()
 	r.prompts = append(r.prompts, sys)
-	if r.reply != "" {
-		_ = onChunk(r.reply)
-		return r.reply, nil
+	reply := r.reply
+	r.mu.Unlock()
+	if reply != "" {
+		_ = onChunk(reply)
+		return reply, nil
 	}
 	_ = onChunk("I heard you.")
 	return "I heard you.", nil
+}
+
+func (r *recordingStreamer) Prompts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.prompts))
+	copy(out, r.prompts)
+	return out
 }
 
 func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *testing.T) {
@@ -87,7 +117,7 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 	// Create player with undisclosed birth name "Arthur" (and another secret alias "Shadowborn")
 	// Neither is disclosed to NPCs in npc_character_knowledge!
 	charID := "01JFTESTCHARGLOSSARY00001"
-	err := repo.CreateCharacterForTest(ctx, domain.PlayerCharacterContext{
+	err := repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
 		ID:      charID,
 		WorldID: domain.DefaultWorldID,
 		Name:    "Arthur",
@@ -104,7 +134,7 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 		},
 	})
 	if err != nil {
-		t.Fatalf("CreateCharacterForTest failed: %v", err)
+		t.Fatalf("SaveCharacterVisibility failed: %v", err)
 	}
 
 	comp := &glossarySpyCompleter{
@@ -121,8 +151,7 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 	d := director.NewSceneDirector(repo, mem, mem, streamer, 2, nil)
 	d.SetCompleter(comp)
 	d.SetTranslator(director.NewLLMTranslator(comp, nil))
-	d.SetKnowledgeRepositories(repo, repo)
-	d.RegisterViewerLocale("tavern-1", "zh-TW")
+	d.RegisterConnectionLocale(ctx, "tavern-1", "conn-glossary-1", "zh-TW")
 
 	// Player addresses "雷恩" in zh-TW (same characters as rain homophone, matching npc-knight)
 	msgs, err := d.HandleUserMessageWithLocale(
@@ -142,29 +171,45 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 		t.Fatalf("expected NPC reply messages")
 	}
 
+	d.WaitBackgroundTasks()
+
 	// 1. Outbound translation (zh-TW -> en) must receive spoiler-free glossary containing Raine & Harbor Tavern,
 	//    and MUST NOT leak undisclosed player name "Arthur".
-	if len(comp.calls) == 0 {
+	calls := comp.Calls()
+	if len(calls) == 0 {
 		t.Fatalf("expected translator calls")
 	}
-	outboundSys := comp.calls[0].sys
+	outboundSys := ""
+	for _, c := range calls {
+		if strings.Contains(c.sys, "PROPER NOUN & NAME RULE") {
+			outboundSys = c.sys
+			break
+		}
+	}
+	if outboundSys == "" {
+		t.Fatalf("expected proper noun rule in outbound translator prompt")
+	}
 	if !strings.Contains(outboundSys, "Wandering Blade · Raine") || !strings.Contains(outboundSys, `"Raine"`) {
 		t.Fatalf("expected outbound translator glossary to lock Wandering Blade · Raine / Raine, got:\n%s", outboundSys)
-	}
-	if !strings.Contains(outboundSys, "PROPER NOUN & NAME RULE") {
-		t.Fatalf("expected proper noun rule in outbound translator prompt")
 	}
 	if strings.Contains(outboundSys, "Arthur") {
 		t.Fatalf("SECURITY VIOLATION: undisclosed player name Arthur leaked into translator glossary:\n%s", outboundSys)
 	}
 
 	// 2. NPC LLM prompt must use CanonicalName ("Wandering Blade · Raine") instead of Chinese name
-	if len(streamer.prompts) == 0 {
+	prompts := streamer.Prompts()
+	if len(prompts) == 0 {
 		t.Fatalf("expected streamer prompt")
 	}
-	npcPrompt := streamer.prompts[0]
-	if !strings.Contains(npcPrompt, "Wandering Blade · Raine") {
-		t.Fatalf("expected NPC system prompt to use CanonicalName 'Wandering Blade · Raine', got:\n%s", npcPrompt)
+	npcPrompt := ""
+	for _, p := range prompts {
+		if strings.Contains(p, "Wandering Blade · Raine") {
+			npcPrompt = p
+			break
+		}
+	}
+	if npcPrompt == "" {
+		t.Fatalf("expected NPC system prompt to use CanonicalName 'Wandering Blade · Raine', got:\n%v", prompts)
 	}
 	if strings.Contains(npcPrompt, "Arthur") {
 		t.Fatalf("SECURITY VIOLATION: undisclosed player name Arthur leaked into NPC prompt:\n%s", npcPrompt)
@@ -180,7 +225,7 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 		FactContent:  "Told in person that his name is Arthur",
 		SourceType:   "self_disclosed",
 	})
-	comp.calls = nil
+	comp.Reset()
 	_, err = d.HandleUserMessageWithLocale(
 		ctx,
 		"tavern-1",
@@ -194,7 +239,15 @@ func TestTranslatorGlossaryLocksProperNounsAndIsolatesUndisclosedPlayerName(t *t
 	if err != nil {
 		t.Fatalf("second HandleUserMessageWithLocale failed: %v", err)
 	}
-	if len(comp.calls) == 0 || !strings.Contains(comp.calls[0].sys, "Arthur") {
+	d.WaitBackgroundTasks()
+	foundDisclosed := false
+	for _, c := range comp.Calls() {
+		if strings.Contains(c.sys, "PROPER NOUN & NAME RULE") && strings.Contains(c.sys, "Arthur") {
+			foundDisclosed = true
+			break
+		}
+	}
+	if !foundDisclosed {
 		t.Fatalf("expected disclosed name Arthur to be included in glossary after npc_character_knowledge record")
 	}
 }
@@ -220,7 +273,13 @@ func TestAddressingAndSceneTransitionMatchEnglishCanonicalAndLocalizedNames(t *t
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithLocale failed: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].SenderID != "npc-knight" {
+	var npcReplies []domain.Message
+	for _, m := range msgs {
+		if m.SenderType == domain.SenderNPC {
+			npcReplies = append(npcReplies, m)
+		}
+	}
+	if len(npcReplies) != 1 || npcReplies[0].SenderID != "npc-knight" {
 		t.Fatalf("expected English name 'Raine' to route directly to npc-knight, got %+v", msgs)
 	}
 

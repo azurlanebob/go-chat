@@ -174,6 +174,13 @@ func formatGlossaryPrompt(glossary []GlossaryEntry, srcLocale, dstLocale string)
 				addSrc(v)
 			}
 			if len(srcTerms) == 0 {
+				if cat == "character" {
+					line := fmt.Sprintf("- [%s] keep proper name %q unchanged (do not translate literally)", cat, canonical)
+					if _, ok := seen[line]; !ok {
+						seen[line] = struct{}{}
+						lines = append(lines, line)
+					}
+				}
 				continue
 			}
 			targetDesc := fmt.Sprintf("%q", canonical)
@@ -191,6 +198,13 @@ func formatGlossaryPrompt(glossary []GlossaryEntry, srcLocale, dstLocale string)
 		targetFull := strings.TrimSpace(g.Translations[dstLocale])
 		targetShort := strings.TrimSpace(g.ShortAliases[dstLocale])
 		if targetFull == "" && targetShort == "" {
+			if cat == "character" && canonical != "" {
+				line := fmt.Sprintf("- [%s] %q -> keep proper name consistent (stable phonetic transliteration, never literal translation)", cat, canonical)
+				if _, ok := seen[line]; !ok {
+					seen[line] = struct{}{}
+					lines = append(lines, line)
+				}
+			}
 			continue
 		}
 		var srcTerms []string
