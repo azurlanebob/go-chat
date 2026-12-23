@@ -62,11 +62,81 @@ type ParsedCreationWealthNote struct {
 	ValueCopper  int64             `json:"value_copper"`
 }
 
+// UnmarshalJSON accepts either a structured object or a plain string note from LLMs.
+func (n *ParsedCreationWealthNote) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		n.Name = s
+		n.NameEN = s
+		n.ValueCopper = 0
+		return nil
+	}
+	type alias ParsedCreationWealthNote
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*n = ParsedCreationWealthNote(a)
+	return nil
+}
+
 // ParsedCreationWealth represents extracted starting wealth in canonical base currency units.
 type ParsedCreationWealth struct {
 	Mentioned   bool                       `json:"mentioned"`
 	TotalCopper int64                      `json:"total_copper"`
 	Notes       []ParsedCreationWealthNote `json:"notes,omitempty"`
+}
+
+// UnmarshalJSON tolerates LLMs returning wealth.notes as either an array of objects,
+// an array of strings, or a single string.
+func (w *ParsedCreationWealth) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var raw struct {
+		Mentioned   bool            `json:"mentioned"`
+		TotalCopper int64           `json:"total_copper"`
+		Notes       json.RawMessage `json:"notes"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	w.Mentioned = raw.Mentioned
+	w.TotalCopper = raw.TotalCopper
+	w.Notes = nil
+	notesRaw := strings.TrimSpace(string(raw.Notes))
+	if notesRaw == "" || notesRaw == "null" {
+		return nil
+	}
+	if strings.HasPrefix(notesRaw, "\"") {
+		var single ParsedCreationWealthNote
+		if err := json.Unmarshal(raw.Notes, &single); err != nil {
+			return err
+		}
+		if single.Name != "" {
+			w.Notes = []ParsedCreationWealthNote{single}
+		}
+		return nil
+	}
+	var list []ParsedCreationWealthNote
+	if err := json.Unmarshal(raw.Notes, &list); err != nil {
+		return err
+	}
+	for _, item := range list {
+		if strings.TrimSpace(item.Name) != "" || strings.TrimSpace(item.NameEN) != "" {
+			w.Notes = append(w.Notes, item)
+		}
+	}
+	return nil
 }
 
 // ParsedCreationTrait represents a hidden starting skill or passive trait (max 2 enforced by Layer 1).
