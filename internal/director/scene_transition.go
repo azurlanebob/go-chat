@@ -243,7 +243,7 @@ func BuildSceneTransitionPromptsWithWorld(
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
    - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力。
 5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動，請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
-6. departed_npc_ids：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」），請將該 NPC 的 id 填入 departed_npc_ids，系統會解除其隨行狀態並使其離場。
+6. departed_npc_ids：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」），或是說「我只帶著 A 和 B 前往某地」（排除其他未點名的隨行者），請將離隊／被排除的 NPC id 填入 departed_npc_ids，系統會解除其隨行狀態並使其離場。
 7. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
 8. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
 {
@@ -825,6 +825,12 @@ func ApplySceneTransitionToRoomWithWorld(
 	if delta.IsTransition {
 		if delta.Location != "" && !isOutOfWorldTextWithWorld(delta.Location, wp) && !LocationsMatch(delta.Location, rc.Scene.Location) {
 			rc.Scene.Location = delta.Location
+			rc.Scene.LocationID = ""
+			rc.Scene.LocationTranslations = nil
+			rc.Scene.LocationVisualURL = ""
+			rc.Scene.LocationStatus = ""
+			rc.Scene.LocationStatusLabel = ""
+			rc.Scene.LocationSummary = ""
 			locationChanged = true
 			sceneChanged = true
 		}

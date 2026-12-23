@@ -946,6 +946,14 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 	prevLoc := rc.Scene.Location
 	if next.Location != "" {
+		if !LocationsMatch(prevLoc, next.Location) {
+			rc.Scene.LocationID = ""
+			rc.Scene.LocationTranslations = nil
+			rc.Scene.LocationVisualURL = ""
+			rc.Scene.LocationStatus = ""
+			rc.Scene.LocationStatusLabel = ""
+			rc.Scene.LocationSummary = ""
+		}
 		rc.Scene.Location = next.Location
 	}
 	if next.Atmosphere != "" {
@@ -1229,6 +1237,12 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 
 		if stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location) {
 			rc.Scene.Location = stagedScene.Location
+			rc.Scene.LocationID = ""
+			rc.Scene.LocationTranslations = nil
+			rc.Scene.LocationVisualURL = ""
+			rc.Scene.LocationStatus = ""
+			rc.Scene.LocationStatusLabel = ""
+			rc.Scene.LocationSummary = ""
 			rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
 			applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
 			stagedChanged = true

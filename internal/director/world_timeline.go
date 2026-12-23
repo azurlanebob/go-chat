@@ -498,7 +498,7 @@ func BuildSceneStateVisualPromptWithWorld(loc *domain.Location, status string, s
 		cue := strings.Join([]string{scene.Location, scene.Weather, scene.TimeOfDay, scene.Atmosphere}, " ")
 		tags := LookupMedievalVisualTags(cue, wp)
 		if len(tags) > 0 {
-			parts = append(parts, "wide establishing landscape view, no modern elements")
+			parts = append(parts, "wide establishing landscape view, historical architecture and nature")
 			parts = append(parts, tags...)
 		} else {
 			parts = append(parts, "wide establishing view of a historical medieval settlement, weathered stone and timber architecture")
@@ -522,9 +522,10 @@ func BuildSceneStateVisualPromptWithWorld(loc *domain.Location, status string, s
 	for _, t := range LookupMedievalVisualTags(cue, wp) {
 		parts = append(parts, t)
 	}
-	// Location visuals must use a dedicated architectural/landscape base — NEVER the character portrait
-	// BasePositive (which contains "upper body portrait", "sharp focus on eyes", "realistic skin texture").
-	sceneBase := "raw candid 35mm architectural and landscape photograph, wide establishing shot, natural ambient lighting, authentic historical environment, empty scenery, no people, no humans, no portrait, no face, no text, no watermark"
+	// Location visuals must use a dedicated architectural/landscape positive prompt with ZERO
+	// human/portrait words (diffusion models ignore "no" in positive prompts, so "no portrait / no face"
+	// actually triggers drawing a portrait!). Keep all anti-human terms strictly in NegativePrompt.
+	sceneBase := "raw candid 35mm architectural and landscape photograph, wide establishing shot, uninhabited scenery, empty medieval environment, natural ambient lighting, film grain, ultra detailed"
 	combined := SanitizeVisualPositivePrompt(sceneBase + ", " + strings.Join(parts, ", "))
 	if len(combined) > 1800 {
 		combined = combined[:1800]

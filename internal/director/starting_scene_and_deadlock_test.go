@@ -159,13 +159,13 @@ func TestLocationVisualPromptNeverIncludesPortraitKeywordsAndCompanionCanDepart(
 	}
 	scene := domain.SceneSnapshot{Location: "港邊街道", Weather: "晴朗微風", TimeOfDay: "清晨"}
 	visPrompt := director.BuildSceneStateVisualPromptWithWorld(loc, domain.EntityStatusIntact, scene, &wp)
-	for _, bad := range []string{"upper body portrait", "sharp focus on eyes", "realistic skin texture", "photography portrait"} {
+	for _, bad := range []string{"upper body portrait", "sharp focus on eyes", "realistic skin texture", "photography portrait", "no portrait", "no face", "no people", "no humans"} {
 		if containsSubstring(visPrompt, bad) {
-			t.Fatalf("location visual prompt must NOT contain portrait keyword %q, got %q", bad, visPrompt)
+			t.Fatalf("location visual prompt must NOT contain portrait/human keyword %q, got %q", bad, visPrompt)
 		}
 	}
-	if !containsSubstring(visPrompt, "no people") {
-		t.Fatalf("expected location visual prompt to enforce empty scenery (no people), got %q", visPrompt)
+	if !containsSubstring(visPrompt, "uninhabited scenery") {
+		t.Fatalf("expected location visual prompt to enforce uninhabited scenery, got %q", visPrompt)
 	}
 
 	// Verify companion NPC can be dismissed via departed_npc_ids and stops following on transition
