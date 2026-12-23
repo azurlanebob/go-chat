@@ -17,8 +17,8 @@ func TestLoadOllamaAndVRAMDefaults(t *testing.T) {
 	if cfg.OllamaBaseURL != "http://192.168.0.118:11434" {
 		t.Fatalf("expected normalized OllamaBaseURL, got %q", cfg.OllamaBaseURL)
 	}
-	if cfg.OllamaModel != "qwen3:14b" {
-		t.Fatalf("expected default OllamaModel qwen3:14b, got %q", cfg.OllamaModel)
+	if cfg.OllamaModel != "qwen3:8b" {
+		t.Fatalf("expected default OllamaModel qwen3:8b, got %q", cfg.OllamaModel)
 	}
 	if cfg.OllamaTimeoutSec != 150 {
 		t.Fatalf("expected default OllamaTimeoutSec 150, got %d", cfg.OllamaTimeoutSec)
