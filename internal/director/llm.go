@@ -274,6 +274,11 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		}
 	}
 
+	roleplayStyle := "寫實中世紀黑暗奇幻風格"
+	if wp != nil && wp.Genre != "" && wp.Genre != "medieval_fantasy" {
+		roleplayStyle = "寫實沉浸式世界觀風格"
+	}
+
 	if turn.SenderType == domain.SenderNarrator {
 		var nsb strings.Builder
 		narratorStyle := "簡潔優美的敘事"
@@ -301,7 +306,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if len(turn.FactNotes) > 0 {
 			nsb.WriteString("\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
 		}
-		nsb.WriteString("\n\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.")
+		nsb.WriteString(fmt.Sprintf("\n\n【風格與輸出語言鐵則】一律使用台灣繁體中文回覆（1 到 2 句），並依%s描寫場景與氛圍，不進行道德說教，嚴禁跳出旁白視角。", roleplayStyle))
 		return nsb.String()
 	}
 
@@ -417,15 +422,15 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
 
 	if !turn.NPC.CanSpeakDialogue() || turn.BeatType == BeatTypeActionOnly {
-		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s sniffs near your boots, flicks its tail, and trots away*), with ZERO spoken dialogue.", npcSpeakerName, npcSpeakerName))
+		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格與輸出語言鐵則】一律使用台灣繁體中文回覆，並依%s扮演角色，不進行道德說教。請僅輸出「%s」的簡短第三人稱動作描寫並以星號包夾（例如 *%s 靜靜退後半步，手按劍柄冷冷注視著四周*），嚴禁輸出任何對話台詞。", roleplayStyle, npcSpeakerName, npcSpeakerName))
 		return sb.String()
 	}
 	if turn.BeatType == BeatTypeInterrupt {
-		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", npcSpeakerName, npcSpeakerName))
+		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【風格與輸出語言鐵則】一律使用台灣繁體中文回覆（1 到 2 句），並依%s扮演角色，不進行道德說教。你只能扮演「%s」本人。", roleplayStyle, npcSpeakerName))
 		return sb.String()
 	}
 
-	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", npcSpeakerName, npcSpeakerName))
+	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【風格與輸出語言鐵則】一律使用台灣繁體中文回覆（1 到 3 句），並依%s扮演角色，不進行道德說教。Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", roleplayStyle, npcSpeakerName, npcSpeakerName))
 	return sb.String()
 }
 

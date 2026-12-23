@@ -504,11 +504,16 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		sb.WriteString(formatVisibilityProfileWithWorld(speaker, &pack) + "\n")
 	}
 
+	roleplayStyle := "寫實中世紀黑暗奇幻風格"
+	if pack.Genre != "" && pack.Genre != "medieval_fantasy" {
+		roleplayStyle = "寫實沉浸式世界觀風格"
+	}
+	sb.WriteString(fmt.Sprintf("\n[風格與輸出語言鐵則]\n一律使用台灣繁體中文回覆（action 與 dialogue 皆使用台灣繁體中文），並依%s扮演角色，不進行道德說教。\n", roleplayStyle))
 	sb.WriteString("\n[Planned Beats & Per-Character Constraints]\n")
 	for i, b := range beats {
 		if b.BeatType == BeatTypeNarrator {
-			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write concise evocative English narration ONLY; NEVER speak for characters or leak hidden player names/traits.)\n",
-				i+1, b.BeatType, b.Cue))
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (一律使用台灣繁體中文，以%s撰寫簡潔旁白，不進行道德說教；嚴禁替角色說話或洩漏玩家未公開名字與特質。)\n",
+				i+1, b.BeatType, b.Cue, roleplayStyle))
 			continue
 		}
 		npc := b.NPC

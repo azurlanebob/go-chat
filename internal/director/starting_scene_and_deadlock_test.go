@@ -260,6 +260,13 @@ func TestAppearanceSeedPromptEnforcesGenderWhenLLMOmittedIt(t *testing.T) {
 	if !containsSubstring(seed, "female") || !containsSubstring(seed, "woman") {
 		t.Fatalf("expected gender-enforced seed prompt with female woman, got %q", seed)
 	}
+
+	sanitized := director.SanitizeVisualPositivePrompt("female human woman, 28-year-old, in her thirties, age 34, wheat-colored skin, athletic build")
+	for _, bad := range []string{"28", "thirties", "34", "age"} {
+		if containsSubstring(sanitized, bad) {
+			t.Fatalf("expected age phrase %q stripped from visual_prompt, got %q", bad, sanitized)
+		}
+	}
 }
 
 func containsSubstring(s, sub string) bool {

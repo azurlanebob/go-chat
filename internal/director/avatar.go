@@ -300,11 +300,13 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 }
 
 var forbiddenGearWordsRE = regexp.MustCompile(`(?i)\b(?:camera\s+equipment|photography\s+equipment|photographic\s+equipment|dslr|slr|cameras?|lenses|lens|tripods?)\b`)
+var forbiddenAgeWordsRE = regexp.MustCompile(`(?i)\b(?:\d{1,4}[\s-]*(?:years?[\s-]*old|yrs?[\s-]*old|yo)|age(?:d)?[\s:]+\d{1,4}|in\s+(?:his|her|their)\s+(?:early\s+|mid[\s-]+|late\s+)?(?:teens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties))\b`)
 
-// SanitizeVisualPositivePrompt removes camera/lens/DSLR equipment words from positive prompts
-// so image models render authentic in-world photography rather than modern camera gear.
+// SanitizeVisualPositivePrompt removes camera/lens/DSLR equipment words and explicit age numbers/phrases
+// from positive prompts so image models render authentic in-world photography without leaking ages.
 func SanitizeVisualPositivePrompt(raw string) string {
 	cleaned := forbiddenGearWordsRE.ReplaceAllString(raw, "")
+	cleaned = forbiddenAgeWordsRE.ReplaceAllString(cleaned, "")
 	parts := strings.Split(cleaned, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -600,7 +602,7 @@ func BuildAvatarChangePromptsWithWorld(rc domain.RoomContext, roundText string, 
 1. 日常動作（舉杯、點頭、微笑、坐下、揮手）一律不算變化，必須回傳 {"has_change": false}！
 2. 不可包含任何肉眼看不出來的資訊（姓名、真實年齡、隱藏職業、秘密能力、內心故事）。
 3. 每輪最多只回報 1 位最明顯的 NPC 變化。
-4. 角色的不可變身體特徵（性別、種族、身高體格、膚色、髮色、永久傷疤）已鎖定於 appearance_seed_prompt（不含服飾與武器）；appearance_delta 負責描述「可變的當下穿著、裝備、武器與新增外顯傷勢」，必須用簡潔英文忠實直譯，嚴禁自行腦補未提及的鎧甲或服飾！
+4. 此 appearance_delta 將直接送給「寫實攝影生圖模型（text-to-image）」產圖使用！角色的不可變身體特徵（性別、種族、身高體格、膚色、髮色、永久傷疤）已鎖定於 appearance_seed_prompt（不含服飾與武器）；appearance_delta 專責以簡潔英文描述「可變的當下穿著、裝備、武器與新增外顯傷勢」之具體可視畫面元素，嚴禁寫入年齡數字／歲數詞彙，也嚴禁自行腦補未提及的鎧甲或服飾！
 5. 只輸出純 JSON：
 {
   "has_change": false,

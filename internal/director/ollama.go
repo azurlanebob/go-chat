@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultOllamaModel              = "qwen3:8b"
+	defaultOllamaModel              = "huihui_ai/qwen3-abliterated:8b"
 	defaultOllamaTimeout            = 150 * time.Second
 	defaultOllamaVRAMLockTTL        = 210 * time.Second
 	defaultOllamaVRAMAcquireTimeout = 180 * time.Second

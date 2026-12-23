@@ -169,7 +169,7 @@ func Load() Config {
 	}
 	cfAccountID := getEnv("CLOUDFLARE_R2_ACCOUNT_ID", strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")))
 	ollamaBase := normalizeOllamaBaseURL(os.Getenv("OLLAMA_BASE_URL"))
-	ollamaModel := getEnv("OLLAMA_MODEL", "qwen3:8b")
+	ollamaModel := getEnv("OLLAMA_MODEL", "huihui_ai/qwen3-abliterated:8b")
 	ollamaTimeoutSec := 150
 	if v := strings.TrimSpace(os.Getenv("OLLAMA_TIMEOUT_SEC")); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 30 && parsed <= 600 {
