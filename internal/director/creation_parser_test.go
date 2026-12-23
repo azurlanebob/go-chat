@@ -200,6 +200,51 @@ func TestParseCharacterCreation_AcceptsValidNewSpeciesAndDeduplicatesExisting(t 
 	}
 }
 
+func TestParseCharacterCreation_ToleratesStringWealthNotes(t *testing.T) {
+	cases := []struct {
+		name      string
+		notesJSON string
+		wantName  string
+	}{
+		{name: "string array", notesJSON: `["一些基本物品，像是錢"]`, wantName: "一些基本物品，像是錢"},
+		{name: "single string", notesJSON: `"小腰包裡放著一些零錢"`, wantName: "小腰包裡放著一些零錢"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := repository.NewMemoryMessageRepository()
+			mem := repository.NewMemoryCacheAndBroker()
+			mockLLM := &staticCompleterStreamer{
+				response: `{
+  "out_of_world": false,
+  "character_name": "維亞",
+  "race": "人類",
+  "gender": "女性",
+  "body_type": "一般體型",
+  "appearance_notes": "小麥色皮膚的森林部族女子",
+  "appearance_notes_en": "A tan-skinned forest tribe woman",
+  "appearance_translations": {"en": "A tan-skinned forest tribe woman", "zh-TW": "小麥色皮膚的森林部族女子"},
+  "origin_label": "森林部族",
+  "equipment": [],
+  "wealth": {"mentioned": true, "total_copper": 0, "notes": ` + tc.notesJSON + `},
+  "traits": []
+}`,
+			}
+			d := director.NewSceneDirector(repo, mem, mem, mockLLM, 3, nil)
+			res, err := d.ParseCharacterCreation(context.Background(), director.CharacterCreationParseRequest{
+				WorldID:     domain.DefaultWorldID,
+				Description: "名字叫維亞，有個小腰包放一些基本物品像是錢",
+				Locale:      "zh-TW",
+			})
+			if err != nil {
+				t.Fatalf("expected string wealth.notes to unmarshal cleanly, got error: %v", err)
+			}
+			if len(res.Wealth.Notes) != 1 || res.Wealth.Notes[0].Name != tc.wantName {
+				t.Fatalf("unexpected wealth notes: %+v", res.Wealth.Notes)
+			}
+		})
+	}
+}
+
 func TestInternalParseCreationHTTPEndpoint(t *testing.T) {
 	repo := repository.NewMemoryMessageRepository()
 	mem := repository.NewMemoryCacheAndBroker()
