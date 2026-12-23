@@ -218,10 +218,6 @@ func BuildDefaultAppearanceSeedPrompt(npc domain.NPC) string {
 // description from WorldPack race mappings, appearance traits, and visual pipeline templates—never
 // exposing hidden rpg_class, life_goal, persona_prompt, exact age, or secret identity.
 func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldPack) string {
-	if strings.TrimSpace(npc.AppearanceSeedPrompt) != "" {
-		return strings.TrimSpace(npc.AppearanceSeedPrompt)
-	}
-
 	raceDesc := "humanoid"
 	prefix := "realistic portrait of a"
 	defaultAttire := "practical traveler attire, natural expression"
@@ -239,6 +235,33 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 
 	combined := npc.Name + " " + npc.AppearanceSummary
 	isCreature := npc.EffectiveEntityKind() == domain.NPCEntityKindCreature || (wp != nil && wp.IsCreatureRace(npc.Race))
+
+	genderCue := ""
+	if !isCreature {
+		lowerCombined := strings.ToLower(combined)
+		switch {
+		case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "少女") || strings.Contains(combined, "老闆娘") || strings.Contains(lowerCombined, "female") || strings.Contains(lowerCombined, "woman"):
+			genderCue = "female"
+		case strings.Contains(combined, "男") || strings.Contains(combined, "少年") || strings.Contains(combined, "漢") || strings.Contains(combined, "老者") || strings.Contains(lowerCombined, "male") || strings.Contains(lowerCombined, "man"):
+			genderCue = "male"
+		}
+	}
+
+	if seed := strings.TrimSpace(npc.AppearanceSeedPrompt); seed != "" {
+		if !isCreature && genderCue != "" {
+			lowerSeed := strings.ToLower(seed)
+			hasFemaleWord := strings.Contains(lowerSeed, "female") || strings.Contains(lowerSeed, "woman") || strings.Contains(lowerSeed, "girl") || strings.Contains(lowerSeed, "lady")
+			hasMaleWord := regexp.MustCompile(`\b(?:male|man|boy|gentleman)\b`).MatchString(lowerSeed)
+			if genderCue == "female" && !hasFemaleWord {
+				return "female " + raceDesc + " woman, " + seed
+			}
+			if genderCue == "male" && !hasMaleWord {
+				return "male " + raceDesc + " man, " + seed
+			}
+		}
+		return seed
+	}
+
 	if isCreature {
 		var cTraits []string
 		cTraits = append(cTraits, raceDesc)
@@ -254,14 +277,6 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 			cTraits = append(cTraits, "black coat")
 		}
 		return "raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", ")
-	}
-
-	genderCue := ""
-	switch {
-	case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "老闆娘") || strings.Contains(strings.ToLower(combined), "female") || strings.Contains(strings.ToLower(combined), "woman"):
-		genderCue = "female"
-	case strings.Contains(combined, "男") || strings.Contains(combined, "漢") || strings.Contains(strings.ToLower(combined), "male") || strings.Contains(strings.ToLower(combined), "man"):
-		genderCue = "male"
 	}
 
 	var traits []string

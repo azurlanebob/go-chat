@@ -247,6 +247,21 @@ func TestHandleUserMessageWithStagedSceneAppliesWeatherTimeAndLocationAtomically
 	}
 }
 
+func TestAppearanceSeedPromptEnforcesGenderWhenLLMOmittedIt(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+	npc := domain.NPC{
+		ID:                   "npc-kaya",
+		Name:                 "女戰士・卡雅",
+		Race:                 "人類",
+		AppearanceSummary:    "小麥色皮膚，體格精實，未穿上衣，腰間佩帶彎刀，神情冷靜。",
+		AppearanceSeedPrompt: "Wheat-colored skin, athletic build, bare-chested, wearing a curved blade at the waist, calm expression, tribal warrior attire.",
+	}
+	seed := director.BuildDefaultAppearanceSeedPromptWithWorld(npc, &wp)
+	if !containsSubstring(seed, "female") || !containsSubstring(seed, "woman") {
+		t.Fatalf("expected gender-enforced seed prompt with female woman, got %q", seed)
+	}
+}
+
 func containsSubstring(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }
