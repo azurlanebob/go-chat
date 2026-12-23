@@ -119,18 +119,19 @@ func TestOllamaStreamInlineTranslationDoesNotDeadlockSingleSlotVRAMLock(t *testi
 	}
 
 	gotEnd := false
-	timeout := time.After(500 * time.Millisecond)
-	for !gotEnd {
+	gotTransReady := false
+	timeout := time.After(2 * time.Second)
+	for !gotEnd || !gotTransReady {
 		select {
 		case evt := <-events:
 			if evt.Type == "message.stream.end" && evt.SenderType == domain.SenderNarrator {
 				gotEnd = true
-				if evt.Translations["zh-TW"] == "" {
-					t.Fatalf("expected post-stream zh-TW translation on message.stream.end, got %+v", evt.Translations)
-				}
+			}
+			if evt.Type == "message.translation.ready" && evt.Locale == "zh-TW" && evt.Content != "" {
+				gotTransReady = true
 			}
 		case <-timeout:
-			t.Fatalf("timed out waiting for narrator message.stream.end")
+			t.Fatalf("timed out waiting for narrator stream end (%v) and async zh-TW translation (%v)", gotEnd, gotTransReady)
 		}
 	}
 }

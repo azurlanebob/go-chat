@@ -2770,7 +2770,8 @@ func (d *SceneDirector) executeSequentialTurns(
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
 		turnSpan.End()
 
-		if translateStreaming && splitter != nil {
+		usedLocalOllama := strings.EqualFold(strings.TrimSpace(turnMeta.Provider), "ollama") || d.isLocalOllamaActive()
+		if translateStreaming && splitter != nil && !usedLocalOllama {
 			for _, sentence := range splitter.Flush() {
 				sentMap := d.translateToLocalesWithWorldAndGlossary(ctx, translator, sentence, domain.DefaultLocale, activeNonEn, wp, roundGlossary)
 				for _, loc := range activeNonEn {
@@ -2816,7 +2817,9 @@ func (d *SceneDirector) executeSequentialTurns(
 					missing = append(missing, loc)
 				}
 			}
-			if len(missing) > 0 && strings.TrimSpace(fullContent) != "" {
+			// When local Ollama is handling generation, do NOT block persistence & message.stream.end
+			// on another synchronous Ollama translation call; persist immediately and translate async.
+			if len(missing) > 0 && strings.TrimSpace(fullContent) != "" && !usedLocalOllama {
 				for loc, tr := range d.translateToLocalesWithWorldAndGlossary(ctx, translator, fullContent, domain.DefaultLocale, missing, wp, roundGlossary) {
 					if tr != "" {
 						finalTranslations[loc] = tr
@@ -3819,6 +3822,11 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 			timeout = d.effectiveLLMTimeout(timeout)
 		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
+		if d.isLocalOllamaActive() {
+			// When all cloud providers are in cooldown, skip slow local Ollama for scene-transition JSON
+			// and fall back to zero-cost heuristics so local GPU time goes 100% to story generation.
+			tCtx = WithSkipLocalOllama(tCtx)
+		}
 		rawJSON, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
 		cancel()
 		if err != nil {

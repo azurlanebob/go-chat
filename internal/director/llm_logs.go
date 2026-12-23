@@ -14,7 +14,7 @@ import (
 const (
 	maxLLMLogTextBytes = 64 * 1024
 	maxLLMLogErrBytes  = 2048
-	defaultTurnBudget  = 180 * time.Second
+	defaultTurnBudget  = 10 * time.Minute
 )
 
 // ErrTurnInProgress is returned when a new player message or scene update arrives
@@ -78,6 +78,14 @@ func (d *SceneDirector) tryAcquireTurn(ctx context.Context, roomID, characterID 
 		})
 	}
 	return turnCtx, turnCancel, release, true
+}
+
+func (d *SceneDirector) isLocalOllamaActive() bool {
+	snap := d.LLMStatus()
+	if snap == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(snap.ActiveProvider), "ollama")
 }
 
 func (d *SceneDirector) hasOllamaInChain() bool {
