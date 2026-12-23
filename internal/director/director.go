@@ -1111,7 +1111,13 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	var originalPtr *string
 	if srcLocale != domain.DefaultLocale {
 		originalPtr = domain.StrPtr(content)
-		canonicalContent = d.translateWithFallbackWorldAndGlossary(ctx, content, srcLocale, domain.DefaultLocale, wp, glossary)
+		// Never block saving & displaying the player's own message on a 60s+ local Ollama call
+		// when all cloud providers are in cooldown; cloud translation still runs normally when healthy.
+		inTransCtx := ctx
+		if d.isLocalOllamaActive() {
+			inTransCtx = WithSkipLocalOllama(ctx)
+		}
+		canonicalContent = d.translateWithFallbackWorldAndGlossary(inTransCtx, content, srcLocale, domain.DefaultLocale, wp, glossary)
 	}
 
 	intent := ParseTimeIntent(content)
@@ -1149,7 +1155,11 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		}
 		d.recordMessageParticipants(ctx, userMsg, rc, speaker, false)
 		glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
-	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
+	userTransCtx := ctx
+	if d.isLocalOllamaActive() {
+		userTransCtx = WithSkipLocalOllama(ctx)
+	}
+	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
@@ -1383,7 +1393,11 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
 
 	glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
-	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
+	userTransCtx := ctx
+	if d.isLocalOllamaActive() {
+		userTransCtx = WithSkipLocalOllama(ctx)
+	}
+	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
