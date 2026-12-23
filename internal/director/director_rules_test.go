@@ -22,7 +22,7 @@ func TestGreetingFemaleElfQuestionAndEmptyLLMSpawnRecovery(t *testing.T) {
 		t.Fatalf("expected ShouldEvaluateSceneTransition(%q) = true", q)
 	}
 
-	// Case 1: LLM returns valid JSON with empty spawned_npcs (e.g. misled by prior chat) -> heuristic recovery still spawns 女精靈
+	// Case 1a (BOB-27): When LLM returns valid JSON with spawned_npcs: [], respect LLM decision and do NOT override with heuristic fallback.
 	repo := repository.NewMemoryMessageRepository()
 	mem := repository.NewMemoryCacheAndBroker()
 	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
@@ -31,13 +31,29 @@ func TestGreetingFemaleElfQuestionAndEmptyLLMSpawnRecovery(t *testing.T) {
 		resp: `{"is_transition":false,"reason":"","engaged_npc_names":[],"responding_npc_names":[],"spawned_npcs":[]}`,
 	})
 
-	msgs, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", q)
+	if _, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", q); err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if rc := d.GetOrDefaultRoom("tavern-1"); len(rc.NPCs) != 2 {
+		t.Fatalf("expected valid empty LLM spawned_npcs not to be overridden by heuristic, got %+v", rc.NPCs)
+	}
+
+	// Case 1b: When LLM errors/times out on scene transition, heuristic fallback recovers and spawns 女精靈.
+	repoErr := repository.NewMemoryMessageRepository()
+	memErr := repository.NewMemoryCacheAndBroker()
+	dErr := director.NewSceneDirector(repoErr, memErr, memErr, &spyNarratorStreamer{}, 3, nil)
+	dErr.SetTransitionCooldown(1 * time.Minute)
+	dErr.SetCompleter(&scriptCompleter{
+		err: errors.New("llm unavailable"),
+	})
+
+	msgs, err := dErr.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", q)
 	if err != nil {
 		t.Fatalf("HandleUserMessage failed: %v", err)
 	}
-	rc := d.GetOrDefaultRoom("tavern-1")
+	rc := dErr.GetOrDefaultRoom("tavern-1")
 	if len(rc.NPCs) != 3 || rc.NPCs[2].Name != "女精靈" || !rc.NPCs[2].IsEngaged {
-		t.Fatalf("expected 女精靈 to be spawned and engaged despite empty LLM spawned_npcs, got %+v", rc.NPCs)
+		t.Fatalf("expected 女精靈 to be spawned and engaged on LLM error fallback, got %+v", rc.NPCs)
 	}
 	if len(msgs) != 2 || msgs[0].SenderType != domain.SenderNarrator || msgs[1].SenderName == nil || *msgs[1].SenderName != "女精靈" {
 		t.Fatalf("expected only [narrator, 女精靈] to respond without innkeeper/knight interrupting, got %+v", msgs)

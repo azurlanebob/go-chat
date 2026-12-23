@@ -96,8 +96,7 @@ func ValidateChoreographyPlan(plan *ChoreographyPlan, presentNPCs []domain.NPC) 
 					continue
 				}
 				if strings.EqualFold(npc.ID, strings.TrimSpace(b.SpeakerID)) ||
-					strings.EqualFold(npc.Name, strings.TrimSpace(b.SpeakerName)) ||
-					(strings.TrimSpace(b.SpeakerName) != "" && isNPCNameInList(npc.Name, []string{b.SpeakerName})) {
+					isNPCAliasInList(npc, []string{b.SpeakerName}) {
 					cp := npc
 					matched = &cp
 					break
@@ -110,6 +109,9 @@ func ValidateChoreographyPlan(plan *ChoreographyPlan, presentNPCs []domain.NPC) 
 		b.SpeakerID = matched.ID
 		b.SpeakerName = matched.Name
 		b.NPC = matched
+		if !matched.CanSpeakDialogue() && (b.BeatType == BeatTypeDialogue || b.BeatType == BeatTypeInterrupt) {
+			return fmt.Errorf("beat[%d]: speaker %q is a non-speaking creature and only supports action_only", i, matched.Name)
+		}
 		if b.BeatType == BeatTypeDialogue || b.BeatType == BeatTypeInterrupt || b.BeatType == BeatTypeActionOnly {
 			npcSpeakingBeats++
 		}
@@ -263,6 +265,10 @@ func tryRuleFastPath(
 				silent = append(silent, npc.ID)
 			}
 		}
+		bt := BeatTypeDialogue
+		if !npcCopy.CanSpeakDialogue() {
+			bt = BeatTypeActionOnly
+		}
 		return &ChoreographyPlan{
 			IntentType:       IntentChat,
 			RoundMode:        RoundModeNPCBeats,
@@ -274,7 +280,7 @@ func tryRuleFastPath(
 			SilentObserveIDs: silent,
 			Beats: []BeatPlan{
 				{
-					BeatType:    BeatTypeDialogue,
+					BeatType:    bt,
 					SpeakerID:   npcCopy.ID,
 					SpeakerName: npcCopy.Name,
 					NPC:         &npcCopy,
@@ -381,8 +387,12 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		selected := d.selectEngagedNPCsForRoundWithWorld(engaged, needNarrator, priorityNPCIDs, userContent, canonicalContent, nil, history, wp)
 		for _, npc := range selected {
 			npcCopy := npc
+			bt := BeatTypeDialogue
+			if !npcCopy.CanSpeakDialogue() {
+				bt = BeatTypeActionOnly
+			}
 			plan.Beats = append(plan.Beats, BeatPlan{
-				BeatType:    BeatTypeDialogue,
+				BeatType:    bt,
 				SpeakerID:   npcCopy.ID,
 				SpeakerName: npcCopy.Name,
 				NPC:         &npcCopy,
@@ -423,6 +433,9 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		bt := BeatType(c.part)
 		if !bt.IsValid() || bt == BeatTypeNarrator {
 			bt = BeatTypeDialogue
+		}
+		if !npcCopy.CanSpeakDialogue() && (bt == BeatTypeDialogue || bt == BeatTypeInterrupt) {
+			bt = BeatTypeActionOnly
 		}
 		if len(plan.Beats) >= maxNPCBeats && (bt == BeatTypeDialogue || bt == BeatTypeInterrupt) && addedDialogue >= 1 {
 			plan.SilentObserveIDs = append(plan.SilentObserveIDs, npcCopy.ID)
@@ -508,7 +521,7 @@ func parseChoreographyPlanJSON(raw string) (*ChoreographyPlan, error) {
 }
 
 func extractJSONObject(raw string) string {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := stripThinkTags(strings.TrimSpace(raw))
 	if strings.HasPrefix(cleaned, "```") {
 		cleaned = strings.TrimPrefix(cleaned, "```json")
 		cleaned = strings.TrimPrefix(cleaned, "```JSON")
@@ -552,7 +565,8 @@ Rules:
 1. Do NOT force every NPC to speak in turn. Uninvolved NPCs stay silent.
 2. Support 0-NPC modes: "narrator_only" (pure observation/object inspection/solo action -> only "narrator" beat) or "no_reply" (pure inner monologue/self-talk -> beats: []).
 3. During fights, arguments, or tension, include "action_only" (non-verbal physical reaction) and "interrupt" beats driven by NPC life_goal, tier (companion > engaged > passive), and 6-dim personality.
-4. For "narrator" beat, speaker_id must be "narrator". For NPC beats, speaker_id must match one of the present NPC IDs below.`, worldLabel)
+4. For "narrator" beat, speaker_id must be "narrator". For NPC beats, speaker_id must match one of the present NPC IDs below.
+5. Non-speaking creatures (can_speak=false) can ONLY use "action_only" or stay silent; NEVER assign "dialogue" or "interrupt" to them.`, worldLabel)
 
 	var ub strings.Builder
 	ub.WriteString(fmt.Sprintf("Scene: location=%s, weather=%s, time=%s, narrator_hint=%v\n",
@@ -569,7 +583,9 @@ Rules:
 		} else if npc.IsEngaged {
 			tier = "engaged"
 		}
-		ub.WriteString(fmt.Sprintf("- id=%q name=%q tier=%s goal=%q\n", npc.ID, npc.Name, tier, npc.LifeGoal))
+		displayName := npc.DisplayCanonicalName()
+		ub.WriteString(fmt.Sprintf("- id=%q name=%q kind=%s can_speak=%v tier=%s goal=%q\n",
+			npc.ID, displayName, npc.EffectiveEntityKind(), npc.CanSpeakDialogue(), tier, npc.LifeGoal))
 	}
 	if len(history) > 0 {
 		ub.WriteString("Recent history:\n")

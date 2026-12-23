@@ -141,7 +141,7 @@ func TestDynamicNPCSpawningGuardrailsAndEngagement(t *testing.T) {
 	if len(spawned) != 1 {
 		t.Fatalf("expected 1 valid medieval NPC spawned (out-of-world filtered), got %d", len(spawned))
 	}
-	if spawned[0].Mobility != domain.NPCMobilityAnchored || spawned[0].HomeLocation != "新農場" || !spawned[0].IsActive || spawned[0].IsEngaged {
+	if spawned[0].Mobility != domain.NPCMobilityTransient || spawned[0].HomeLocation != "新農場" || !spawned[0].IsActive || spawned[0].IsEngaged {
 		t.Fatalf("unexpected spawned NPC state: %+v", spawned[0])
 	}
 
@@ -391,5 +391,245 @@ func TestGreetingUnspawnedFemaleElfSpawnsOnFallbackAndProperName(t *testing.T) {
 	}
 	if len(msgs2) < 2 || msgs2[0].SenderType != domain.SenderNarrator || msgs2[1].SenderName == nil || *msgs2[1].SenderName != "艾莉絲" {
 		t.Fatalf("expected narrator then 艾莉絲 to reply first, got %+v", msgs2)
+	}
+}
+
+func TestBOB27_StrictIndoorOutdoorLocationIsolation(t *testing.T) {
+	if director.LocationsMatch("港邊酒館", "港邊酒館門口") {
+		t.Fatalf("expected indoor tavern NOT to match tavern entrance")
+	}
+	if director.LocationsMatch("港邊酒館門口（港邊酒館）", "港邊酒館") {
+		t.Fatalf("expected parenthetical entrance NOT to match indoor tavern")
+	}
+	if director.LocationsMatch("港邊酒館", "馬廄") {
+		t.Fatalf("expected tavern NOT to match stables")
+	}
+	if !director.LocationsMatch("港邊酒館", "酒館") || !director.LocationsMatch("港邊酒館", "Harbor Tavern") {
+		t.Fatalf("expected canonical tavern aliases to match")
+	}
+
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &director.StubStreamer{}, 3, nil)
+	rc := d.GetOrDefaultRoom("tavern-1")
+
+	cal := domain.DefaultCalendars()["orion"]
+	delta := &director.SceneTransitionDelta{
+		IsTransition: true,
+		Location:     "港邊酒館門口",
+		Reason:       "走出酒館門口",
+	}
+	director.ApplySceneTransitionToRoom(&rc, delta, "我走到港邊酒館門口", rc.Scene.StarTimestamp, cal, false)
+
+	active := rc.ActiveNPCs()
+	if len(active) != 1 || active[0].ID != "npc-knight" {
+		t.Fatalf("expected only companion knight outside tavern door (innkeeper stays indoors), got %+v", active)
+	}
+}
+
+func TestBOB27_CoreferenceReactivationAndNoHeuristicOverride(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	d.SetTransitionCooldown(0)
+
+	// Seed existing 美麗的精靈 temporarily departed at 馬廄
+	rc := d.GetOrDefaultRoom("tavern-1")
+	rc.Scene.Location = "馬廄"
+	rc.NPCs = append(rc.NPCs, domain.NPC{
+		ID:                "npc-dyn-elf",
+		WorldID:           domain.DefaultWorldID,
+		Name:              "美麗的精靈",
+		Race:              "精靈",
+		EntityKind:        domain.NPCEntityKindSentient,
+		CanSpeak:          domain.BoolPtr(true),
+		Mobility:          domain.NPCMobilityTransient,
+		ActiveTimeSlots:   []string{"清晨", "正午", "黃昏", "深夜"},
+		HomeLocation:      "馬廄",
+		Location:          "馬廄",
+		AppearanceSummary: "銀白長髮、著綠色皮甲的精靈",
+		IsDynamic:         true,
+		IsActive:          false,
+	})
+	d.SetRoomContext(rc)
+
+	// 1. Offline heuristic must NOT spawn "精靈依然在門口等" as an NPC name
+	h := director.DetectSceneTransitionHeuristic("我直接離開往酒館的門口走。我看到精靈依然在門口等。", rc)
+	for _, sp := range h.SpawnedNPCs {
+		if strings.Contains(sp.Name, "依然") || strings.Contains(sp.Name, "門口等") {
+			t.Fatalf("heuristic must not treat narrative status clause as NPC name, got %q", sp.Name)
+		}
+	}
+	if h.Location != "港邊酒館門口" {
+		t.Fatalf("expected heuristic movement to 港邊酒館門口, got %q", h.Location)
+	}
+
+	// 2. When LLM returns reactivated_npc_ids and spawned_npcs: [], director MUST NOT override with heuristic
+	d.SetCompleter(&scriptCompleter{
+		resp: `{
+			"is_transition": true,
+			"reason": "走向酒館門口與精靈會合",
+			"location": "港邊酒館門口",
+			"reactivated_npc_ids": ["npc-dyn-elf"],
+			"engaged_npc_names": ["美麗的精靈"],
+			"responding_npc_names": ["美麗的精靈"],
+			"spawned_npcs": []
+		}`,
+	})
+
+	_, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我直接離開往酒館的門口走。我看到精靈依然在門口等。我開口道：抱歉，我睡過頭了。")
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+
+	after := d.GetOrDefaultRoom("tavern-1")
+	if len(after.NPCs) != 3 {
+		t.Fatalf("expected no duplicate elf spawned (total 3 NPCs), got %d: %+v", len(after.NPCs), after.NPCs)
+	}
+	var foundElf *domain.NPC
+	for i := range after.NPCs {
+		if after.NPCs[i].ID == "npc-dyn-elf" {
+			foundElf = &after.NPCs[i]
+		}
+	}
+	if foundElf == nil || !foundElf.IsActive || foundElf.Location != "港邊酒館門口" {
+		t.Fatalf("expected 美麗的精靈 reactivated at 港邊酒館門口, got %+v", foundElf)
+	}
+}
+
+func TestBOB27_CreatureNonSpeakingIsolationAndAnimalAvatar(t *testing.T) {
+	rc := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館門口", Weather: "晴朗微風", TimeOfDay: "清晨"},
+	}
+	delta := &director.SceneTransitionDelta{
+		IsTransition: false,
+		SpawnedNPCs: []director.SpawnedNPCSpec{
+			{
+				Name:              "小白狗",
+				Race:              "人類", // even if an LLM mistakenly passes 人類, creature inference fixes it to 狗!
+				EntityKind:        "creature",
+				CanSpeak:          domain.BoolPtr(false),
+				AppearanceSummary: "一隻毛色純白的小型犬，正低頭聞著氣味",
+			},
+		},
+	}
+	cal := domain.DefaultCalendars()["orion"]
+	_, spawned, _ := director.ApplySceneTransitionToRoom(&rc, delta, "門口的地上有一隻小白狗", 570241110, cal, false)
+	if len(spawned) != 1 {
+		t.Fatalf("expected 1 creature spawned, got %d", len(spawned))
+	}
+	dog := spawned[0]
+	if dog.EffectiveEntityKind() != domain.NPCEntityKindCreature || dog.CanSpeakDialogue() {
+		t.Fatalf("expected creature with can_speak=false, got kind=%q canSpeak=%v", dog.EffectiveEntityKind(), dog.CanSpeakDialogue())
+	}
+	if dog.Race != "狗" {
+		t.Fatalf("expected creature race '狗' (never '人類'), got %q", dog.Race)
+	}
+	if dog.NaturalLifespanYears < 12 || dog.NaturalLifespanYears > 18 || dog.AgeAtSpawn < 1 || dog.AgeAtSpawn >= dog.NaturalLifespanYears {
+		t.Fatalf("expected realistic dog lifespan/age, got age=%d lifespan=%d", dog.AgeAtSpawn, dog.NaturalLifespanYears)
+	}
+
+	// Animal visual prompt must NOT use human upper body portrait
+	wp := domain.DefaultMedievalWorldPack()
+	seedPrompt := director.BuildDefaultAppearanceSeedPromptWithWorld(dog, &wp)
+	finalPrompt := director.BuildAvatarVisualPromptWithWorld(seedPrompt, "", &wp)
+	if !strings.Contains(strings.ToLower(finalPrompt), "dog") || strings.Contains(strings.ToLower(finalPrompt), "upper body portrait") {
+		t.Fatalf("expected realistic animal photography prompt without upper body portrait, got %q", finalPrompt)
+	}
+
+	// Choreography validator must reject dialogue/interrupt for creatures and allow action_only
+	badPlan := &director.ChoreographyPlan{
+		IntentType: director.IntentChat,
+		RoundMode:  director.RoundModeNPCBeats,
+		Beats: []director.BeatPlan{
+			{BeatType: director.BeatTypeDialogue, SpeakerID: dog.ID, SpeakerName: dog.Name},
+		},
+	}
+	if err := director.ValidateChoreographyPlan(badPlan, rc.ActiveNPCs()); err == nil {
+		t.Fatalf("expected ValidateChoreographyPlan to reject dialogue beat for non-speaking creature")
+	}
+
+	goodPlan := &director.ChoreographyPlan{
+		IntentType: director.IntentChat,
+		RoundMode:  director.RoundModeNPCBeats,
+		Beats: []director.BeatPlan{
+			{BeatType: director.BeatTypeActionOnly, SpeakerID: dog.ID, SpeakerName: dog.Name},
+		},
+	}
+	if err := director.ValidateChoreographyPlan(goodPlan, rc.ActiveNPCs()); err != nil {
+		t.Fatalf("expected ValidateChoreographyPlan to accept action_only beat for creature, got %v", err)
+	}
+}
+
+func TestBOB27_TransientNPCRotationAndTimelineIsolation(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+	day1Evening := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 18, Minute: 30}
+	day3Morning := domain.StarTime{Year: 1100, Month: 1, Day: 3, Hour: 6, Minute: 0}
+
+	baseNPCs := []domain.NPC{
+		{
+			ID:           "npc-innkeeper",
+			Name:         "老闆娘・艾琳",
+			Mobility:     domain.NPCMobilityAnchored,
+			HomeLocation: "港邊酒館",
+			Location:     "港邊酒館",
+			IsActive:     true,
+		},
+		{
+			ID:           "npc-knight",
+			Name:         "流浪劍士・雷恩",
+			Mobility:     domain.NPCMobilityCompanion,
+			HomeLocation: "港邊酒館",
+			Location:     "港邊酒館",
+			IsActive:     true,
+		},
+		{
+			ID:                       "npc-dyn-dwarf",
+			Name:                     "矮人酒客",
+			Race:                     "矮人",
+			Mobility:                 domain.NPCMobilityTransient,
+			ActiveTimeSlots:          []string{"黃昏", "深夜"},
+			ActiveUntilStarTimestamp: day1Evening.ToTimestamp() + 18*60,
+			HomeLocation:             "港邊酒館",
+			Location:                 "港邊酒館",
+			IsDynamic:                true,
+			DiscoveredStarTimestamp:  day1Evening.ToTimestamp(),
+			IsActive:                 true,
+		},
+	}
+
+	// Character A at Day 3 Morning (06:00, 清晨) -> transient tavern drinker rotates out; innkeeper & knight stay!
+	rcA := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene: domain.SceneSnapshot{
+			Location:      "港邊酒館",
+			TimeOfDay:     "清晨",
+			StarTime:      &day3Morning,
+			StarTimestamp: day3Morning.ToTimestamp(),
+		},
+		NPCs: append([]domain.NPC(nil), baseNPCs...),
+	}
+	director.ApplyNPCScheduleAndLocationFilter(&rcA, day3Morning.ToTimestamp(), "清晨", nil, &wp)
+	activeA := rcA.ActiveNPCs()
+	if len(activeA) != 2 {
+		t.Fatalf("expected 2 active NPCs (innkeeper + companion) on Day 3 morning, got %d: %+v", len(activeA), activeA)
+	}
+
+	// Character B still at Day 1 Evening (18:30, 黃昏) -> transient tavern drinker remains present!
+	rcB := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene: domain.SceneSnapshot{
+			Location:      "港邊酒館",
+			TimeOfDay:     "黃昏",
+			StarTime:      &day1Evening,
+			StarTimestamp: day1Evening.ToTimestamp(),
+		},
+		NPCs: append([]domain.NPC(nil), baseNPCs...),
+	}
+	director.ApplyNPCScheduleAndLocationFilter(&rcB, day1Evening.ToTimestamp(), "黃昏", nil, &wp)
+	activeB := rcB.ActiveNPCs()
+	if len(activeB) != 3 {
+		t.Fatalf("expected all 3 NPCs active for Day 1 evening timeline, got %d: %+v", len(activeB), activeB)
 	}
 }

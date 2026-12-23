@@ -233,6 +233,9 @@ func (g *DefaultLayer1Gatekeeper) ValidateRound(
 		beat.SpeakerName = npc.Name
 		npcCopy := npc
 		beat.NPC = &npcCopy
+		if !npc.CanSpeakDialogue() && (beat.BeatType == BeatTypeDialogue || beat.BeatType == BeatTypeInterrupt) {
+			beat.BeatType = BeatTypeActionOnly
+		}
 		filtered = append(filtered, beat)
 	}
 
