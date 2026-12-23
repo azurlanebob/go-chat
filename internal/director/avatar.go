@@ -238,6 +238,24 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 	}
 
 	combined := npc.Name + " " + npc.AppearanceSummary
+	isCreature := npc.EffectiveEntityKind() == domain.NPCEntityKindCreature || (wp != nil && wp.IsCreatureRace(npc.Race))
+	if isCreature {
+		var cTraits []string
+		cTraits = append(cTraits, raceDesc)
+		for _, pair := range traitPairs {
+			if pair.Keyword != "" && strings.Contains(combined, pair.Keyword) {
+				cTraits = append(cTraits, pair.English)
+			}
+		}
+		if strings.Contains(combined, "白") && !strings.Contains(strings.Join(cTraits, " "), "white") {
+			cTraits = append(cTraits, "white fur")
+		}
+		if strings.Contains(combined, "黑") && !strings.Contains(strings.Join(cTraits, " "), "black") {
+			cTraits = append(cTraits, "black coat")
+		}
+		return "raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", ")
+	}
+
 	genderCue := ""
 	switch {
 	case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "老闆娘") || strings.Contains(strings.ToLower(combined), "female") || strings.Contains(strings.ToLower(combined), "woman"):
@@ -362,10 +380,30 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 		parts = append(parts, delta)
 	}
 	finalPos, _ := BuildLayeredVisualPromptsWithWorld(strings.Join(parts, ", "), "", wp)
+	if isCreatureVisualPrompt(seedPrompt, wp) {
+		finalPos = strings.ReplaceAll(finalPos, "upper body portrait, ", "")
+		finalPos = strings.ReplaceAll(finalPos, ", upper body portrait", "")
+		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "realistic animal photography, natural fur and coat texture")
+	}
 	if len(finalPos) > 1800 {
 		finalPos = finalPos[:1800]
 	}
 	return finalPos
+}
+
+func isCreatureVisualPrompt(seedPrompt string, wp *domain.WorldPack) bool {
+	lower := strings.ToLower(seedPrompt)
+	if strings.Contains(lower, "animal photograph") || strings.Contains(lower, "village dog") || strings.Contains(lower, "medieval horse") || strings.Contains(lower, "wild animal") {
+		return true
+	}
+	if wp != nil {
+		for _, r := range wp.Races {
+			if r.IsCreature() && strings.TrimSpace(r.VisualPromptEN) != "" && strings.Contains(lower, strings.ToLower(r.VisualPromptEN)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MedievalNPCTagTable provides Phase-1 English visual tags for visible-only medieval NPC traits.

@@ -22,6 +22,21 @@ type WorldAwareTranslator interface {
 	TranslateWithWorld(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack) (string, error)
 }
 
+// GlossaryEntry maps a canonical English proper noun to its localized forms in the current scene,
+// preventing literal mis-translation (e.g. "雷恩" -> "rain") or re-transliteration (e.g. "Raine" -> "阮").
+type GlossaryEntry struct {
+	Category       string
+	Canonical      string
+	ShortCanonical string
+	Translations   map[string]string
+	ShortAliases   map[string]string
+}
+
+// GlossaryAwareTranslator extends WorldAwareTranslator with spoiler-free per-scene proper noun locking.
+type GlossaryAwareTranslator interface {
+	TranslateWithWorldAndGlossary(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack, glossary []GlossaryEntry) (string, error)
+}
+
 // LLMTranslator implements Translator via an LLMCompleter using structured JSON responses.
 type LLMTranslator struct {
 	completer LLMCompleter
@@ -40,18 +55,24 @@ func (t *LLMTranslator) Translate(ctx context.Context, text, sourceLocale, targe
 }
 
 func (t *LLMTranslator) TranslateWithWorld(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack) (string, error) {
+	return t.TranslateWithWorldAndGlossary(ctx, text, sourceLocale, targetLocale, wp, nil)
+}
+
+func (t *LLMTranslator) TranslateWithWorldAndGlossary(ctx context.Context, text, sourceLocale, targetLocale string, wp *domain.WorldPack, glossary []GlossaryEntry) (string, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || t == nil || t.completer == nil {
 		return text, nil
 	}
 	dst := domain.NormalizeLocale(targetLocale)
 	rawSrc := strings.TrimSpace(sourceLocale)
+	srcNorm := ""
 	srcLabel := "the original language"
 	if rawSrc != "" && !strings.EqualFold(rawSrc, "auto") {
 		src := domain.NormalizeLocale(rawSrc)
 		if src == dst {
 			return text, nil
 		}
+		srcNorm = src
 		srcLabel = fmt.Sprintf("%s (%s)", domain.LocaleDisplayName(src), src)
 	}
 
@@ -70,17 +91,23 @@ func (t *LLMTranslator) TranslateWithWorld(ctx context.Context, text, sourceLoca
 		toneContext = fmt.Sprintf("for the roleplaying world %q (%s). Preserve character tone, world-specific terminology, proper nouns, and punctuation naturally.", wp.DisplayName, wp.Genre)
 	}
 
+	properNounRule := buildProperNounRule(dst)
+	glossaryBlock := formatGlossaryPrompt(glossary, srcNorm, dst)
+
 	sysPrompt := fmt.Sprintf(
 		`You are the literary localization engine %s
 Translate the user-provided text from %s into natural, immersive %s (%s).
 Rules:
 1. Preserve character tone, world-specific terminology, proper nouns, and punctuation naturally.%s
-3. Output strictly valid JSON with a single key "translated_text" and nothing else:
+%s%s
+Output strictly valid JSON with a single key "translated_text" and nothing else:
 {"translated_text": "..."}`,
 		toneContext,
 		srcLabel,
 		domain.LocaleDisplayName(dst), dst,
 		scriptRule,
+		properNounRule,
+		glossaryBlock,
 	)
 
 	raw, err := t.completer.Complete(WithOllamaFormat(ctx, "json"), sysPrompt, trimmed)
@@ -94,8 +121,121 @@ Rules:
 	return parsed, nil
 }
 
+func buildProperNounRule(dst string) string {
+	if dst == domain.DefaultLocale {
+		return `3. PROPER NOUN & NAME RULE: Any term listed in the [PROPER NOUN GLOSSARY] below MUST be mapped verbatim to its exact canonical English name (NEVER literally translate a person's name as a common noun, e.g., never turn a character name into "rain" or another unrelated word). For any NEW or unlisted character/place proper name, use a consistent, natural English phonetic transliteration (never literal-word translation, and NEVER append original-script parentheses like "(...)").`
+	}
+	return `3. PROPER NOUN & NAME RULE: Any proper noun or character name matching the [PROPER NOUN GLOSSARY] below MUST be rendered verbatim as its specified target-language form (NEVER re-transliterate into a different homophone or alter the locked name). Keep any unlisted character names consistently transliterated in the target script.`
+}
+
+func formatGlossaryPrompt(glossary []GlossaryEntry, srcLocale, dstLocale string) string {
+	if len(glossary) == 0 {
+		return ""
+	}
+	var lines []string
+	seen := make(map[string]struct{}, len(glossary))
+	for _, g := range glossary {
+		canonical := strings.TrimSpace(g.Canonical)
+		shortCanonical := strings.TrimSpace(g.ShortCanonical)
+		if canonical == "" && shortCanonical == "" && len(g.Translations) == 0 {
+			continue
+		}
+		cat := strings.TrimSpace(g.Category)
+		if cat == "" {
+			cat = "proper_noun"
+		}
+
+		if dstLocale == domain.DefaultLocale {
+			if canonical == "" {
+				continue
+			}
+			var srcTerms []string
+			srcSeen := make(map[string]struct{})
+			addSrc := func(s string) {
+				s = strings.TrimSpace(s)
+				if s == "" || strings.EqualFold(s, canonical) || strings.EqualFold(s, shortCanonical) {
+					return
+				}
+				k := strings.ToLower(s)
+				if _, ok := srcSeen[k]; ok {
+					return
+				}
+				srcSeen[k] = struct{}{}
+				srcTerms = append(srcTerms, fmt.Sprintf("%q", s))
+			}
+			if srcLocale != "" {
+				addSrc(g.Translations[srcLocale])
+				addSrc(g.ShortAliases[srcLocale])
+			}
+			for _, v := range g.Translations {
+				addSrc(v)
+			}
+			for _, v := range g.ShortAliases {
+				addSrc(v)
+			}
+			if len(srcTerms) == 0 {
+				continue
+			}
+			targetDesc := fmt.Sprintf("%q", canonical)
+			if shortCanonical != "" && !strings.EqualFold(shortCanonical, canonical) {
+				targetDesc = fmt.Sprintf("%q (short name: %q)", canonical, shortCanonical)
+			}
+			line := fmt.Sprintf("- [%s] %s -> MUST translate as %s", cat, strings.Join(srcTerms, " / "), targetDesc)
+			if _, ok := seen[line]; !ok {
+				seen[line] = struct{}{}
+				lines = append(lines, line)
+			}
+			continue
+		}
+
+		targetFull := strings.TrimSpace(g.Translations[dstLocale])
+		targetShort := strings.TrimSpace(g.ShortAliases[dstLocale])
+		if targetFull == "" && targetShort == "" {
+			continue
+		}
+		var srcTerms []string
+		srcSeen := make(map[string]struct{})
+		addSrc := func(s string) {
+			s = strings.TrimSpace(s)
+			if s == "" || strings.EqualFold(s, targetFull) || strings.EqualFold(s, targetShort) {
+				return
+			}
+			k := strings.ToLower(s)
+			if _, ok := srcSeen[k]; ok {
+				return
+			}
+			srcSeen[k] = struct{}{}
+			srcTerms = append(srcTerms, fmt.Sprintf("%q", s))
+		}
+		addSrc(canonical)
+		addSrc(shortCanonical)
+		if srcLocale != "" && srcLocale != domain.DefaultLocale {
+			addSrc(g.Translations[srcLocale])
+			addSrc(g.ShortAliases[srcLocale])
+		}
+		if len(srcTerms) == 0 {
+			continue
+		}
+		targetDesc := fmt.Sprintf("%q", targetFull)
+		if targetShort != "" && !strings.EqualFold(targetShort, targetFull) {
+			targetDesc = fmt.Sprintf("%q (short name: %q)", targetFull, targetShort)
+		} else if targetFull == "" {
+			targetDesc = fmt.Sprintf("%q", targetShort)
+		}
+		line := fmt.Sprintf("- [%s] %s -> MUST translate as %s", cat, strings.Join(srcTerms, " / "), targetDesc)
+		if _, ok := seen[line]; !ok {
+			seen[line] = struct{}{}
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n\n[PROPER NOUN GLOSSARY — STRICT LOCK]\n" + strings.Join(lines, "\n")
+}
+
 func parseTranslatedJSON(raw string) string {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := stripThinkTags(strings.TrimSpace(raw))
 	if cleaned == "" {
 		return ""
 	}
@@ -125,6 +265,7 @@ func parseTranslatedJSON(raw string) string {
 				if v := strings.TrimSpace(payload.Text); v != "" {
 					return v
 				}
+				return ""
 			}
 		}
 	}

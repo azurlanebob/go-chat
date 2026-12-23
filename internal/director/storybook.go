@@ -22,6 +22,7 @@ func AssignNPCAgeAndLifespan(npc *domain.NPC, requestedAge int, spawnStarTs int6
 		spawnStarTs = pack.DefaultStartTime().ToTimestamp()
 	}
 
+	isCreature := npc.EffectiveEntityKind() == domain.NPCEntityKindCreature || pack.IsCreatureRace(npc.Race)
 	_, minLife, maxLife := pack.LifespanRangeForRace(npc.Race)
 	if maxLife < minLife {
 		maxLife = minLife
@@ -35,23 +36,52 @@ func AssignNPCAgeAndLifespan(npc *domain.NPC, requestedAge int, spawnStarTs int6
 	if lifeSpanRange > 1 {
 		rolledLifespan = minLife + int(absSeed%int64(lifeSpanRange))
 	}
-	if rolledLifespan < 20 {
+	if isCreature {
+		if rolledLifespan < 3 {
+			rolledLifespan = 3
+		}
+	} else if rolledLifespan < 20 {
 		rolledLifespan = 20
 	}
 
 	age := requestedAge
 	if age <= 0 {
-		age = inferAgeFromNPCCues(*npc, rolledLifespan, absSeed)
+		if isCreature {
+			minAnimalAge := rolledLifespan / 6
+			if minAnimalAge < 1 {
+				minAnimalAge = 1
+			}
+			span := rolledLifespan/2 - minAnimalAge + 1
+			if span < 1 {
+				span = 1
+			}
+			age = minAnimalAge + int(absSeed%int64(span))
+		} else {
+			age = inferAgeFromNPCCues(*npc, rolledLifespan, absSeed)
+		}
 	}
-	maxAliveAge := rolledLifespan - 1
-	if maxAliveAge < 18 {
-		maxAliveAge = 18
-	}
-	if age < 16 {
-		age = 16
-	}
-	if age > maxAliveAge {
-		age = maxAliveAge
+	if isCreature {
+		maxAliveAge := rolledLifespan - 1
+		if maxAliveAge < 1 {
+			maxAliveAge = 1
+		}
+		if age < 1 {
+			age = 1
+		}
+		if age > maxAliveAge {
+			age = maxAliveAge
+		}
+	} else {
+		maxAliveAge := rolledLifespan - 1
+		if maxAliveAge < 18 {
+			maxAliveAge = 18
+		}
+		if age < 16 {
+			age = 16
+		}
+		if age > maxAliveAge {
+			age = maxAliveAge
+		}
 	}
 
 	npc.AgeAtSpawn = age

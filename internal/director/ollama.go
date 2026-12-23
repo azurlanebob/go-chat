@@ -315,7 +315,7 @@ func (o *OllamaProvider) StreamTurn(ctx context.Context, room domain.RoomContext
 	think := OllamaThinkFromContext(ctx)
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorld(history, wp)
+	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	release, err := o.acquireVRAM(ctx)

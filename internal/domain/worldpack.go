@@ -11,12 +11,27 @@ const DefaultWorldID = "world_medieval"
 type WorldRace struct {
 	Key                  string            `json:"key"`
 	Label                string            `json:"label"`
+	Playable             *bool             `json:"playable,omitempty"`
+	EntityKind           string            `json:"entity_kind,omitempty"` // "sentient" (default) | "creature"
 	Translations         map[string]string `json:"translations,omitempty"`
 	PublicDescription    string            `json:"public_description,omitempty"`
 	VisualTraits         string            `json:"visual_traits,omitempty"`
 	VisualPromptEN       string            `json:"visual_prompt_en,omitempty"`
 	NaturalLifespanYears int               `json:"natural_lifespan_years,omitempty"`
 	LifespanVariancePct  int               `json:"lifespan_variance_pct,omitempty"`
+}
+
+// IsPlayable reports whether players can select this race during character creation.
+func (r WorldRace) IsPlayable() bool {
+	if r.Playable != nil && !*r.Playable {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(r.EntityKind), NPCEntityKindCreature)
+}
+
+// IsCreature reports whether this race represents a non-sentient creature/animal.
+func (r WorldRace) IsCreature() bool {
+	return strings.EqualFold(strings.TrimSpace(r.EntityKind), NPCEntityKindCreature)
 }
 
 // DisplayName returns the localized label if available, falling back to Label or Key.
@@ -66,7 +81,9 @@ type WorldDefaultScene struct {
 // WorldDefaultNPC defines a baseline NPC seeded for a world when DB room_npcs is empty.
 type WorldDefaultNPC struct {
 	ID                   string                  `json:"id"`
+	CanonicalName        string                  `json:"canonical_name,omitempty"`
 	Name                 string                  `json:"name"`
+	Translations         map[string]string       `json:"translations,omitempty"`
 	Race                 string                  `json:"race"`
 	AgeAtSpawn           int                     `json:"age_at_spawn,omitempty"`
 	NaturalLifespanYears int                     `json:"natural_lifespan_years,omitempty"`
@@ -219,11 +236,21 @@ func (w WorldPack) FindRace(race string) (WorldRace, bool) {
 	return WorldRace{}, false
 }
 
+// IsCreatureRace reports whether the named race is configured as a non-sentient creature.
+func (w WorldPack) IsCreatureRace(race string) bool {
+	if r, ok := w.FindRace(race); ok {
+		return r.IsCreature()
+	}
+	return false
+}
+
 // LifespanRangeForRace returns the configured base lifespan and ±variance min/max years for a race.
 func (w WorldPack) LifespanRangeForRace(race string) (baseYears int, minYears int, maxYears int) {
 	baseYears = 100
 	variancePct := 20
+	isCreature := false
 	if r, ok := w.FindRace(race); ok {
+		isCreature = r.IsCreature()
 		if r.NaturalLifespanYears > 0 {
 			baseYears = r.NaturalLifespanYears
 		}
@@ -235,11 +262,18 @@ func (w WorldPack) LifespanRangeForRace(race string) (baseYears int, minYears in
 	if delta < 1 {
 		delta = 1
 	}
+	minFloor := 20
+	if isCreature || baseYears < 25 {
+		minFloor = 1
+	}
 	minYears = baseYears - delta
-	if minYears < 20 {
-		minYears = 20
+	if minYears < minFloor {
+		minYears = minFloor
 	}
 	maxYears = baseYears + delta
+	if maxYears < minYears {
+		maxYears = minYears
+	}
 	return baseYears, minYears, maxYears
 }
 
@@ -487,7 +521,7 @@ func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 		home := fallbackNonEmpty(tpl.HomeLocation, sceneLocation)
 		loc := home
 		isCompanion := tpl.Mobility == NPCMobilityCompanion
-		present := isCompanion || strings.EqualFold(strings.TrimSpace(home), strings.TrimSpace(sceneLocation)) || strings.Contains(sceneLocation, home) || strings.Contains(home, sceneLocation)
+		present := isCompanion || strings.EqualFold(strings.TrimSpace(home), strings.TrimSpace(sceneLocation))
 		if isCompanion {
 			loc = sceneLocation
 		}
@@ -504,10 +538,19 @@ func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 		birthTs := defaultStartTs - int64(age)*MinutesPerYear
 		expectedDeathTs := birthTs + int64(lifespan)*MinutesPerYear
 
+		var trMap map[string]string
+		if len(tpl.Translations) > 0 {
+			trMap = make(map[string]string, len(tpl.Translations))
+			for k, v := range tpl.Translations {
+				trMap[k] = v
+			}
+		}
 		out = append(out, NPC{
 			ID:                         tpl.ID,
 			WorldID:                    w.ID,
+			CanonicalName:              tpl.CanonicalName,
 			Name:                       tpl.Name,
+			Translations:               trMap,
 			Race:                       race,
 			AgeAtSpawn:                 age,
 			BirthStarTimestamp:         birthTs,

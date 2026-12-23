@@ -374,11 +374,13 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 	}
 	locName := fallbackStrRepo(locationName, locationID)
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, world_id, name, COALESCE(race, ''), COALESCE(age_at_spawn, 0), COALESCE(birth_star_timestamp, 0),
+		SELECT id, world_id, name, COALESCE(race, ''), COALESCE(entity_kind, 'sentient'), COALESCE(can_speak, 1),
+		       COALESCE(age_at_spawn, 0), COALESCE(birth_star_timestamp, 0),
 		       COALESCE(natural_lifespan_years, 0), COALESCE(expected_death_star_timestamp, 0), COALESCE(death_star_timestamp, 0),
 		       COALESCE(rpg_class, ''), COALESCE(avatar_url, ''), COALESCE(persona_prompt, ''), COALESCE(speaking_style, ''),
 		       COALESCE(life_goal, ''), COALESCE(short_term_goal, ''), personality_profile, COALESCE(surface_persona, ''),
-		       anomalies, COALESCE(mobility, 'anchored'), COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
+		       anomalies, COALESCE(mobility, 'anchored'), active_time_slots, COALESCE(active_until_star_timestamp, 0),
+		       COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
 		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, '')
 		FROM npcs
 		WHERE world_id = ? AND (home_location = ? OR home_location = ?)
@@ -393,18 +395,32 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 	for rows.Next() {
 		var (
 			npc          domain.NPC
+			canSpeakFlag bool
+			timeSlotsRaw []byte
 			profileRaw   []byte
 			anomaliesRaw []byte
 		)
 		if err := rows.Scan(
-			&npc.ID, &npc.WorldID, &npc.Name, &npc.Race, &npc.AgeAtSpawn, &npc.BirthStarTimestamp,
+			&npc.ID, &npc.WorldID, &npc.Name, &npc.Race, &npc.EntityKind, &canSpeakFlag,
+			&npc.AgeAtSpawn, &npc.BirthStarTimestamp,
 			&npc.NaturalLifespanYears, &npc.ExpectedDeathStarTimestamp, &npc.DeathStarTimestamp,
 			&npc.RPGClass, &npc.AvatarURL, &npc.PersonaPrompt, &npc.SpeakingStyle,
 			&npc.LifeGoal, &npc.ShortTermGoal, &profileRaw, &npc.SurfacePersona,
-			&anomaliesRaw, &npc.Mobility, &npc.HomeLocation, &npc.AppearanceSummary,
+			&anomaliesRaw, &npc.Mobility, &timeSlotsRaw, &npc.ActiveUntilStarTimestamp,
+			&npc.HomeLocation, &npc.AppearanceSummary,
 			&npc.AppearanceSeedPrompt, &npc.VisualSeed, &npc.IsDynamic, &npc.SpawnedRoomID,
 		); err != nil {
 			return nil, err
+		}
+		if npc.EffectiveEntityKind() == domain.NPCEntityKindCreature {
+			canSpeakFlag = false
+		}
+		npc.CanSpeak = domain.BoolPtr(canSpeakFlag)
+		if len(timeSlotsRaw) > 0 {
+			var slots []string
+			if json.Unmarshal(timeSlotsRaw, &slots) == nil {
+				npc.ActiveTimeSlots = slots
+			}
 		}
 		if len(profileRaw) > 0 {
 			var prof domain.NPCPersonalityProfile
