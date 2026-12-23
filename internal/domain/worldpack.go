@@ -66,7 +66,9 @@ type WorldDefaultScene struct {
 // WorldDefaultNPC defines a baseline NPC seeded for a world when DB room_npcs is empty.
 type WorldDefaultNPC struct {
 	ID                   string                  `json:"id"`
+	CanonicalName        string                  `json:"canonical_name,omitempty"`
 	Name                 string                  `json:"name"`
+	Translations         map[string]string       `json:"translations,omitempty"`
 	Race                 string                  `json:"race"`
 	AgeAtSpawn           int                     `json:"age_at_spawn,omitempty"`
 	NaturalLifespanYears int                     `json:"natural_lifespan_years,omitempty"`
@@ -504,10 +506,19 @@ func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 		birthTs := defaultStartTs - int64(age)*MinutesPerYear
 		expectedDeathTs := birthTs + int64(lifespan)*MinutesPerYear
 
+		var trMap map[string]string
+		if len(tpl.Translations) > 0 {
+			trMap = make(map[string]string, len(tpl.Translations))
+			for k, v := range tpl.Translations {
+				trMap[k] = v
+			}
+		}
 		out = append(out, NPC{
 			ID:                         tpl.ID,
 			WorldID:                    w.ID,
+			CanonicalName:              tpl.CanonicalName,
 			Name:                       tpl.Name,
+			Translations:               trMap,
 			Race:                       race,
 			AgeAtSpawn:                 age,
 			BirthStarTimestamp:         birthTs,

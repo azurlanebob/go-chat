@@ -590,8 +590,12 @@ func buildDecisionInput(req DecisionRequest) string {
 				personality = fmt.Sprintf("courage=%d,suspicion=%d,proactivity=%d,altruism=%d,extroversion=%d,directness=%d",
 					cp.Courage, cp.EffectiveSuspicion(), cp.Proactivity, cp.Altruism, cp.Extroversion, cp.Directness)
 			}
+			displayName := npc.DisplayCanonicalName()
+			if short := npc.ShortCanonicalName(); short != "" && short != displayName {
+				displayName = fmt.Sprintf("%s (short: %s)", displayName, short)
+			}
 			sb.WriteString(fmt.Sprintf("- %s (tier=%s, race=%s, goal=%q, %s)\n",
-				npc.Name, tier, fallbackStr(npc.Race, "unknown"), fallbackStr(npc.LifeGoal, ""), personality))
+				displayName, tier, fallbackStr(npc.Race, "unknown"), fallbackStr(npc.LifeGoal, ""), personality))
 		}
 	}
 

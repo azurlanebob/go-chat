@@ -160,7 +160,7 @@ func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext
 	started := time.Now()
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorld(history, wp)
+	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{
@@ -280,7 +280,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if len(turn.PassiveNPCs) > 0 {
 			var pNames []string
 			for _, p := range turn.PassiveNPCs {
-				desc := p.Name
+				desc := p.DisplayCanonicalName()
 				if p.AppearanceSummary != "" {
 					desc += "（" + p.AppearanceSummary + "）"
 				}
@@ -298,12 +298,27 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		return nsb.String()
 	}
 
+	npcSpeakerName := turn.SenderName
+	npcShortName := ""
+	if turn.NPC != nil {
+		if c := turn.NPC.DisplayCanonicalName(); c != "" {
+			npcSpeakerName = c
+		}
+		if s := turn.NPC.ShortCanonicalName(); s != "" && s != npcSpeakerName {
+			npcShortName = s
+		}
+	}
+	speakerLabel := npcSpeakerName
+	if npcShortName != "" {
+		speakerLabel = fmt.Sprintf("%s (short name: %s)", npcSpeakerName, npcShortName)
+	}
+
 	var sb strings.Builder
 	if worldIntro != "" {
 		sb.WriteString(worldIntro)
 	}
 	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
-		turn.SenderName, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
+		speakerLabel, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
 
 	if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
 		sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
@@ -345,7 +360,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（僅肉眼可見特徵，不含未知姓名與真實年齡）】\n")
 		sb.WriteString(formatVisibilityProfileWithWorld(turn.Speaker, wp))
 
-		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依%s時間記錄）】\n", turn.SenderName, eraLabel))
+		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依%s時間記錄）】\n", npcSpeakerName, eraLabel))
 		if len(turn.KnownFacts) == 0 {
 			sb.WriteString(fmt.Sprintf("你目前尚未得知該角色任何姓名、確切歲數、秘密、出身或隱藏能力，只能稱呼對方為「%s／閣下」，並從上述肉眼可見外觀與現場對話判斷。", actorLabel))
 		} else {
@@ -371,16 +386,16 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	var otherNames []string
 	for _, other := range room.NPCs {
 		if other.ID != turn.SenderID && other.IsPresentInScene() {
-			otherNames = append(otherNames, other.Name)
+			otherNames = append(otherNames, other.DisplayCanonicalName())
 		}
 	}
 	if len(otherNames) > 0 {
 		otherList := strings.Join(otherNames, "、")
 		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！系統會另外安排在場其他角色（%s）以及場景旁白各自發言，因此你只能描寫「%s」自己的神情、動作與台詞。嚴禁替任何其他 NPC（如%s）、場景旁白或%s描寫動作、心理活動或代為說台詞！",
-			turn.SenderName, otherList, turn.SenderName, otherList, actorLabel))
+			npcSpeakerName, otherList, npcSpeakerName, otherList, actorLabel))
 	} else {
 		sb.WriteString(fmt.Sprintf("\n\n【單一角色發言鐵則】你只扮演「%s」本人！你只能描寫「%s」自己的神情、動作與台詞，嚴禁替其他 NPC、場景旁白或%s描寫動作或代為說台詞！",
-			turn.SenderName, turn.SenderName, actorLabel))
+			npcSpeakerName, npcSpeakerName, actorLabel))
 	}
 
 	if len(turn.FactNotes) > 0 {
@@ -390,15 +405,15 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
 
 	if turn.BeatType == BeatTypeActionOnly {
-		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s clutches the lute and steps back*), with ZERO spoken dialogue.", turn.SenderName, turn.SenderName))
+		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s clutches the lute and steps back*), with ZERO spoken dialogue.", npcSpeakerName, npcSpeakerName))
 		return sb.String()
 	}
 	if turn.BeatType == BeatTypeInterrupt {
-		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", turn.SenderName, turn.SenderName))
+		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", npcSpeakerName, npcSpeakerName))
 		return sb.String()
 	}
 
-	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", turn.SenderName, turn.SenderName))
+	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", npcSpeakerName, npcSpeakerName))
 	return sb.String()
 }
 
@@ -558,9 +573,19 @@ func formatLearnedDateWithWorld(f domain.NPCKnowledgeFact, wp *domain.WorldPack)
 }
 
 func buildHistoryPromptWithWorld(history []domain.Message, wp *domain.WorldPack) string {
+	return buildHistoryPromptWithWorldAndNPCs(history, wp, nil)
+}
+
+func buildHistoryPromptWithWorldAndNPCs(history []domain.Message, wp *domain.WorldPack, npcs []domain.NPC) string {
 	actorLabel := "旅人"
 	if wp != nil {
 		actorLabel = wp.ActorFallbackLabel()
+	}
+	npcCanonicalByID := make(map[string]string, len(npcs))
+	for _, n := range npcs {
+		if n.ID != "" {
+			npcCanonicalByID[n.ID] = n.DisplayCanonicalName()
+		}
 	}
 	var sb strings.Builder
 	sb.WriteString("最近對話紀錄：\n")
@@ -569,6 +594,8 @@ func buildHistoryPromptWithWorld(history []domain.Message, wp *domain.WorldPack)
 		if m.SenderType == domain.SenderUser {
 			// Avoid leaking unrevealed character names/titles via sender_name metadata
 			name = actorLabel
+		} else if m.SenderType == domain.SenderNPC && npcCanonicalByID[m.SenderID] != "" {
+			name = npcCanonicalByID[m.SenderID]
 		} else if m.SenderName != nil && *m.SenderName != "" {
 			name = *m.SenderName
 		}
@@ -679,7 +706,7 @@ func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.R
 	started := time.Now()
 	wp := WorldPackFromContext(ctx)
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorld(history, wp)
+	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{

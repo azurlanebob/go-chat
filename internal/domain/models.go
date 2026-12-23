@@ -287,7 +287,9 @@ type NPCAvatar struct {
 type NPC struct {
 	ID                         string                 `json:"id"`
 	WorldID                    string                 `json:"world_id,omitempty"`
+	CanonicalName              string                 `json:"canonical_name,omitempty"`
 	Name                       string                 `json:"name"`
+	Translations               map[string]string      `json:"translations,omitempty"`
 	Race                       string                 `json:"race,omitempty"`
 	AgeAtSpawn                 int                    `json:"age_at_spawn,omitempty"`
 	BirthStarTimestamp         int64                  `json:"birth_star_timestamp,omitempty"`
@@ -549,6 +551,79 @@ const (
 	NPCMobilityAnchored  = "anchored"
 	NPCMobilityCompanion = "companion"
 )
+
+// DisplayCanonicalName returns the English canonical name when available, falling back to Name.
+func (n NPC) DisplayCanonicalName() string {
+	if c := strings.TrimSpace(n.CanonicalName); c != "" {
+		return c
+	}
+	return strings.TrimSpace(n.Name)
+}
+
+// ShortCanonicalName extracts the given/short name from CanonicalName (e.g. "Wandering Blade · Raine" -> "Raine").
+func (n NPC) ShortCanonicalName() string {
+	return extractShortNPCName(n.DisplayCanonicalName())
+}
+
+// LocalizedName resolves the NPC display name for a viewer locale using Translations -> CanonicalName -> Name.
+func (n NPC) LocalizedName(locale string) string {
+	norm := NormalizeLocale(locale)
+	if v := strings.TrimSpace(n.Translations[norm]); v != "" {
+		return v
+	}
+	if norm == DefaultLocale {
+		if c := strings.TrimSpace(n.CanonicalName); c != "" {
+			return c
+		}
+	}
+	if s := strings.TrimSpace(n.Name); s != "" {
+		return s
+	}
+	return strings.TrimSpace(n.CanonicalName)
+}
+
+// AllNames returns deduplicated full and short name variants across Name, CanonicalName, and Translations.
+func (n NPC) AllNames() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add(n.Name)
+	add(extractShortNPCName(n.Name))
+	add(n.CanonicalName)
+	add(extractShortNPCName(n.CanonicalName))
+	for _, tr := range n.Translations {
+		add(tr)
+		add(extractShortNPCName(tr))
+	}
+	return out
+}
+
+func extractShortNPCName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for _, sep := range []string{"・", " · ", "·"} {
+		if idx := strings.LastIndex(trimmed, sep); idx >= 0 {
+			part := strings.TrimSpace(trimmed[idx+len(sep):])
+			if part != "" {
+				return part
+			}
+		}
+	}
+	return trimmed
+}
 
 // IsPresentInScene reports whether the NPC is currently active in the room's scene.
 func (n NPC) IsPresentInScene() bool {
@@ -838,6 +913,13 @@ func (rc RoomContext) Clone() RoomContext {
 	out.NPCs = make([]NPC, len(rc.NPCs))
 	for i, npc := range rc.NPCs {
 		copied := npc
+		if len(npc.Translations) > 0 {
+			trCopy := make(map[string]string, len(npc.Translations))
+			for k, v := range npc.Translations {
+				trCopy[k] = v
+			}
+			copied.Translations = trCopy
+		}
 		if len(npc.Avatars) > 0 {
 			copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
 		}

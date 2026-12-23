@@ -333,9 +333,9 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 	}
 
 	beatNames := make(map[string]string, len(rc.NPCs)+1)
-	beatNames["narrator"] = "場景旁白"
+	beatNames["narrator"] = "Narrator"
 	for _, npc := range rc.NPCs {
-		beatNames[npc.ID] = npc.Name
+		beatNames[npc.ID] = npc.DisplayCanonicalName()
 	}
 
 	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(ctx, rc, history, beats, speaker, npcFacts, npcRels, npcMems, layer1, priorPublic, beatNames, triggerReason, wp)
@@ -462,8 +462,14 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		if npc == nil {
 			continue
 		}
-		sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%q persona=%q style=%q goal=%q\n",
-			i+1, b.BeatType, npc.ID, npc.Name, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+		displayName := npc.DisplayCanonicalName()
+		shortName := npc.ShortCanonicalName()
+		nameLabel := fmt.Sprintf("%q", displayName)
+		if shortName != "" && shortName != displayName {
+			nameLabel = fmt.Sprintf("%q (short_name=%q)", displayName, shortName)
+		}
+		sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s persona=%q style=%q goal=%q\n",
+			i+1, b.BeatType, npc.ID, nameLabel, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
 		if strings.TrimSpace(npc.ShortTermGoal) != "" {
 			sb.WriteString("   Short-term goal: " + npc.ShortTermGoal + "\n")
 		}
@@ -535,7 +541,7 @@ All "action" and "dialogue" text MUST be in natural, evocative Canonical English
 
 	var ub strings.Builder
 	if len(history) > 0 {
-		ub.WriteString(buildHistoryPromptWithWorld(history, &pack))
+		ub.WriteString(buildHistoryPromptWithWorldAndNPCs(history, &pack, rc.NPCs))
 	}
 	if pub := buildPublicBeatContext(priorPublic, beatNames); pub != "" {
 		ub.WriteString("\n" + pub)

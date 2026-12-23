@@ -1088,11 +1088,12 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, srcLocale, wp)
 	}
 
+	glossary := d.buildRoomGlossary(ctx, rc, speaker, wp)
 	canonicalContent := content
 	var originalPtr *string
 	if srcLocale != domain.DefaultLocale {
 		originalPtr = domain.StrPtr(content)
-		canonicalContent = d.translateWithFallbackWorld(ctx, content, srcLocale, domain.DefaultLocale, wp)
+		canonicalContent = d.translateWithFallbackWorldAndGlossary(ctx, content, srcLocale, domain.DefaultLocale, wp, glossary)
 	}
 
 	intent := ParseTimeIntent(content)
@@ -1129,7 +1130,8 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 			return nil, err
 		}
 		d.recordMessageParticipants(ctx, userMsg, rc, speaker, false)
-		userTranslations := d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp)
+		glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
+		userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
@@ -1361,7 +1363,8 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	}
 	speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
 
-	userTranslations := d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp)
+	glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
+	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
 	if d.cache != nil {
 		_ = d.cache.InvalidateRoom(ctx, roomID)
 	}
@@ -2428,7 +2431,8 @@ func (d *SceneDirector) publishPrecomputedBeat(
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
 	var finalTranslations map[string]string
 	if translator != nil && len(activeNonEn) > 0 && strings.TrimSpace(canonicalText) != "" {
-		finalTranslations = d.translateToLocalesWithWorld(ctx, translator, canonicalText, domain.DefaultLocale, activeNonEn, wp)
+		glossary := d.buildRoomGlossary(ctx, *rc, speaker, wp)
+		finalTranslations = d.translateToLocalesWithWorldAndGlossary(ctx, translator, canonicalText, domain.DefaultLocale, activeNonEn, wp, glossary)
 		if d.transRepo != nil {
 			for loc, tr := range finalTranslations {
 				if tr != "" {
@@ -2564,6 +2568,10 @@ func (d *SceneDirector) executeSequentialTurns(
 	generated := make([]domain.Message, 0, len(turns))
 	translator := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+	var roundGlossary []GlossaryEntry
+	if translator != nil && len(activeNonEn) > 0 {
+		roundGlossary = d.buildRoomGlossary(ctx, *rc, speaker, wp)
+	}
 	spokenNPCIDs := make(map[string]bool, len(turns)+1)
 	npcHandoffs := 0
 	const maxNPCHandoffsPerRound = 1
@@ -2660,7 +2668,7 @@ func (d *SceneDirector) executeSequentialTurns(
 
 			if translateStreaming && splitter != nil {
 				for _, sentence := range splitter.Push(chunk) {
-					sentMap := d.translateToLocalesWithWorld(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn, wp)
+					sentMap := d.translateToLocalesWithWorldAndGlossary(turnCtx, translator, sentence, domain.DefaultLocale, activeNonEn, wp, roundGlossary)
 					for _, loc := range activeNonEn {
 						if strings.TrimSpace(sentMap[loc]) == "" {
 							droppedSentence[loc] = true
@@ -2720,7 +2728,7 @@ func (d *SceneDirector) executeSequentialTurns(
 
 		if translateStreaming && splitter != nil {
 			for _, sentence := range splitter.Flush() {
-				sentMap := d.translateToLocalesWithWorld(ctx, translator, sentence, domain.DefaultLocale, activeNonEn, wp)
+				sentMap := d.translateToLocalesWithWorldAndGlossary(ctx, translator, sentence, domain.DefaultLocale, activeNonEn, wp, roundGlossary)
 				for _, loc := range activeNonEn {
 					if strings.TrimSpace(sentMap[loc]) == "" {
 						droppedSentence[loc] = true
@@ -2764,7 +2772,7 @@ func (d *SceneDirector) executeSequentialTurns(
 				}
 			}
 			if len(missing) > 0 && strings.TrimSpace(fullContent) != "" {
-				for loc, tr := range d.translateToLocalesWithWorld(ctx, translator, fullContent, domain.DefaultLocale, missing, wp) {
+				for loc, tr := range d.translateToLocalesWithWorldAndGlossary(ctx, translator, fullContent, domain.DefaultLocale, missing, wp, roundGlossary) {
 					if tr != "" {
 						finalTranslations[loc] = tr
 					}
@@ -3072,7 +3080,7 @@ func (d *SceneDirector) selectEngagedNPCsForRoundWithWorld(
 	if len(llmRespondingNames) > 0 {
 		var out []domain.NPC
 		for _, npc := range engaged {
-			if isNPCNameInList(npc.Name, llmRespondingNames) {
+			if isNPCAliasInList(npc, llmRespondingNames) {
 				out = append(out, npc)
 				if len(out) >= 2 {
 					return out
@@ -3196,19 +3204,28 @@ func isNPCAddressedInMessageWithWorld(npc domain.NPC, content string, wp *domain
 	}
 	pack := resolveWorldPackPtr(wp)
 	lower := strings.ToLower(trimmed)
-	if npc.Name != "" && strings.Contains(lower, strings.ToLower(npc.Name)) {
-		return true
-	}
 	allRaceTerms := collectWorldRaceTerms(pack)
-	if short := shortNPCAlias(npc.Name); short != "" {
-		if containsTermGuarded(lower, short, allRaceTerms) {
+	for _, alias := range npc.AllNames() {
+		lowerAlias := strings.ToLower(alias)
+		if isPureASCII(alias) {
+			if containsTermGuarded(lower, alias, allRaceTerms) {
+				return true
+			}
+		} else if strings.Contains(lower, lowerAlias) {
 			return true
 		}
-	}
-	if idx := strings.Index(npc.Name, "・"); idx > 0 {
-		prefix := strings.TrimSpace(npc.Name[:idx])
-		if prefix != "" && strings.Contains(lower, strings.ToLower(prefix)) {
-			return true
+		if short := shortNPCAlias(alias); short != "" {
+			if containsTermGuarded(lower, short, allRaceTerms) {
+				return true
+			}
+		}
+		for _, sep := range []string{"・", " · "} {
+			if idx := strings.Index(alias, sep); idx > 0 {
+				prefix := strings.TrimSpace(alias[:idx])
+				if prefix != "" && containsTermSafe(lower, strings.ToLower(prefix)) {
+					return true
+				}
+			}
 		}
 	}
 	originFallback := pack.OriginFallbackLabel()
@@ -3775,6 +3792,9 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 	}
 
 	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
+	if len(newlySpawned) > 0 {
+		d.enrichSpawnedNPCNames(ctx, rc, newlySpawned, &pack)
+	}
 	if sceneChanged {
 		d.mu.Lock()
 		d.lastAutoTransition[rc.RoomID] = time.Now()
@@ -3840,6 +3860,13 @@ func filterNonEnglishLocales(locales []string) []string {
 }
 
 func translateTextWithWorld(ctx context.Context, t Translator, text, srcLocale, dstLocale string, wp *domain.WorldPack) (string, error) {
+	return translateTextWithWorldAndGlossary(ctx, t, text, srcLocale, dstLocale, wp, nil)
+}
+
+func translateTextWithWorldAndGlossary(ctx context.Context, t Translator, text, srcLocale, dstLocale string, wp *domain.WorldPack, glossary []GlossaryEntry) (string, error) {
+	if gat, ok := t.(GlossaryAwareTranslator); ok && (wp != nil || len(glossary) > 0) {
+		return gat.TranslateWithWorldAndGlossary(ctx, text, srcLocale, dstLocale, wp, glossary)
+	}
 	if wat, ok := t.(WorldAwareTranslator); ok && wp != nil {
 		return wat.TranslateWithWorld(ctx, text, srcLocale, dstLocale, wp)
 	}
@@ -3847,17 +3874,21 @@ func translateTextWithWorld(ctx context.Context, t Translator, text, srcLocale, 
 }
 
 func (d *SceneDirector) translateWithFallback(ctx context.Context, text, srcLocale, dstLocale string) string {
-	return d.translateWithFallbackWorld(ctx, text, srcLocale, dstLocale, nil)
+	return d.translateWithFallbackWorldAndGlossary(ctx, text, srcLocale, dstLocale, nil, nil)
 }
 
 func (d *SceneDirector) translateWithFallbackWorld(ctx context.Context, text, srcLocale, dstLocale string, wp *domain.WorldPack) string {
+	return d.translateWithFallbackWorldAndGlossary(ctx, text, srcLocale, dstLocale, wp, nil)
+}
+
+func (d *SceneDirector) translateWithFallbackWorldAndGlossary(ctx context.Context, text, srcLocale, dstLocale string, wp *domain.WorldPack, glossary []GlossaryEntry) string {
 	t := d.getTranslator()
 	if t == nil || strings.TrimSpace(text) == "" {
 		return text
 	}
 	tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(15*time.Second))
 	defer cancel()
-	translated, err := translateTextWithWorld(tCtx, t, text, srcLocale, dstLocale, wp)
+	translated, err := translateTextWithWorldAndGlossary(tCtx, t, text, srcLocale, dstLocale, wp, glossary)
 	if err != nil {
 		if d.logger != nil {
 			d.logger.Warn("director.translate_failed", "src", srcLocale, "dst", dstLocale, "error", err.Error())
@@ -3876,7 +3907,7 @@ func (d *SceneDirector) translateToLocales(
 	text, srcLocale string,
 	targets []string,
 ) map[string]string {
-	return d.translateToLocalesWithWorld(ctx, t, text, srcLocale, targets, nil)
+	return d.translateToLocalesWithWorldAndGlossary(ctx, t, text, srcLocale, targets, nil, nil)
 }
 
 func (d *SceneDirector) translateToLocalesWithWorld(
@@ -3885,6 +3916,17 @@ func (d *SceneDirector) translateToLocalesWithWorld(
 	text, srcLocale string,
 	targets []string,
 	wp *domain.WorldPack,
+) map[string]string {
+	return d.translateToLocalesWithWorldAndGlossary(ctx, t, text, srcLocale, targets, wp, nil)
+}
+
+func (d *SceneDirector) translateToLocalesWithWorldAndGlossary(
+	ctx context.Context,
+	t Translator,
+	text, srcLocale string,
+	targets []string,
+	wp *domain.WorldPack,
+	glossary []GlossaryEntry,
 ) map[string]string {
 	if t == nil || strings.TrimSpace(text) == "" || len(targets) == 0 {
 		return nil
@@ -3904,7 +3946,7 @@ func (d *SceneDirector) translateToLocalesWithWorld(
 			defer wg.Done()
 			tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(15*time.Second))
 			defer cancel()
-			tr, err := translateTextWithWorld(tCtx, t, text, srcLocale, target, wp)
+			tr, err := translateTextWithWorldAndGlossary(tCtx, t, text, srcLocale, target, wp, glossary)
 			if err != nil {
 				if d.logger != nil {
 					d.logger.Warn("director.translate_target_failed", "dst", target, "error", err.Error())
@@ -3926,13 +3968,22 @@ func (d *SceneDirector) translateAndPersistForActiveLocales(
 	ctx context.Context,
 	roomID, messageID, canonicalText, srcLocale, originalText string,
 ) map[string]string {
-	return d.translateAndPersistForActiveLocalesWithWorld(ctx, roomID, messageID, canonicalText, srcLocale, originalText, nil)
+	return d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, messageID, canonicalText, srcLocale, originalText, nil, nil)
 }
 
 func (d *SceneDirector) translateAndPersistForActiveLocalesWithWorld(
 	ctx context.Context,
 	roomID, messageID, canonicalText, srcLocale, originalText string,
 	wp *domain.WorldPack,
+) map[string]string {
+	return d.translateAndPersistForActiveLocalesWithWorldAndGlossary(ctx, roomID, messageID, canonicalText, srcLocale, originalText, wp, nil)
+}
+
+func (d *SceneDirector) translateAndPersistForActiveLocalesWithWorldAndGlossary(
+	ctx context.Context,
+	roomID, messageID, canonicalText, srcLocale, originalText string,
+	wp *domain.WorldPack,
+	glossary []GlossaryEntry,
 ) map[string]string {
 	t := d.getTranslator()
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, roomID))
@@ -3959,7 +4010,7 @@ func (d *SceneDirector) translateAndPersistForActiveLocalesWithWorld(
 			sourceForTrans = originalText
 			transSrcLocale = srcLocale
 		}
-		translated := d.translateToLocalesWithWorld(ctx, t, sourceForTrans, transSrcLocale, targets, wp)
+		translated := d.translateToLocalesWithWorldAndGlossary(ctx, t, sourceForTrans, transSrcLocale, targets, wp, glossary)
 		for loc, tr := range translated {
 			out[loc] = tr
 			if d.transRepo != nil {
@@ -3968,6 +4019,234 @@ func (d *SceneDirector) translateAndPersistForActiveLocalesWithWorld(
 		}
 	}
 	return out
+}
+
+func (d *SceneDirector) enrichSpawnedNPCNames(ctx context.Context, rc *domain.RoomContext, spawned []domain.NPC, wp *domain.WorldPack) {
+	if rc == nil || len(spawned) == 0 {
+		return
+	}
+	roomLoc := domain.NormalizeLocale(d.primaryRoomLocale(rc.RoomID))
+	t := d.getTranslator()
+	for i := range spawned {
+		npc := &spawned[i]
+		if npc.Translations == nil {
+			npc.Translations = make(map[string]string, 2)
+		}
+		rawName := strings.TrimSpace(npc.Name)
+		if rawName != "" && !isPureASCII(rawName) && roomLoc != "" && roomLoc != domain.DefaultLocale {
+			if npc.Translations[roomLoc] == "" {
+				npc.Translations[roomLoc] = rawName
+			}
+		}
+		if strings.TrimSpace(npc.CanonicalName) == "" {
+			if isPureASCII(rawName) {
+				npc.CanonicalName = rawName
+			} else if t != nil && rawName != "" {
+				tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
+				enName, err := translateTextWithWorldAndGlossary(tCtx, t, rawName, roomLoc, domain.DefaultLocale, wp, nil)
+				cancel()
+				if err == nil && strings.TrimSpace(enName) != "" {
+					npc.CanonicalName = strings.TrimSpace(enName)
+				}
+			}
+		}
+		if strings.TrimSpace(npc.CanonicalName) != "" && npc.Translations[domain.DefaultLocale] == "" {
+			npc.Translations[domain.DefaultLocale] = strings.TrimSpace(npc.CanonicalName)
+		}
+		if t != nil && strings.TrimSpace(npc.CanonicalName) != "" && roomLoc != "" && roomLoc != domain.DefaultLocale && npc.Translations[roomLoc] == "" {
+			tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
+			locName, err := translateTextWithWorldAndGlossary(tCtx, t, npc.CanonicalName, domain.DefaultLocale, roomLoc, wp, nil)
+			cancel()
+			if err == nil && strings.TrimSpace(locName) != "" {
+				npc.Translations[roomLoc] = strings.TrimSpace(locName)
+			}
+		}
+		for j := range rc.NPCs {
+			if rc.NPCs[j].ID == npc.ID {
+				rc.NPCs[j].CanonicalName = npc.CanonicalName
+				rc.NPCs[j].Translations = npc.Translations
+				break
+			}
+		}
+	}
+}
+
+// buildRoomGlossary constructs a spoiler-free per-room proper-noun glossary covering
+// present/resident NPCs, current location, visible (non-hidden) world objects/items,
+// and ONLY player names already disclosed in npc_character_knowledge.
+func (d *SceneDirector) buildRoomGlossary(
+	ctx context.Context,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+) []GlossaryEntry {
+	pack := resolveWorldPackPtr(wp)
+	asOfTs := rc.Scene.StarTimestamp
+	entries := make([]GlossaryEntry, 0, len(rc.NPCs)+len(rc.Scene.VisibleObjects)+4)
+	roomLoc := domain.NormalizeLocale(d.primaryRoomLocale(rc.RoomID))
+
+	// 1. In-room & resident NPCs (respecting Star Calendar spawn causality)
+	for _, npc := range rc.NPCs {
+		if asOfTs > 0 && npc.IsDynamic && npc.DiscoveredStarTimestamp > asOfTs {
+			continue
+		}
+		if asOfTs > 0 && !npc.IsAliveAt(asOfTs) {
+			continue
+		}
+		canonical := npc.DisplayCanonicalName()
+		trMap := make(map[string]string, len(npc.Translations)+2)
+		for k, v := range npc.Translations {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				trMap[domain.NormalizeLocale(k)] = trimmed
+			}
+		}
+		if rawName := strings.TrimSpace(npc.Name); rawName != "" {
+			if isPureASCII(rawName) {
+				if trMap[domain.DefaultLocale] == "" {
+					trMap[domain.DefaultLocale] = rawName
+				}
+			} else {
+				locKey := roomLoc
+				if locKey == "" || locKey == domain.DefaultLocale {
+					locKey = "zh-TW"
+				}
+				if trMap[locKey] == "" {
+					trMap[locKey] = rawName
+				}
+			}
+		}
+		shortAliases := make(map[string]string, len(trMap))
+		for loc, val := range trMap {
+			if short := shortNPCAlias(val); short != "" && short != val {
+				shortAliases[loc] = short
+			}
+		}
+		entries = append(entries, GlossaryEntry{
+			Category:       "npc",
+			Canonical:      canonical,
+			ShortCanonical: npc.ShortCanonicalName(),
+			Translations:   trMap,
+			ShortAliases:   shortAliases,
+		})
+	}
+
+	// 2. Current location
+	if locName := strings.TrimSpace(rc.Scene.Location); locName != "" {
+		locTr := make(map[string]string, len(rc.Scene.LocationTranslations)+2)
+		for k, v := range rc.Scene.LocationTranslations {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				locTr[domain.NormalizeLocale(k)] = trimmed
+			}
+		}
+		locCanonical := strings.TrimSpace(locTr[domain.DefaultLocale])
+		if locCanonical == "" && isPureASCII(locName) {
+			locCanonical = locName
+		}
+		if !isPureASCII(locName) {
+			locKey := roomLoc
+			if locKey == "" || locKey == domain.DefaultLocale {
+				locKey = "zh-TW"
+			}
+			if locTr[locKey] == "" {
+				locTr[locKey] = locName
+			}
+		}
+		if locCanonical != "" {
+			entries = append(entries, GlossaryEntry{
+				Category:     "location",
+				Canonical:    locCanonical,
+				Translations: locTr,
+			})
+		}
+	}
+
+	// 3. Visible non-hidden scene objects/items
+	for _, obj := range rc.Scene.VisibleObjects {
+		if strings.EqualFold(strings.TrimSpace(obj.PlacementState), domain.PlacementHidden) {
+			continue
+		}
+		objCanonical := strings.TrimSpace(obj.Name)
+		if objCanonical == "" {
+			continue
+		}
+		entries = append(entries, GlossaryEntry{
+			Category:     "object",
+			Canonical:    objCanonical,
+			Translations: obj.Translations,
+		})
+	}
+
+	// 4. Disclosed player names ONLY (Rule §2.1 & §3.1: undisclosed names NEVER enter the glossary)
+	for _, disclosed := range d.collectDisclosedSpeakerNames(ctx, rc, speaker, &pack) {
+		if isPureASCII(disclosed) {
+			entries = append(entries, GlossaryEntry{
+				Category:     "character",
+				Canonical:    disclosed,
+				Translations: map[string]string{domain.DefaultLocale: disclosed},
+			})
+		}
+	}
+
+	return entries
+}
+
+func (d *SceneDirector) collectDisclosedSpeakerNames(
+	ctx context.Context,
+	rc domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+) []string {
+	if speaker == nil || speaker.ID == "" || d.knowledgeRepo == nil {
+		return nil
+	}
+	fallback := wp.ActorFallbackLabel()
+	seenCand := make(map[string]struct{})
+	var candidates []string
+	addCand := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || strings.EqualFold(v, fallback) || strings.EqualFold(v, "nameless_traveler") {
+			return
+		}
+		key := strings.ToLower(v)
+		if _, ok := seenCand[key]; ok {
+			return
+		}
+		seenCand[key] = struct{}{}
+		candidates = append(candidates, v)
+	}
+	addCand(speaker.Name)
+	for _, entry := range speaker.IdentityCard.Names {
+		addCand(entry.Value)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	asOfTs := rc.Scene.StarTimestamp
+	if asOfTs <= 0 && speaker.CurrentStarTimestamp > 0 {
+		asOfTs = speaker.CurrentStarTimestamp
+	}
+	var disclosed []string
+	seenDisclosed := make(map[string]struct{})
+	for _, npc := range rc.ActiveNPCs() {
+		facts, err := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, wp.ID, npc.ID, speaker.ID, asOfTs)
+		if err != nil {
+			continue
+		}
+		for _, f := range facts {
+			lowerFact := strings.ToLower(f.FactContent)
+			for _, cand := range candidates {
+				if strings.Contains(lowerFact, strings.ToLower(cand)) {
+					k := strings.ToLower(cand)
+					if _, ok := seenDisclosed[k]; !ok {
+						seenDisclosed[k] = struct{}{}
+						disclosed = append(disclosed, cand)
+					}
+				}
+			}
+		}
+	}
+	return disclosed
 }
 
 func (d *SceneDirector) enrichLocationTranslations(ctx context.Context, scene *domain.SceneSnapshot, activeLocales []string) {
@@ -4124,7 +4403,10 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 	if t == nil {
 		return
 	}
-	roomWorldID := d.GetOrDefaultRoom(roomID).WorldID
+	roomCtx := d.GetOrDefaultRoom(roomID)
+	roomWorldID := roomCtx.WorldID
+	roomWP := d.resolveWorldPack(ctx, roomWorldID)
+	backfillGlossary := d.buildRoomGlossary(ctx, roomCtx, nil, roomWP)
 	updatedAny := false
 	for idx, m := range msgs {
 		if ctx.Err() != nil || d.allProvidersCooling() {
@@ -4151,7 +4433,7 @@ func (d *SceneDirector) backfillTranslations(ctx context.Context, roomID string,
 		}
 		wp := d.resolveWorldPack(ctx, fallbackStr(m.WorldID, roomWorldID))
 		tCtx, cancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
-		tr, err := translateTextWithWorld(tCtx, t, canonical, srcForTrans, locale, wp)
+		tr, err := translateTextWithWorldAndGlossary(tCtx, t, canonical, srcForTrans, locale, wp, backfillGlossary)
 		cancel()
 		if err != nil {
 			if strings.Contains(err.Error(), "429") || strings.Contains(err.Error(), "all ") {
@@ -4309,7 +4591,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 
 		var matched *domain.NPC
 		for i := range active {
-			if isNPCNameInList(active[i].Name, []string{delta.NPCName}) {
+			if isNPCAliasInList(active[i], []string{delta.NPCName}) {
 				matched = &active[i]
 				break
 			}

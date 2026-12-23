@@ -11,8 +11,10 @@ import (
 )
 
 type SpawnedNPCSpec struct {
-	Name              string   `json:"name"`
-	Race              string   `json:"race"`
+	Name              string            `json:"name"`
+	CanonicalName     string            `json:"canonical_name,omitempty"`
+	Translations      map[string]string `json:"translations,omitempty"`
+	Race              string            `json:"race"`
 	Age               int      `json:"age,omitempty"`
 	RPGClass          string   `json:"rpg_class"`
 	AppearanceSummary string   `json:"appearance_summary"`
@@ -244,6 +246,7 @@ func BuildSceneTransitionPromptsWithWorld(
   "spawned_npcs": [
     {
       "name": "稱呼",
+      "canonical_name": "English canonical name or title (e.g. Wandering Merchant · Gareth)",
       "race": "%s",
       "age": 28,
       "rpg_class": "%s",
@@ -276,7 +279,7 @@ func BuildSceneTransitionPromptsWithWorld(
 			}
 		}
 		mob := fallbackStr(npc.Mobility, domain.NPCMobilityAnchored)
-		ub.WriteString(fmt.Sprintf("- %s（%s, home=%s, %s）\n", npc.Name, mob, fallbackStr(npc.HomeLocation, rc.Scene.Location), stateLabel))
+		ub.WriteString(fmt.Sprintf("- %s（canonical=%q, %s, home=%s, %s）\n", npc.Name, npc.DisplayCanonicalName(), mob, fallbackStr(npc.HomeLocation, rc.Scene.Location), stateLabel))
 	}
 
 	if len(history) > 0 {
@@ -766,10 +769,34 @@ func ApplySceneTransitionToRoomWithWorld(
 				prof.Traits = append([]string(nil), spec.Traits...)
 			}
 
+			canonicalName := strings.TrimSpace(spec.CanonicalName)
+			if canonicalName == "" && isPureASCII(name) {
+				canonicalName = name
+			}
+			var npcTranslations map[string]string
+			if len(spec.Translations) > 0 {
+				npcTranslations = make(map[string]string, len(spec.Translations)+2)
+				for k, v := range spec.Translations {
+					if trimmedV := strings.TrimSpace(v); trimmedV != "" {
+						npcTranslations[domain.NormalizeLocale(k)] = trimmedV
+					}
+				}
+			}
+			if canonicalName != "" {
+				if npcTranslations == nil {
+					npcTranslations = make(map[string]string, 2)
+				}
+				if _, ok := npcTranslations[domain.DefaultLocale]; !ok {
+					npcTranslations[domain.DefaultLocale] = canonicalName
+				}
+			}
+
 			newNPC := domain.NPC{
 				ID:                      npcID,
 				WorldID:                 worldID,
+				CanonicalName:           canonicalName,
 				Name:                    name,
+				Translations:            npcTranslations,
 				Race:                    fallbackStr(spec.Race, defaultRace),
 				RPGClass:                rpgClass,
 				PersonaPrompt:           fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
@@ -852,7 +879,7 @@ func applyLocationMobilityToNPCs(rc *domain.RoomContext, prevLoc, nextLoc string
 			npc.Location = nextLoc
 			if wasInactive {
 				// Upon returning to an anchored NPC's home location, narrator introduces them unless directly addressed
-				npc.IsEngaged = isNPCNameInList(npc.Name, engagedNames)
+				npc.IsEngaged = isNPCAliasInList(*npc, engagedNames)
 			}
 			changed = true
 		} else if npc.IsActive || npc.IsEngaged {
@@ -867,8 +894,10 @@ func applyLocationMobilityToNPCs(rc *domain.RoomContext, prevLoc, nextLoc string
 func findMatchingNPCIndex(npcs []domain.NPC, name, location, rpgClass string) int {
 	normName := strings.TrimSpace(name)
 	for i, n := range npcs {
-		if strings.EqualFold(strings.TrimSpace(n.Name), normName) {
-			return i
+		for _, alias := range n.AllNames() {
+			if strings.EqualFold(alias, normName) {
+				return i
+			}
 		}
 		if n.HomeLocation != "" && LocationsMatch(n.HomeLocation, location) {
 			if rpgClass != "" && strings.EqualFold(n.RPGClass, rpgClass) && strings.Contains(n.Name, normName) {
@@ -877,6 +906,15 @@ func findMatchingNPCIndex(npcs []domain.NPC, name, location, rpgClass string) in
 		}
 	}
 	return -1
+}
+
+func isNPCAliasInList(npc domain.NPC, candidates []string) bool {
+	for _, alias := range npc.AllNames() {
+		if isNPCNameInList(alias, candidates) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNPCNameInList(npcName string, candidates []string) bool {
@@ -909,15 +947,22 @@ func markEngagedNPCsExcludingWithWorld(rc *domain.RoomContext, content string, l
 		if !npc.IsPresentInScene() || npc.IsEngaged || excludeIDs[npc.ID] {
 			continue
 		}
-		if isNPCNameInList(npc.Name, llmEngaged) {
+		if isNPCAliasInList(*npc, llmEngaged) {
 			npc.IsEngaged = true
 			changed = true
 			continue
 		}
 		// Direct address check (skip if player merely "noticed" them without talking to them)
 		if trimmed != "" && !isMereObservationOnly(trimmed) {
-			short := shortNPCAlias(npc.Name)
-			if (short != "" && strings.Contains(trimmed, short) && !isCompoundRaceShadowed(trimmed, short, npc.Race, wp)) ||
+			shortMatched := false
+			for _, alias := range npc.AllNames() {
+				short := shortNPCAlias(alias)
+				if short != "" && containsTermSafe(strings.ToLower(trimmed), strings.ToLower(short)) && !isCompoundRaceShadowed(trimmed, short, npc.Race, wp) {
+					shortMatched = true
+					break
+				}
+			}
+			if shortMatched ||
 				(isNPCAddressedInMessageWithWorld(*npc, trimmed, wp) && hasDialogueAddressCue(trimmed)) {
 				npc.IsEngaged = true
 				changed = true
@@ -962,10 +1007,13 @@ func hasDialogueAddressCue(content string) bool {
 
 func shortNPCAlias(name string) string {
 	alias := strings.TrimSpace(name)
-	if idx := strings.LastIndex(alias, "・"); idx >= 0 {
-		part := strings.TrimSpace(alias[idx+len("・"):])
-		if part != "" {
-			alias = part
+	for _, sep := range []string{"・", " · ", "·"} {
+		if idx := strings.LastIndex(alias, sep); idx >= 0 {
+			part := strings.TrimSpace(alias[idx+len(sep):])
+			if part != "" {
+				alias = part
+				break
+			}
 		}
 	}
 	for _, prefix := range []string{"角落的", "吧台旁的", "年輕的", "飲酒的", "沉默的", "神秘的"} {
@@ -1048,7 +1096,16 @@ func hasMatchingRoleInNPCsWithWorld(npcs []domain.NPC, spec SpawnedNPCSpec, wp *
 		if npcGenderMismatch(n.Name, spec.Name) {
 			continue
 		}
-		if strings.Contains(n.Name, spec.Name) || strings.Contains(spec.Name, shortNPCAlias(n.Name)) {
+		matchedName := false
+		for _, alias := range n.AllNames() {
+			short := shortNPCAlias(alias)
+			if strings.Contains(strings.ToLower(alias), strings.ToLower(spec.Name)) ||
+				(short != "" && strings.Contains(strings.ToLower(spec.Name), strings.ToLower(short))) {
+				matchedName = true
+				break
+			}
+		}
+		if matchedName {
 			return true
 		}
 		if spec.Race != "" && spec.Race != defaultRace && strings.EqualFold(n.Race, spec.Race) {

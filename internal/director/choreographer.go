@@ -96,8 +96,7 @@ func ValidateChoreographyPlan(plan *ChoreographyPlan, presentNPCs []domain.NPC) 
 					continue
 				}
 				if strings.EqualFold(npc.ID, strings.TrimSpace(b.SpeakerID)) ||
-					strings.EqualFold(npc.Name, strings.TrimSpace(b.SpeakerName)) ||
-					(strings.TrimSpace(b.SpeakerName) != "" && isNPCNameInList(npc.Name, []string{b.SpeakerName})) {
+					isNPCAliasInList(npc, []string{b.SpeakerName}) {
 					cp := npc
 					matched = &cp
 					break
@@ -569,7 +568,7 @@ Rules:
 		} else if npc.IsEngaged {
 			tier = "engaged"
 		}
-		ub.WriteString(fmt.Sprintf("- id=%q name=%q tier=%s goal=%q\n", npc.ID, npc.Name, tier, npc.LifeGoal))
+		ub.WriteString(fmt.Sprintf("- id=%q name=%q tier=%s goal=%q\n", npc.ID, npc.DisplayCanonicalName(), tier, npc.LifeGoal))
 	}
 	if len(history) > 0 {
 		ub.WriteString("Recent history:\n")
