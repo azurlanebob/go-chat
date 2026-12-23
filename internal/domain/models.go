@@ -67,7 +67,9 @@ type Message struct {
 	ID                 string         `json:"id"`
 	WorldID            string         `json:"world_id,omitempty"`
 	RoomID             string         `json:"room_id"`
+	ChapterID          string         `json:"chapter_id,omitempty"`
 	SenderType         SenderType     `json:"sender_type"`
+	EntryType          string         `json:"entry_type,omitempty"`
 	BeatType           string         `json:"beat_type,omitempty"`
 	SenderID           string         `json:"sender_id"`
 	SenderName         *string        `json:"sender_name"`
@@ -281,11 +283,16 @@ type NPCAvatar struct {
 }
 
 type NPC struct {
-	ID                      string                 `json:"id"`
-	WorldID                 string                 `json:"world_id,omitempty"`
-	Name                    string                 `json:"name"`
-	Race                    string                 `json:"race,omitempty"`
-	RPGClass                string                 `json:"rpg_class,omitempty"`
+	ID                         string                 `json:"id"`
+	WorldID                    string                 `json:"world_id,omitempty"`
+	Name                       string                 `json:"name"`
+	Race                       string                 `json:"race,omitempty"`
+	AgeAtSpawn                 int                    `json:"age_at_spawn,omitempty"`
+	BirthStarTimestamp         int64                  `json:"birth_star_timestamp,omitempty"`
+	NaturalLifespanYears       int                    `json:"natural_lifespan_years,omitempty"`
+	ExpectedDeathStarTimestamp int64                  `json:"expected_death_star_timestamp,omitempty"`
+	DeathStarTimestamp         int64                  `json:"death_star_timestamp,omitempty"`
+	RPGClass                   string                 `json:"rpg_class,omitempty"`
 	AvatarURL               string                 `json:"avatar_url,omitempty"`
 	Avatars                 []NPCAvatar            `json:"avatars,omitempty"`
 	PersonaPrompt           string                 `json:"persona_prompt,omitempty"`
@@ -354,6 +361,11 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.PersonalityProfile = nil
 	out.AppearanceSeedPrompt = ""
 	out.VisualSeed = 0
+	out.AgeAtSpawn = 0
+	out.BirthStarTimestamp = 0
+	out.NaturalLifespanYears = 0
+	out.ExpectedDeathStarTimestamp = 0
+	out.DeathStarTimestamp = 0
 
 	source := timeline
 	if len(source) == 0 {

@@ -13,6 +13,7 @@ import (
 type SpawnedNPCSpec struct {
 	Name              string   `json:"name"`
 	Race              string   `json:"race"`
+	Age               int      `json:"age,omitempty"`
 	RPGClass          string   `json:"rpg_class"`
 	AppearanceSummary string   `json:"appearance_summary"`
 	AppearanceSeedEN  string   `json:"appearance_seed_en"`
@@ -238,6 +239,7 @@ func BuildSceneTransitionPromptsWithWorld(
     {
       "name": "稱呼",
       "race": "%s",
+      "age": 28,
       "rpg_class": "%s",
       "appearance_summary": "肉眼可見外觀簡述",
       "appearance_seed_en": "Strictly visible English physical traits for portrait consistency (NO hidden class, age number, or secret)",
@@ -693,7 +695,8 @@ func ApplySceneTransitionToRoomWithWorld(
 
 			npcID := "npc-dyn-" + strings.ToLower(domain.NewULID())
 			rpgClass := fallbackStr(spec.RPGClass, defaultOrigin)
-			prof, anomalies := RollNPCPersonality(wp, rpgClass+" "+name, DerivePersonalitySeed(npcID))
+			personalitySeed := DerivePersonalitySeed(npcID)
+			prof, anomalies := RollNPCPersonality(wp, rpgClass+" "+name, personalitySeed)
 			if len(spec.Traits) > 0 {
 				prof.Traits = append([]string(nil), spec.Traits...)
 			}
@@ -723,6 +726,7 @@ func ApplySceneTransitionToRoomWithWorld(
 				DiscoveredStarTimestamp: starTs,
 				PersonalityProfile:      prof,
 			}
+			AssignNPCAgeAndLifespan(&newNPC, spec.Age, starTs, personalitySeed, wp)
 			for i := range newNPC.Anomalies {
 				if strings.TrimSpace(newNPC.Anomalies[i].BackstoryEN) == "" {
 					newNPC.Anomalies[i].BackstoryEN = BuildFallbackAnomalyBackstoryEN(newNPC, newNPC.Anomalies[i], wp)

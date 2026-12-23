@@ -71,8 +71,8 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 	}
 
 	const q = `
-		INSERT INTO chat_messages (id, world_id, room_id, sender_type, sender_id, sender_name, character_id, source_locale, content, original_content, attachment_url, scene_snapshot, star_timestamp, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chat_messages (id, world_id, room_id, chapter_id, sender_type, entry_type, sender_id, sender_name, character_id, source_locale, content, original_content, attachment_url, scene_snapshot, star_timestamp, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	createdAt, err := time.Parse(time.RFC3339Nano, msg.CreatedAt)
 	if err != nil {
@@ -83,6 +83,14 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 	if msg.CharacterID != "" {
 		charID = msg.CharacterID
 	}
+	var chapterID any
+	if msg.ChapterID != "" {
+		chapterID = msg.ChapterID
+	}
+	entryType := msg.EntryType
+	if entryType == "" {
+		entryType = domain.ResolveEntryType(msg, false)
+	}
 	sourceLocale := domain.NormalizeLocale(msg.SourceLocale)
 	if msg.SourceLocale == "" {
 		sourceLocale = domain.DefaultLocale
@@ -92,7 +100,9 @@ func (r *TiDBMessageRepository) SaveMessage(ctx context.Context, msg domain.Mess
 		msg.ID,
 		worldID,
 		msg.RoomID,
+		chapterID,
 		string(msg.SenderType),
+		entryType,
 		msg.SenderID,
 		msg.SenderName,
 		charID,
@@ -116,7 +126,7 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 	// Fetch limit + 1 rows using composite index (room_id, id) — strictly NO OFFSET.
 	if beforeID != "" {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ? AND id < ?
 			ORDER BY id DESC
@@ -124,7 +134,7 @@ func (r *TiDBMessageRepository) FetchCursorPage(ctx context.Context, roomID stri
 		`, roomID, beforeID, limit+1)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ?
 			ORDER BY id DESC
@@ -182,7 +192,7 @@ func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, ro
 	)
 	if maxStarTimestamp > 0 {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ? AND (star_timestamp = 0 OR star_timestamp <= ?)
 			ORDER BY id DESC
@@ -190,7 +200,7 @@ func (r *TiDBMessageRepository) FetchMessagesByCausality(ctx context.Context, ro
 		`, roomID, maxStarTimestamp, limit)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+			SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 			FROM chat_messages
 			WHERE room_id = ?
 			ORDER BY id DESC
@@ -222,7 +232,7 @@ func (r *TiDBMessageRepository) GetMessagesByIDs(ctx context.Context, messageIDs
 		return nil, nil
 	}
 	q := fmt.Sprintf(`
-		SELECT id, room_id, sender_type, sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
+		SELECT id, room_id, COALESCE(chapter_id, ''), sender_type, COALESCE(entry_type, 'dialogue'), sender_id, sender_name, COALESCE(character_id, ''), COALESCE(source_locale, 'en'), content, original_content, attachment_url, scene_snapshot, COALESCE(star_timestamp, 0), created_at
 		FROM chat_messages
 		WHERE id IN (%s)
 	`, strings.Join(placeholders, ","))
@@ -304,7 +314,9 @@ func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 		if err := rows.Scan(
 			&msg.ID,
 			&msg.RoomID,
+			&msg.ChapterID,
 			&senderType,
+			&msg.EntryType,
 			&msg.SenderID,
 			&senderName,
 			&msg.CharacterID,
@@ -837,7 +849,10 @@ func (r *TiDBMessageRepository) SaveRoomScene(ctx context.Context, roomID string
 
 func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), n.name, COALESCE(n.race, ''), COALESCE(n.rpg_class, ''),
+		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), n.name, COALESCE(n.race, ''),
+		       COALESCE(n.age_at_spawn, 0), COALESCE(n.birth_star_timestamp, 0), COALESCE(n.natural_lifespan_years, 0),
+		       COALESCE(n.expected_death_star_timestamp, 0), COALESCE(n.death_star_timestamp, 0),
+		       COALESCE(n.rpg_class, ''),
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
 		       COALESCE(n.life_goal, ''), COALESCE(n.short_term_goal, ''), n.personality_profile,
 		       COALESCE(n.surface_persona, ''), n.anomalies,
@@ -870,6 +885,11 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.WorldID,
 			&npc.Name,
 			&npc.Race,
+			&npc.AgeAtSpawn,
+			&npc.BirthStarTimestamp,
+			&npc.NaturalLifespanYears,
+			&npc.ExpectedDeathStarTimestamp,
+			&npc.DeathStarTimestamp,
 			&npc.RPGClass,
 			&npc.AvatarURL,
 			&npc.PersonaPrompt,
@@ -979,18 +999,44 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	if npc.VisualSeed > 0 {
 		visualSeed = npc.VisualSeed
 	}
+	var ageAtSpawn any
+	if npc.AgeAtSpawn > 0 {
+		ageAtSpawn = npc.AgeAtSpawn
+	}
+	var birthTs any
+	if npc.BirthStarTimestamp != 0 {
+		birthTs = npc.BirthStarTimestamp
+	}
+	var lifespanYears any
+	if npc.NaturalLifespanYears > 0 {
+		lifespanYears = npc.NaturalLifespanYears
+	}
+	var expectedDeathTs any
+	if npc.ExpectedDeathStarTimestamp != 0 {
+		expectedDeathTs = npc.ExpectedDeathStarTimestamp
+	}
+	var deathTs any
+	if npc.DeathStarTimestamp != 0 {
+		deathTs = npc.DeathStarTimestamp
+	}
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
-			id, world_id, name, race, rpg_class, persona_prompt, speaking_style, life_goal, short_term_goal,
+			id, world_id, name, race, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
+			rpg_class, persona_prompt, speaking_style, life_goal, short_term_goal,
 			personality_profile, surface_persona, anomalies, mobility, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			name = VALUES(name),
 			race = VALUES(race),
+			age_at_spawn = COALESCE(age_at_spawn, VALUES(age_at_spawn)),
+			birth_star_timestamp = COALESCE(birth_star_timestamp, VALUES(birth_star_timestamp)),
+			natural_lifespan_years = COALESCE(natural_lifespan_years, VALUES(natural_lifespan_years)),
+			expected_death_star_timestamp = COALESCE(expected_death_star_timestamp, VALUES(expected_death_star_timestamp)),
+			death_star_timestamp = COALESCE(VALUES(death_star_timestamp), death_star_timestamp),
 			rpg_class = VALUES(rpg_class),
 			persona_prompt = VALUES(persona_prompt),
 			speaking_style = VALUES(speaking_style),
@@ -1005,7 +1051,8 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), VALUES(appearance_seed_prompt)),
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
-	`, npc.ID, worldID, npc.Name, race, rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
+	`, npc.ID, worldID, npc.Name, race, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
+		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
 		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
