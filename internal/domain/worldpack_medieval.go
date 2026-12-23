@@ -75,7 +75,15 @@ func DefaultMedievalWorldPack() WorldPack {
 				{Keyword: "swordsman", Role: "符文劍士", Race: "半精靈"},
 				{Keyword: "knight", Role: "符文劍士", Race: "半精靈"},
 				{Keyword: "劍士", Role: "符文劍士", Race: "半精靈"},
+				{Keyword: "thief", Role: "盜賊", Race: "人類"},
+				{Keyword: "cutpurse", Role: "盜賊", Race: "人類"},
+				{Keyword: "pickpocket", Role: "盜賊", Race: "人類"},
+				{Keyword: "盜賊", Role: "盜賊", Race: "人類"},
+				{Keyword: "小偷", Role: "盜賊", Race: "人類"},
+				{Keyword: "scavenger", Role: "拾荒者", Race: "人類"},
+				{Keyword: "拾荒者", Role: "拾荒者", Race: "人類"},
 			},
+			WeatherCatalog: DefaultMedievalWeatherCatalog(),
 			DefaultScene: WorldDefaultScene{
 				Location:   "港邊酒館",
 				Weather:    "晴朗微風",
@@ -266,6 +274,20 @@ func DefaultMedievalWorldPack() WorldPack {
 				Dimensions: map[string][2]int{
 					"courage": {30, 60}, "suspicion": {35, 65}, "proactivity": {40, 70},
 					"altruism": {50, 85}, "extroversion": {40, 70}, "directness": {55, 85},
+				},
+			},
+			"thief": {
+				Key: "thief", Label: "盜賊",
+				Dimensions: map[string][2]int{
+					"courage": {35, 70}, "suspicion": {65, 95}, "proactivity": {60, 90},
+					"altruism": {10, 40}, "extroversion": {30, 65}, "directness": {15, 45},
+				},
+			},
+			"scavenger": {
+				Key: "scavenger", Label: "拾荒者",
+				Dimensions: map[string][2]int{
+					"courage": {30, 65}, "suspicion": {60, 90}, "proactivity": {55, 85},
+					"altruism": {15, 45}, "extroversion": {25, 55}, "directness": {25, 55},
 				},
 			},
 		},

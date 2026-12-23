@@ -204,7 +204,7 @@ func NewSceneDirector(
 		broker:             broker,
 		streamer:           streamer,
 		completer:          completer,
-		gatekeeper:         NewDefaultLayer1GatekeeperWithTimeline(economyRepo, &DefaultAssetActionExtractor{Completer: completer}, timelineRepo, &DefaultWorldActionExtractor{Completer: completer}),
+		gatekeeper:         NewDefaultLayer1GatekeeperFull(economyRepo, &DefaultAssetActionExtractor{Completer: completer}, timelineRepo, &DefaultWorldActionExtractor{Completer: completer}, roomNPCRepo, memRepo),
 		insightChecker:     domain.DefaultInsightUnlockChecker{},
 		translator:         translator,
 		maxTurnsPerRound:   maxTurns,
@@ -932,9 +932,6 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	if next.Location != "" {
 		rc.Scene.Location = next.Location
 	}
-	if next.Weather != "" {
-		rc.Scene.Weather = next.Weather
-	}
 	if next.Atmosphere != "" {
 		rc.Scene.Atmosphere = next.Atmosphere
 	}
@@ -957,6 +954,26 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, currentST, cal)
+
+	roundReason := "場景環境變化"
+	if next.Weather != "" {
+		if d.timelineRepo != nil {
+			loc, _ := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp)
+			wOut := CommitWeatherTransitionWithCausality(ctx, d.timelineRepo, wp, loc, next.Weather, 0, rc.Scene.StarTimestamp, characterID, "")
+			if wOut.EstablishedWeather != "" {
+				rc.Scene.Weather = wOut.EstablishedWeather
+				rc.Scene.WeatherEndsAtStarTimestamp = wOut.EstablishedEndsAt
+				rc.Scene.WeatherTranslations = wOut.WeatherTranslations
+			} else {
+				rc.Scene.Weather = next.Weather
+			}
+			if wOut.CausalityIntervention {
+				roundReason = "天象已於此星歷時段鎖定，世界規則維持既定天候（" + rc.Scene.Weather + "）"
+			}
+		} else {
+			rc.Scene.Weather = next.Weather
+		}
+	}
 
 	if next.Location != "" && !LocationsMatch(prevLoc, rc.Scene.Location) {
 		rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
@@ -989,7 +1006,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
 
-	return d.runRoundWithSpeaker(ctx, rc, true, "場景環境變化", speaker)
+	return d.runRoundWithSpeaker(ctx, rc, true, roundReason, speaker)
 }
 
 // HandleUserMessage persists the player's message, broadcasts it, and runs a multi-NPC response round.
@@ -1067,6 +1084,9 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 		activeStarTime = speaker.CurrentStarTime.Normalize()
 	}
 	domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+	if d.timelineRepo != nil {
+		d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, srcLocale, wp)
+	}
 
 	canonicalContent := content
 	var originalPtr *string
@@ -1215,6 +1235,7 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	}
 
 	beforeEngaged := engagedNPCIDSet(rc)
+	prevWeather := rc.Scene.Weather
 	var (
 		sceneChanged    bool
 		npcChanged      bool
@@ -1237,6 +1258,21 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 			if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, *rc.Scene.StarTime); err == nil && updated != nil {
 				speaker = updated
 			}
+		}
+	}
+	if sceneChanged && d.timelineRepo != nil && rc.Scene.Weather != "" && rc.Scene.Weather != prevWeather {
+		loc, _ := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp)
+		reqDur := parseWeatherDurationHint(content + " " + canonicalContent)
+		wOut := CommitWeatherTransitionWithCausality(ctx, d.timelineRepo, wp, loc, rc.Scene.Weather, reqDur, rc.Scene.StarTimestamp, characterID, "")
+		if wOut.EstablishedWeather != "" {
+			rc.Scene.Weather = wOut.EstablishedWeather
+			rc.Scene.WeatherEndsAtStarTimestamp = wOut.EstablishedEndsAt
+			rc.Scene.WeatherTranslations = wOut.WeatherTranslations
+		}
+		if wOut.CausalityIntervention {
+			includeNarrator = true
+			transReason = "天候早已在既定時間線中鎖定，維持" + rc.Scene.Weather
+			triggerReason = transReason
 		}
 	}
 	newlyEngaged := newlyEngagedNPCIDs(rc, beforeEngaged)
@@ -1962,6 +1998,32 @@ func (d *SceneDirector) runRoundWithChoreography(
 	layer1 := d.getGatekeeper().ValidateRound(ctx, plan, decision, rc, speaker, wp, userContent, canonicalContent)
 	if len(timelineNotes) > 0 {
 		layer1.FactNotes = append(timelineNotes, layer1.FactNotes...)
+	}
+	if len(layer1.SpawnedNPCs) > 0 {
+		for _, sp := range layer1.SpawnedNPCs {
+			exists := false
+			for _, ex := range rc.NPCs {
+				if ex.ID == sp.ID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				rc.NPCs = append(rc.NPCs, sp)
+			}
+		}
+		d.persistRoomContext(ctx, rc.Clone(), layer1.SpawnedNPCs)
+		d.scheduleAnomalyBackstoryGeneration(ctx, rc, layer1.SpawnedNPCs, wp)
+		sceneCopy := rc.Scene
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:            "scene.updated",
+			RoomID:          rc.RoomID,
+			CharacterID:     speakerIDOrEmpty(speaker),
+			Scene:           &sceneCopy,
+			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), asOfStarTs),
+			LocationHistory: append([]string(nil), rc.LocationHistory...),
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+		})
 	}
 	isMajorWorldEvent := layer1.WorldStateUpdated && layer1.UpdatedEntityState != nil && layer1.UpdatedEntityState.IsMajorEvent
 	isNoReply := len(layer1.AllowedBeats) == 0

@@ -45,6 +45,24 @@ func (e *InsufficientItemError) Unwrap() error {
 	return ErrInsufficientItem
 }
 
+// ItemCausalityError indicates an item mutation would violate established future Star Calendar history
+// or act on an already-terminated item.
+type ItemCausalityError struct {
+	InventoryID    string
+	ItemName       string
+	ConflictStatus string
+	ConflictStarTs int64
+}
+
+func (e *ItemCausalityError) Error() string {
+	return fmt.Sprintf("item causality intervention on %s (%s): future/terminal status=%s at %d",
+		e.ItemName, e.InventoryID, e.ConflictStatus, e.ConflictStarTs)
+}
+
+func (e *ItemCausalityError) Unwrap() error {
+	return ErrCausalityIntervention
+}
+
 const (
 	AuthSourcePlayerSelf     = "player_self"
 	AuthSourceSameTurnChange = "same_turn_change"
@@ -72,21 +90,31 @@ type CurrencyTransferResult struct {
 	ToBalanceAfter   int64
 }
 
-// ItemTransferRequest specifies an atomic item ownership transfer (give, drop to location, pick up).
+// ItemTransferRequest specifies an atomic item ownership transfer (give, drop to location, pick up, steal).
 type ItemTransferRequest struct {
-	WorldID             string
-	FromOwnerType       string
-	FromOwnerID         string
-	ToOwnerType         string
-	ToOwnerID           string
-	InventoryID         string
-	TemplateCode        string
-	ItemQuery           string
-	Quantity            int
-	PlacementState      string
-	PlacementNote       string
-	StarTimestamp       int64
-	AuthorizationSource string
+	WorldID                  string
+	FromOwnerType            string
+	FromOwnerID              string
+	ToOwnerType              string
+	ToOwnerID                string
+	InventoryID              string
+	TemplateCode             string
+	ItemQuery                string
+	Quantity                 int
+	PlacementState           string
+	PlacementNote            string
+	LocationID               string
+	LocationName             string
+	EventStatus              string
+	SummaryEN                string
+	SummaryOriginal          string
+	SummaryTranslations      map[string]string
+	SourceLocale             string
+	CausalCharacterID        string
+	SourceMessageID          string
+	StarTimestamp            int64
+	AuthorizationSource      string
+	AllowBypassDropCooldown  bool
 }
 
 // ItemTransferResult returns the resulting transferred item record.
@@ -97,16 +125,18 @@ type ItemTransferResult struct {
 
 // ItemUseRequest specifies consuming or equipping/altering an owned item instance.
 type ItemUseRequest struct {
-	WorldID       string
-	OwnerType     string
-	OwnerID       string
-	InventoryID   string
-	TemplateCode  string
-	ItemQuery     string
-	Quantity      int
-	Consume       bool
-	TargetStatus  string
-	StarTimestamp int64
+	WorldID           string
+	OwnerType         string
+	OwnerID           string
+	InventoryID       string
+	TemplateCode      string
+	ItemQuery         string
+	Quantity          int
+	Consume           bool
+	TargetStatus      string
+	StarTimestamp     int64
+	CausalCharacterID string
+	SourceMessageID   string
 }
 
 // ItemUseResult returns the updated item state after atomic use/consumption.
@@ -114,4 +144,38 @@ type ItemUseResult struct {
 	Item              domain.InventoryItem
 	Consumed          bool
 	RemainingQuantity int
+}
+
+// ItemFateUpdateRequest atomically records a lazy-resolved item fate transition
+// (weathering, rusting, safekeeping, theft to NPC, NPC maintenance, or melting termination).
+type ItemFateUpdateRequest struct {
+	WorldID                   string
+	InventoryID               string
+	NewOwnerType              string
+	NewOwnerID                string
+	NewItemStatus             string
+	NewConditionScore         int
+	NewPlacementState         string
+	NewPlacementNote          string
+	ClearPlacement            bool
+	Terminate                 bool
+	TerminatedStarTimestamp   int64
+	EvaluatedStarTimestamp    int64
+	EventStatus               string
+	PrerequisiteStatus        string
+	StatePayload              map[string]any
+	SummaryEN                 string
+	SummaryOriginal           string
+	SummaryTranslations       map[string]string
+	SourceLocale              string
+	CausalCharacterID         string
+	SourceMessageID           string
+	SkipEntityTimelineWrite   bool
+}
+
+// ItemFateUpdateResult returns the updated item and appended timeline state (if trackable).
+type ItemFateUpdateResult struct {
+	Applied bool
+	Item    domain.InventoryItem
+	State   *domain.WorldEntityState
 }

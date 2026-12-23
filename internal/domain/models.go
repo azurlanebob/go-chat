@@ -47,8 +47,10 @@ type SceneSnapshot struct {
 	LocationStatusLabel  string                  `json:"location_status_label,omitempty"`
 	LocationSummary      string                  `json:"location_summary,omitempty"`
 	LocationVisualURL    string                  `json:"location_visual_url,omitempty"`
-	VisibleObjects       []VisibleLocationObject `json:"visible_objects,omitempty"`
-	Weather              string                  `json:"weather,omitempty"`
+	VisibleObjects             []VisibleLocationObject `json:"visible_objects,omitempty"`
+	Weather                    string                  `json:"weather,omitempty"`
+	WeatherTranslations        map[string]string       `json:"weather_translations,omitempty"`
+	WeatherEndsAtStarTimestamp int64                   `json:"weather_ends_at_star_timestamp,omitempty"`
 	TimeOfDay            string                  `json:"time_of_day,omitempty"`
 	Atmosphere           string                  `json:"atmosphere,omitempty"`
 	StarTime             *StarTime               `json:"star_time,omitempty"`
@@ -554,6 +556,20 @@ func (n NPC) IsPresentInScene() bool {
 		return true
 	}
 	return n.Mobility == "" && n.HomeLocation == "" && n.Location == "" && !n.IsDynamic
+}
+
+// IsAliveAt reports whether the NPC has not reached natural lifespan or accidental death by asOfStarTs.
+func (n NPC) IsAliveAt(asOfStarTs int64) bool {
+	if asOfStarTs <= 0 {
+		return n.DeathStarTimestamp == 0
+	}
+	if n.DeathStarTimestamp > 0 && asOfStarTs >= n.DeathStarTimestamp {
+		return false
+	}
+	if n.ExpectedDeathStarTimestamp > 0 && asOfStarTs >= n.ExpectedDeathStarTimestamp {
+		return false
+	}
+	return true
 }
 
 // CanRespondInRound reports whether the NPC is active and engaged for dialogue turns.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -201,42 +202,226 @@ func (r *TiDBMessageRepository) ListLocationObjectsAt(ctx context.Context, world
 		limit = 5
 	}
 	locName := locationID
-	if loc, err := r.GetLocationByID(ctx, worldID, locationID); err == nil && loc != nil && loc.Name != "" {
-		locName = loc.Name
+	locCanonical := locationID
+	if loc, err := r.GetLocationByID(ctx, worldID, locationID); err == nil && loc != nil {
+		if loc.Name != "" {
+			locName = loc.Name
+		}
+		if loc.CanonicalName != "" {
+			locCanonical = loc.CanonicalName
+		}
 	}
 
+	if asOfStarTs <= 0 {
+		rows, err := r.db.QueryContext(ctx, `
+			SELECT i.id, COALESCE(i.custom_name, COALESCE(t.canonical_name, COALESCE(i.original_name, ''))),
+			       i.translations, i.item_status, COALESCE(i.placement_state, ''),
+			       COALESCE(i.dropped_at_star_timestamp, i.acquired_star_timestamp, 0)
+			FROM inventories i
+			LEFT JOIN item_templates t ON t.id = i.template_id
+			WHERE i.world_id = ? AND i.owner_type = ? AND (i.owner_id = ? OR i.owner_id = ? OR i.owner_id = ?)
+			  AND i.terminated_star_timestamp IS NULL AND i.quantity > 0
+			  AND (i.placement_state IS NULL OR i.placement_state != ?)
+			ORDER BY COALESCE(i.dropped_at_star_timestamp, i.acquired_star_timestamp, 0) DESC, i.id DESC
+			LIMIT ?
+		`, worldID, domain.OwnerTypeLocation, locationID, locName, locCanonical, domain.PlacementHidden, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var out []domain.VisibleLocationObject
+		for rows.Next() {
+			var (
+				obj      domain.VisibleLocationObject
+				transRaw []byte
+			)
+			obj.EntityType = domain.EntityTypeItem
+			if err := rows.Scan(&obj.ID, &obj.Name, &transRaw, &obj.Status, &obj.PlacementState, &obj.EffectiveStarTimestamp); err != nil {
+				return nil, err
+			}
+			if len(transRaw) > 0 {
+				_ = json.Unmarshal(transRaw, &obj.Translations)
+			}
+			out = append(out, obj)
+		}
+		return out, rows.Err()
+	}
+
+	// Cross-timeline reconstruction (<= asOfStarTs): include both current location items AND
+	// trackable items with <= asOfStarTs item timeline history even if moved/melted at > asOfStarTs.
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT i.id, COALESCE(i.custom_name, COALESCE(t.canonical_name, COALESCE(i.original_name, ''))),
-		       i.translations, i.item_status, COALESCE(i.placement_state, ''),
-		       COALESCE(i.dropped_at_star_timestamp, i.acquired_star_timestamp, 0)
+		SELECT i.id, i.world_id, i.owner_type, i.owner_id, COALESCE(i.template_id, ''),
+		       COALESCE(t.code, ''), COALESCE(i.custom_name, COALESCE(t.canonical_name, '')),
+		       COALESCE(i.original_name, ''), COALESCE(i.source_locale, 'en'),
+		       i.translations, t.translations, i.category, COALESCE(t.rarity_tier, 1),
+		       COALESCE(t.is_stackable, 0), i.quantity, i.item_status, i.instance_stats, t.base_stats,
+		       COALESCE(t.base_value, 0), i.acquired_star_timestamp, i.updated_star_timestamp,
+		       i.is_trackable, i.condition_score, COALESCE(i.placement_state, ''), COALESCE(i.placement_note, ''),
+		       i.dropped_at_star_timestamp, i.last_evaluated_star_timestamp, i.terminated_star_timestamp
 		FROM inventories i
 		LEFT JOIN item_templates t ON t.id = i.template_id
-		WHERE i.world_id = ? AND i.owner_type = ? AND (i.owner_id = ? OR i.owner_id = ?)
-		  AND i.terminated_star_timestamp IS NULL AND i.quantity > 0
-		  AND (i.placement_state IS NULL OR i.placement_state != ?)
-		  AND (? <= 0 OR COALESCE(i.dropped_at_star_timestamp, i.acquired_star_timestamp, 0) <= ?)
-		ORDER BY COALESCE(i.dropped_at_star_timestamp, i.acquired_star_timestamp, 0) DESC, i.id DESC
-		LIMIT ?
-	`, worldID, domain.OwnerTypeLocation, locationID, locName, domain.PlacementHidden, asOfStarTs, asOfStarTs, limit)
+		WHERE i.world_id = ?
+		  AND (
+		    (i.owner_type = ? AND (i.owner_id = ? OR i.owner_id = ? OR i.owner_id = ?))
+		    OR (i.is_trackable = 1 AND EXISTS (
+		      SELECT 1 FROM world_entity_states wes
+		      WHERE wes.world_id = i.world_id
+		        AND wes.entity_type = ?
+		        AND wes.entity_id = i.id
+		        AND wes.effective_star_timestamp <= ?
+		    ))
+		  )
+	`, worldID, domain.OwnerTypeLocation, locationID, locName, locCanonical, domain.EntityTypeItem, asOfStarTs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	var candidates []domain.InventoryItem
+	for rows.Next() {
+		item, scanErr := scanInventoryRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	var out []domain.VisibleLocationObject
+	for _, inv := range candidates {
+		states, sErr := r.ListItemEntityStates(ctx, worldID, inv.ID, asOfStarTs)
+		if sErr != nil {
+			continue
+		}
+		if obj, ok := resolveLocationObjectAtFromTimeline(inv, states, locationID, locName, locCanonical, asOfStarTs); ok {
+			out = append(out, obj)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EffectiveStarTimestamp != out[j].EffectiveStarTimestamp {
+			return out[i].EffectiveStarTimestamp > out[j].EffectiveStarTimestamp
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (r *TiDBMessageRepository) GetActiveWeatherAt(ctx context.Context, worldID, locationID string, asOfStarTs int64) (*domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	st, err := r.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocationWeather, locationID, asOfStarTs)
+	if err != nil || st == nil {
+		return nil, err
+	}
+	if asOfStarTs > 0 {
+		endsAt := payloadInt64(st.StatePayload, "ends_at_star_timestamp")
+		if endsAt > 0 && asOfStarTs > endsAt {
+			return nil, nil
+		}
+	}
+	return st, nil
+}
+
+func (r *TiDBMessageRepository) ListWeatherOverlapping(ctx context.Context, worldID, locationID string, fromStarTs, toStarTs int64) ([]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+		       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+		       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+		       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+		FROM world_entity_states
+		WHERE world_id = ? AND entity_type = ? AND entity_id = ? AND (? <= 0 OR effective_star_timestamp < ?)
+		ORDER BY effective_star_timestamp ASC, id ASC
+	`, worldID, domain.EntityTypeLocationWeather, locationID, toStarTs, toStarTs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.WorldEntityState
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		endsAt := payloadInt64(st.StatePayload, "ends_at_star_timestamp")
+		if endsAt <= 0 {
+			dur := payloadInt64(st.StatePayload, "duration_minutes")
+			if dur <= 0 {
+				dur = 180
+			}
+			endsAt = st.EffectiveStarTimestamp + dur
+		}
+		if endsAt > fromStarTs {
+			out = append(out, st)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, worldID, locationID, locationName string) ([]domain.NPC, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	locName := fallbackStrRepo(locationName, locationID)
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, world_id, name, COALESCE(race, ''), COALESCE(age_at_spawn, 0), COALESCE(birth_star_timestamp, 0),
+		       COALESCE(natural_lifespan_years, 0), COALESCE(expected_death_star_timestamp, 0), COALESCE(death_star_timestamp, 0),
+		       COALESCE(rpg_class, ''), COALESCE(avatar_url, ''), COALESCE(persona_prompt, ''), COALESCE(speaking_style, ''),
+		       COALESCE(life_goal, ''), COALESCE(short_term_goal, ''), personality_profile, COALESCE(surface_persona, ''),
+		       anomalies, COALESCE(mobility, 'anchored'), COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
+		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, '')
+		FROM npcs
+		WHERE world_id = ? AND (home_location = ? OR home_location = ?)
+		ORDER BY is_dynamic ASC, id ASC
+	`, worldID, locationID, locName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.NPC
 	for rows.Next() {
 		var (
-			obj      domain.VisibleLocationObject
-			transRaw []byte
+			npc          domain.NPC
+			profileRaw   []byte
+			anomaliesRaw []byte
 		)
-		obj.EntityType = domain.EntityTypeItem
-		if err := rows.Scan(&obj.ID, &obj.Name, &transRaw, &obj.Status, &obj.PlacementState, &obj.EffectiveStarTimestamp); err != nil {
+		if err := rows.Scan(
+			&npc.ID, &npc.WorldID, &npc.Name, &npc.Race, &npc.AgeAtSpawn, &npc.BirthStarTimestamp,
+			&npc.NaturalLifespanYears, &npc.ExpectedDeathStarTimestamp, &npc.DeathStarTimestamp,
+			&npc.RPGClass, &npc.AvatarURL, &npc.PersonaPrompt, &npc.SpeakingStyle,
+			&npc.LifeGoal, &npc.ShortTermGoal, &profileRaw, &npc.SurfacePersona,
+			&anomaliesRaw, &npc.Mobility, &npc.HomeLocation, &npc.AppearanceSummary,
+			&npc.AppearanceSeedPrompt, &npc.VisualSeed, &npc.IsDynamic, &npc.SpawnedRoomID,
+		); err != nil {
 			return nil, err
 		}
-		if len(transRaw) > 0 {
-			_ = json.Unmarshal(transRaw, &obj.Translations)
+		if len(profileRaw) > 0 {
+			var prof domain.NPCPersonalityProfile
+			if json.Unmarshal(profileRaw, &prof) == nil {
+				prof.NormalizeDimensions()
+				npc.PersonalityProfile = &prof
+			}
 		}
-		out = append(out, obj)
+		if len(anomaliesRaw) > 0 {
+			var anomalies []domain.NPCAnomaly
+			if json.Unmarshal(anomaliesRaw, &anomalies) == nil {
+				npc.Anomalies = anomalies
+			}
+		}
+		npc.Location = npc.HomeLocation
+		npc.IsActive = true
+		out = append(out, npc)
 	}
 	return out, rows.Err()
 }

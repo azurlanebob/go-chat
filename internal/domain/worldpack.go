@@ -92,9 +92,10 @@ type WorldGenreRules struct {
 	NonLocationNouns          []string            `json:"non_location_nouns"`
 	CausalityInterventionStyle string             `json:"causality_intervention_style"`
 	SceneClues                []string            `json:"scene_clues"`
-	KnownLocations            []KnownLocationRule `json:"known_locations"`
-	RoleAliases               []RoleAliasRule     `json:"role_aliases"`
-	DefaultScene              WorldDefaultScene   `json:"default_scene"`
+	KnownLocations             []KnownLocationRule `json:"known_locations"`
+	RoleAliases                []RoleAliasRule     `json:"role_aliases"`
+	WeatherCatalog             []WeatherPreset     `json:"weather_catalog,omitempty"`
+	DefaultScene               WorldDefaultScene   `json:"default_scene"`
 	DefaultNPCs               []WorldDefaultNPC   `json:"default_npcs"`
 }
 
@@ -347,6 +348,82 @@ func (w WorldPack) OriginFallbackLabel() string {
 // AppearanceNotesFallback returns the default appearance notes for this world.
 func (w WorldPack) AppearanceNotesFallback() string {
 	return fallbackNonEmpty(w.StartingCharacterPolicy.DefaultAppearanceNotes, "一般長相")
+}
+
+// EffectiveWeatherCatalog returns the WorldPack's weather presets or the medieval default catalog.
+func (w WorldPack) EffectiveWeatherCatalog() []WeatherPreset {
+	if len(w.GenreRules.WeatherCatalog) > 0 {
+		return w.GenreRules.WeatherCatalog
+	}
+	return DefaultMedievalWeatherCatalog()
+}
+
+// FindWeatherPreset resolves a canonical weather preset from a key, label, translation, or keyword.
+func (w WorldPack) FindWeatherPreset(raw string) (WeatherPreset, bool) {
+	needle := strings.ToLower(strings.TrimSpace(raw))
+	if needle == "" {
+		return WeatherPreset{}, false
+	}
+	cat := w.EffectiveWeatherCatalog()
+	for _, p := range cat {
+		if strings.EqualFold(p.Key, needle) || strings.EqualFold(p.Label, needle) {
+			return p, true
+		}
+		for _, tr := range p.Translations {
+			if strings.EqualFold(strings.TrimSpace(tr), needle) {
+				return p, true
+			}
+		}
+	}
+	// Keyword substring match (longest keyword first to prefer specific variants like 狂風暴雪 over 狂風)
+	var best *WeatherPreset
+	bestLen := 0
+	for i := range cat {
+		p := &cat[i]
+		for _, kw := range p.Keywords {
+			k := strings.ToLower(strings.TrimSpace(kw))
+			if k != "" && strings.Contains(needle, k) && len(k) > bestLen {
+				best = p
+				bestLen = len(k)
+			}
+		}
+	}
+	if best != nil {
+		return *best, true
+	}
+	return WeatherPreset{}, false
+}
+
+// ResolveWeatherDuration resolves a Star Calendar weather duration in minutes clamped within [Min, Max].
+func (w WorldPack) ResolveWeatherDuration(preset WeatherPreset, requestedMinutes int, seed int64) int {
+	minDur := preset.MinDurationMinutes
+	maxDur := preset.MaxDurationMinutes
+	if minDur <= 0 {
+		minDur = 60
+	}
+	if maxDur < minDur {
+		maxDur = minDur
+	}
+	if requestedMinutes > 0 {
+		if requestedMinutes < minDur {
+			return minDur
+		}
+		if requestedMinutes > maxDur {
+			return maxDur
+		}
+		return requestedMinutes
+	}
+	if seed != 0 && maxDur > minDur {
+		absSeed := seed
+		if absSeed < 0 {
+			absSeed = -absSeed
+		}
+		return minDur + int(absSeed%int64(maxDur-minDur+1))
+	}
+	if preset.DefaultDurationMinutes >= minDur && preset.DefaultDurationMinutes <= maxDur {
+		return preset.DefaultDurationMinutes
+	}
+	return (minDur + maxDur) / 2
 }
 
 // IsOutOfWorldText reports whether text violates the WorldPack's forbidden concepts list.

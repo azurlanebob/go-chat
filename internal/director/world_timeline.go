@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -162,6 +163,24 @@ func parseWorldActionDeterministic(req WorldExtractRequest) *WorldActionDetail {
 		}
 	}
 
+	// 5. Lethal action against a present NPC (subject to bidirectional Star Calendar death/alive causality)
+	for _, kw := range []string{"殺死", "殺掉", "殺了", "刺殺", "斬殺", "滅口", "kill ", "slay ", "murder ", "assassinate "} {
+		if strings.Contains(lower, kw) {
+			for _, npc := range req.Room.NPCs {
+				if isNPCAddressedInMessageWithWorld(npc, combined, req.WorldPack) {
+					return &WorldActionDetail{
+						EntityType:      domain.EntityTypeNPC,
+						EntityName:      npc.ID,
+						TargetStatus:    domain.EntityStatusDead,
+						IsMajorEvent:    true,
+						SummaryEN:       fmt.Sprintf("%s perished during a fatal clash.", npc.Name),
+						SummaryOriginal: strings.TrimSpace(req.UserContent),
+					}
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -215,8 +234,10 @@ func looksLikeWorldTimelineAction(content string) bool {
 	for _, kw := range []string{
 		"燒毀", "燒掉", "放火", "點燃", "縱火", "燒成廢墟", "夷為平地", "摧毀", "拆毀", "砸毀",
 		"重建", "修復", "修繕", "重新開張", "生意興隆", "熱鬧營業", "完好無損", "燈火通明", "高朋滿座",
+		"殺死", "殺掉", "殺了", "刺殺", "斬殺", "滅口",
 		"burn down", "burned down", "set fire", "torch", "destroy", "demolish", "raze",
 		"rebuild", "rebuilding", "rebuilt", "repair", "bustling", "thriving",
+		"kill ", "slay ", "murder ", "assassinate ",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -270,6 +291,62 @@ func settleWorldActionWithLayer1(
 		if starTs == 0 {
 			starTs = norm.ToTimestamp()
 		}
+	}
+
+	if detail.EntityType == domain.EntityTypeNPC {
+		npcID := detail.EntityName
+		npcName := npcID
+		for _, n := range rc.NPCs {
+			if n.ID == npcID {
+				npcName = n.Name
+				break
+			}
+		}
+		charID := ""
+		if speaker != nil {
+			charID = speaker.ID
+		}
+		sumTrans := map[string]string{domain.DefaultLocale: detail.SummaryEN}
+		if detail.SummaryOriginal != "" {
+			sumTrans["zh-TW"] = detail.SummaryOriginal
+		}
+		res, txErr := timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+			WorldID:                worldID,
+			EntityType:             domain.EntityTypeNPC,
+			EntityID:               npcID,
+			TargetStatus:           detail.TargetStatus,
+			SummaryEN:              detail.SummaryEN,
+			SummaryOriginal:        detail.SummaryOriginal,
+			SummaryTranslations:    sumTrans,
+			SourceLocale:           "zh-TW",
+			IsMajorEvent:           true,
+			EffectiveStarTime:      starTimePtr,
+			EffectiveStarTimestamp: starTs,
+			CausalCharacterID:      charID,
+		})
+		if txErr != nil || res == nil {
+			return false, false, false, nil, nil, ""
+		}
+		if res.CausalityIntervention {
+			interventionStyle := strings.TrimSpace(pack.GenreRules.CausalityInterventionStyle)
+			if interventionStyle == "" {
+				interventionStyle = "巡邏衛兵及時制止、箭矢失準或相手負傷脫身"
+			}
+			note := fmt.Sprintf(
+				"Layer 1 Causality Intervention (STRICT NPC LIFELINE PROTECTION): Future Star Calendar history already establishes that %s is still alive after this moment. Weave an unstoppable in-world intervention (%s) so %s survives and escapes, with ZERO system error terms.",
+				npcName, interventionStyle, npcName,
+			)
+			return false, true, true, nil, nil, note
+		}
+		if res.PastContradiction {
+			note := fmt.Sprintf("Layer 1 Timeline Fact: %s has already fallen prior to this Star Calendar time.", npcName)
+			return false, true, false, nil, nil, note
+		}
+		if res.State != nil {
+			note := fmt.Sprintf("Layer 1 NPC Lifeline Committed: %s transitioned to %s at Star Timestamp %d.", npcName, res.State.Status, starTs)
+			return true, false, false, res.State, nil, note
+		}
+		return false, false, false, nil, nil, ""
 	}
 
 	loc, locErr := timelineRepo.ResolveOrCreateLocation(ctx, worldID, detail.EntityName, rc.Scene.RegionID, starTs, &pack)
@@ -449,8 +526,9 @@ func BuildSceneStateVisualPromptWithWorld(loc *domain.Location, status string, s
 	return pos
 }
 
-// hydrateSceneTimelineForViewer loads <= asOfStarTs location state, visual URL, visible ground objects,
-// and NPC lazy-evaluated short-term goal overrides without mutating DB master tables.
+// hydrateSceneTimelineForViewer loads <= asOfStarTs location state, active weather, lazy item fates,
+// visual URL, visible ground objects, and NPC lazy-evaluated short-term goal/lifespan overrides
+// without mutating DB master tables.
 func (d *SceneDirector) hydrateSceneTimelineForViewer(
 	ctx context.Context,
 	rc *domain.RoomContext,
@@ -469,6 +547,7 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		asOfStarTs = rc.Scene.StarTimestamp
 	}
 
+	var notes []string
 	loc, err := d.timelineRepo.ResolveOrCreateLocation(ctx, worldID, rc.Scene.Location, rc.Scene.RegionID, asOfStarTs, wp)
 	if err == nil && loc != nil {
 		rc.Scene.LocationID = loc.ID
@@ -486,6 +565,40 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		rc.Scene.LocationStatusLabel = LocationStatusNaturalLabel(status, fallbackStr(viewerLocale, "zh-TW"))
 		rc.Scene.LocationSummary = summary
 
+		// Hydrate active location_weather at <= asOfStarTs (if within [T_start, ends_at_star_timestamp])
+		if wSt, wErr := d.timelineRepo.GetActiveWeatherAt(ctx, worldID, loc.ID, asOfStarTs); wErr == nil && wSt != nil {
+			pack := resolveWorldPackPtr(wp)
+			if preset, ok := pack.FindWeatherPreset(wSt.Status); ok {
+				rc.Scene.Weather = preset.Label
+				rc.Scene.WeatherTranslations = preset.Translations
+			} else if lbl, okLbl := wSt.StatePayload["weather"].(string); okLbl && strings.TrimSpace(lbl) != "" {
+				rc.Scene.Weather = strings.TrimSpace(lbl)
+			}
+			if endsAt := payloadInt64FromAny(wSt.StatePayload["ends_at_star_timestamp"]); endsAt > 0 {
+				rc.Scene.WeatherEndsAtStarTimestamp = endsAt
+			}
+		} else {
+			rc.Scene.WeatherEndsAtStarTimestamp = 0
+		}
+
+		// Lazy item fate evaluation (zero background polling) before projecting visible objects
+		if d.economyRepo != nil && asOfStarTs > 0 {
+			var spawnedThieves []domain.NPC
+			fateNotes := ResolveLocationItemFates(
+				ctx, d.economyRepo, d.timelineRepo, d.roomNPCRepo, d.memRepo,
+				rc, loc, status, asOfStarTs, wp,
+				func(n domain.NPC) { spawnedThieves = append(spawnedThieves, n) },
+			)
+			if len(fateNotes) > 0 {
+				notes = append(notes, fateNotes...)
+			}
+			if len(spawnedThieves) > 0 {
+				pack := resolveWorldPackPtr(wp)
+				d.scheduleAnomalyBackstoryGeneration(ctx, *rc, spawnedThieves, &pack)
+				d.persistRoomContext(ctx, rc.Clone(), spawnedThieves)
+			}
+		}
+
 		if visuals, vErr := d.timelineRepo.ListLocationVisuals(ctx, worldID, loc.ID, asOfStarTs); vErr == nil && len(visuals) > 0 {
 			url, _ := domain.ResolveLocationVisualAt(visuals, asOfStarTs)
 			rc.Scene.LocationVisualURL = url
@@ -500,7 +613,7 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		}
 	}
 
-	// Overlay <= T NPC lazy-evaluated goals/locations without overwriting npcs master rows
+	// Overlay <= T NPC lazy-evaluated goals/locations and dead/lifespan causality without mutating npcs master rows
 	if len(rc.NPCs) > 0 {
 		npcIDs := make([]string, 0, len(rc.NPCs))
 		for _, n := range rc.NPCs {
@@ -509,6 +622,12 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		if goalStates, gErr := d.timelineRepo.ListNPCGoalStatesAt(ctx, worldID, npcIDs, asOfStarTs); gErr == nil && len(goalStates) > 0 {
 			for i := range rc.NPCs {
 				if gst, ok := goalStates[rc.NPCs[i].ID]; ok {
+					if strings.EqualFold(gst.Status, domain.EntityStatusDead) {
+						rc.NPCs[i].DeathStarTimestamp = gst.EffectiveStarTimestamp
+						rc.NPCs[i].IsActive = false
+						rc.NPCs[i].IsEngaged = false
+						continue
+					}
 					if g, okG := gst.StatePayload["short_term_goal"].(string); okG && strings.TrimSpace(g) != "" {
 						rc.NPCs[i].ShortTermGoal = strings.TrimSpace(g)
 					}
@@ -518,9 +637,14 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 				}
 			}
 		}
+		for i := range rc.NPCs {
+			if asOfStarTs > 0 && !rc.NPCs[i].IsAliveAt(asOfStarTs) {
+				rc.NPCs[i].IsActive = false
+				rc.NPCs[i].IsEngaged = false
+			}
+		}
 	}
 
-	var notes []string
 	if rc.Scene.LocationStatus != "" && rc.Scene.LocationStatus != domain.EntityStatusIntact {
 		notes = append(notes, fmt.Sprintf(
 			"Shared World Timeline Fact at this Star Calendar time: Location %q is currently in status %q (%s). All narration and NPC reactions MUST reflect this reality.",
@@ -535,6 +659,160 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		notes = append(notes, fmt.Sprintf("Visible objects currently left at %s: %s.", rc.Scene.Location, strings.Join(names, ", ")))
 	}
 	return notes
+}
+
+// WeatherCommitOutcome describes the result of validating/committing a location_weather event.
+type WeatherCommitOutcome struct {
+	Approved              bool
+	CausalityIntervention bool
+	EstablishedWeather    string
+	EstablishedEndsAt     int64
+	WeatherTranslations   map[string]string
+	FactNote              string
+}
+
+// CommitWeatherTransitionWithCausality enforces First-Write-Wins + [T_start, ends_at] lock
+// on world_entity_states (entity_type = 'location_weather').
+func CommitWeatherTransitionWithCausality(
+	ctx context.Context,
+	timelineRepo repository.WorldTimelineRepository,
+	wp *domain.WorldPack,
+	loc *domain.Location,
+	weatherRaw string,
+	requestedDurationMinutes int,
+	starTs int64,
+	charID string,
+	sourceMessageID string,
+) WeatherCommitOutcome {
+	pack := resolveWorldPackPtr(wp)
+	preset, ok := pack.FindWeatherPreset(weatherRaw)
+	if !ok {
+		preset = domain.WeatherPreset{
+			Key:                    "custom_" + strings.ToLower(strings.ReplaceAll(strings.TrimSpace(weatherRaw), " ", "_")),
+			Label:                  strings.TrimSpace(weatherRaw),
+			DegradationMultiplier:  1.0,
+			MinDurationMinutes:     60,
+			MaxDurationMinutes:     360,
+			DefaultDurationMinutes: 180,
+		}
+		if len(preset.Key) > 48 {
+			preset.Key = preset.Key[:48]
+		}
+	}
+	if timelineRepo == nil || loc == nil {
+		dur := pack.ResolveWeatherDuration(preset, requestedDurationMinutes, starTs)
+		return WeatherCommitOutcome{
+			Approved:            true,
+			EstablishedWeather:  preset.Label,
+			EstablishedEndsAt:   starTs + int64(dur),
+			WeatherTranslations: preset.Translations,
+		}
+	}
+
+	worldID := fallbackStr(loc.WorldID, pack.ID)
+	dur := pack.ResolveWeatherDuration(preset, requestedDurationMinutes, starTs)
+	endsAt := starTs + int64(dur)
+	effST := domain.StarTimeFromTimestamp(starTs)
+	endST := domain.StarTimeFromTimestamp(endsAt)
+
+	sumEN := fmt.Sprintf("Weather at %s shifted to %s until %s.",
+		fallbackStr(loc.CanonicalName, loc.Name), preset.DisplayLabel("en"), pack.FormatStarTimeShort(endST))
+	sumZH := fmt.Sprintf("%s的天候轉為%s，預計持續至%s。",
+		loc.Name, preset.Label, pack.FormatStarTimeShort(endST))
+	sumTrans := map[string]string{
+		"en":    sumEN,
+		"zh-TW": sumZH,
+	}
+
+	res, err := timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+		WorldID:            worldID,
+		EntityType:         domain.EntityTypeLocationWeather,
+		EntityID:           loc.ID,
+		TargetStatus:       preset.Key,
+		PrerequisiteStatus: "",
+		StatePayload: map[string]any{
+			"weather":                preset.Label,
+			"weather_key":            preset.Key,
+			"weather_translations":   preset.Translations,
+			"duration_minutes":       dur,
+			"ends_at_star_timestamp": endsAt,
+			"degradation_multiplier": preset.DegradationMultiplier,
+		},
+		SummaryEN:              sumEN,
+		SummaryOriginal:        sumZH,
+		SummaryTranslations:    sumTrans,
+		SourceLocale:           "zh-TW",
+		IsMajorEvent:           false,
+		EffectiveStarTime:      &effST,
+		EffectiveStarTimestamp: starTs,
+		CausalCharacterID:      charID,
+		SourceMessageID:        sourceMessageID,
+	})
+	if err != nil || res == nil {
+		return WeatherCommitOutcome{
+			Approved:            true,
+			EstablishedWeather:  preset.Label,
+			EstablishedEndsAt:   endsAt,
+			WeatherTranslations: preset.Translations,
+		}
+	}
+
+	if res.CausalityIntervention || res.PastContradiction {
+		established := preset.Label
+		establishedTr := preset.Translations
+		var estEnds int64
+		conflict := res.ConflictingState
+		if conflict == nil {
+			conflict = res.ConflictingFutureState
+		}
+		if conflict != nil {
+			if p, found := pack.FindWeatherPreset(conflict.Status); found {
+				established = p.Label
+				establishedTr = p.Translations
+			} else if lbl, okL := conflict.StatePayload["weather"].(string); okL && strings.TrimSpace(lbl) != "" {
+				established = strings.TrimSpace(lbl)
+			}
+			estEnds = payloadInt64FromAny(conflict.StatePayload["ends_at_star_timestamp"])
+		}
+		note := fmt.Sprintf(
+			"Layer 1 Weather Causality Intervention (FIRST-WRITE-WINS): The sky over %s is already locked as %q on this Star Calendar timeline. Do NOT change the weather to %q; keep %q and narrate the unyielding weather naturally with ZERO system terms.",
+			loc.Name, established, preset.Label, established,
+		)
+		return WeatherCommitOutcome{
+			Approved:              false,
+			CausalityIntervention: true,
+			EstablishedWeather:    established,
+			EstablishedEndsAt:     estEnds,
+			WeatherTranslations:   establishedTr,
+			FactNote:              note,
+		}
+	}
+
+	return WeatherCommitOutcome{
+		Approved:            true,
+		EstablishedWeather:  preset.Label,
+		EstablishedEndsAt:   endsAt,
+		WeatherTranslations: preset.Translations,
+	}
+}
+
+func payloadInt64FromAny(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	case json.Number:
+		parsed, _ := n.Int64()
+		return parsed
+	case string:
+		parsed, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return parsed
+	default:
+		return 0
+	}
 }
 
 // scheduleMajorEventNPCLazyEval runs asynchronously in Layer 4 after a major world entity event
