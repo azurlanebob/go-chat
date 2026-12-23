@@ -142,11 +142,34 @@ func TestAvatarPromptWidensFramingForWeaponsAndStripsArmorBiasForTribalUnarmored
 	seed := "sun-tanned tribal female warrior, unarmored, holding a curved sword and wooden shield, alert expression"
 
 	prompt := director.BuildAvatarVisualPromptWithWorld(seed, "", &wp)
-	if !containsSubstring(prompt, "medium waist-up portrait") {
-		t.Fatalf("expected medium waist-up portrait for weapon-bearing NPC, got %q", prompt)
+	if !containsSubstring(prompt, "full-body standing portrait") {
+		t.Fatalf("expected full-body standing portrait for NPC, got %q", prompt)
 	}
 	if containsSubstring(prompt, "authentic historical medieval fabric and leather textures") {
 		t.Fatalf("expected generic fabric/leather armor bias to be stripped for unarmored tribal warrior, got %q", prompt)
+	}
+}
+
+func TestFullBodyPresetAndDynamicSceneBackgroundInjection(t *testing.T) {
+	w, h := director.ResolveVisualDimensions(director.VisualPresetFullBody, 0, 0)
+	if w != 768 || h != 1344 {
+		t.Fatalf("expected VisualPresetFullBody 768x1344, got %dx%d", w, h)
+	}
+
+	wp := domain.DefaultMedievalWorldPack()
+	seed := "tall bronze-scaled dragonborn warrior with long tail, amber eyes"
+	delta := "wearing battered steel pauldrons, carrying a greatsword"
+	scene := domain.SceneSnapshot{
+		Location:       "港邊酒館",
+		Weather:        "細雨綿綿",
+		TimeOfDay:      "夜晚",
+		LocationStatus: domain.EntityStatusIntact,
+	}
+	prompt := director.BuildAvatarVisualPromptWithScene(seed, delta, &scene, "", &wp)
+	for _, want := range []string{"full-body standing portrait", "background setting:", "tavern", "rainfall", "moonlit"} {
+		if !containsSubstring(prompt, want) {
+			t.Fatalf("expected prompt to contain %q, got %q", want, prompt)
+		}
 	}
 }
 

@@ -4787,6 +4787,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 					EffectiveStarTime:      effST,
 					EffectiveStarTimestamp: effTs,
 					SourceMessageID:        lastMsgID,
+					SceneSnapshot:          rcCopy.Scene,
 				}) {
 					initialQueued[npc.ID] = true
 				}
@@ -4851,6 +4852,7 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 			EffectiveStarTime:      effST,
 			EffectiveStarTimestamp: effTs,
 			SourceMessageID:        lastMsgID,
+			SceneSnapshot:          rcCopy.Scene,
 		})
 	}()
 }
@@ -5020,13 +5022,37 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 			}
 		}
 	}
-	visualPrompt := BuildAvatarVisualPromptWithWorld(seedPrompt, deltaForPrompt, wp)
+	// Resolve current live scene background context for this portrait generation/update
+	// (never persisted to npcs.appearance_seed_prompt; recorded in npc_avatars.visual_prompt for debugging).
+	locSeedPrompt := ""
+	sceneSnap := job.SceneSnapshot
+	if strings.TrimSpace(sceneSnap.Location) != "" {
+		if d.timelineRepo != nil {
+			if loc, lErr := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, sceneSnap.Location, sceneSnap.RegionID, job.EffectiveStarTimestamp, wp); lErr == nil && loc != nil {
+				locSeedPrompt = strings.TrimSpace(loc.VisualSeedPrompt)
+			}
+		}
+		if locSeedPrompt == "" && containsNonASCII(sceneSnap.Location) && len(LookupMedievalVisualTags(sceneSnap.Location, wp)) == 0 {
+			if t := d.getTranslator(); t != nil {
+				tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(12*time.Second))
+				if tr, tErr := t.Translate(tCtx, sceneSnap.Location, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
+					locSeedPrompt = strings.TrimSpace(tr)
+				}
+				tCancel()
+			}
+		}
+	}
+	var scenePtr *domain.SceneSnapshot
+	if strings.TrimSpace(sceneSnap.Location) != "" || strings.TrimSpace(sceneSnap.Weather) != "" || strings.TrimSpace(sceneSnap.TimeOfDay) != "" {
+		scenePtr = &sceneSnap
+	}
+	visualPrompt := BuildAvatarVisualPromptWithScene(seedPrompt, deltaForPrompt, scenePtr, locSeedPrompt, wp)
 
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
 		NPCID:            job.NPC.ID,
 		Prompt:           visualPrompt,
 		NegativePrompt:   wp.VisualPipeline.BaseNegative,
-		Preset:           VisualPresetAvatar,
+		Preset:           VisualPresetFullBody,
 		Seed:             visualSeed,
 		Steps:            4,
 		WorkflowTemplate: wp.VisualPipeline.WorkflowTemplate,

@@ -39,6 +39,7 @@ const (
 	VisualPresetAvatar   = "avatar"
 	VisualPresetItem     = "item"
 	VisualPresetPortrait = "portrait"
+	VisualPresetFullBody = "full_body"
 	VisualPresetScene    = "scene"
 )
 
@@ -142,6 +143,8 @@ func ResolveVisualDimensions(preset string, width, height int) (int, int) {
 		return clampToMultipleOf64(width, 256, 2048), clampToMultipleOf64(height, 256, 2048)
 	}
 	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case VisualPresetFullBody, "full-body", "tall":
+		return 768, 1344
 	case VisualPresetPortrait, "vertical":
 		return 832, 1216
 	case VisualPresetScene, "landscape":

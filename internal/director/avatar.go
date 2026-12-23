@@ -378,9 +378,69 @@ func BuildAvatarVisualPrompt(seedPrompt, appearanceDelta string) string {
 	return BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta, &wp)
 }
 
-// BuildAvatarVisualPromptWithWorld composes the final portrait generation prompt using the WorldPack's
-// visual_pipeline base_positive template plus immutable core visual seed and appearance delta.
+// BuildAvatarVisualPromptWithWorld composes the final full-body portrait generation prompt using
+// the WorldPack's visual_pipeline base_positive template plus immutable core visual seed and appearance delta.
 func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *domain.WorldPack) string {
+	return BuildAvatarVisualPromptWithScene(seedPrompt, appearanceDelta, nil, "", wp)
+}
+
+// BuildSceneBackgroundClauseWithWorld builds a concise English background clause from the live
+// SceneSnapshot (location, weather, time of day, location status) and optional location visual seed.
+// It is injected dynamically at image-generation time and never persisted to npcs.appearance_seed_prompt.
+func BuildSceneBackgroundClauseWithWorld(scene *domain.SceneSnapshot, locSeedPrompt string, wp *domain.WorldPack) string {
+	if scene == nil && strings.TrimSpace(locSeedPrompt) == "" {
+		return ""
+	}
+	var parts []string
+	seen := make(map[string]struct{})
+	addPart := func(raw string) {
+		clean := SanitizeVisualPositivePrompt(raw)
+		if clean == "" || containsNonASCII(clean) {
+			return
+		}
+		key := strings.ToLower(clean)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		parts = append(parts, clean)
+	}
+
+	if seed := strings.TrimSpace(locSeedPrompt); seed != "" {
+		addPart(seed)
+	}
+	if scene != nil {
+		cue := strings.Join([]string{scene.Location, scene.Weather, scene.TimeOfDay, scene.Atmosphere}, " ")
+		for _, tag := range LookupMedievalVisualTags(cue, wp) {
+			addPart(tag)
+		}
+		// If location name itself is already English and not yet covered, include it concisely.
+		if len(parts) == 0 && strings.TrimSpace(scene.Location) != "" && !containsNonASCII(scene.Location) {
+			addPart(scene.Location)
+		}
+		switch strings.ToLower(strings.TrimSpace(scene.LocationStatus)) {
+		case domain.EntityStatusRuins:
+			addPart("charred collapsed timber beams, blackened stone ruins")
+		case domain.EntityStatusBurning:
+			addPart("glowing embers, rising dark smoke, firelit surroundings")
+		case domain.EntityStatusRebuilding:
+			addPart("wooden scaffolding, active reconstruction")
+		case domain.EntityStatusDestroyed:
+			addPart("shattered stone rubble, abandoned ruins")
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// BuildAvatarVisualPromptWithScene composes a vertical full-body NPC portrait prompt (suitable for
+// tall 9:16 framing showing full outfit, weapons, limbs, and non-human tails) together with the
+// current live scene background context.
+func BuildAvatarVisualPromptWithScene(
+	seedPrompt, appearanceDelta string,
+	scene *domain.SceneSnapshot,
+	locSeedPrompt string,
+	wp *domain.WorldPack,
+) string {
 	fallbackSubject := "realistic medieval photograph portrait of a character"
 	if wp != nil {
 		if fb := strings.TrimSpace(wp.VisualPipeline.DefaultFallbackSubjectEN); fb != "" {
@@ -400,16 +460,15 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 	if isCreatureVisualPrompt(seedPrompt, wp) {
 		finalPos = strings.ReplaceAll(finalPos, "upper body portrait, ", "")
 		finalPos = strings.ReplaceAll(finalPos, ", upper body portrait", "")
-		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "realistic animal photography, natural fur and coat texture")
+		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "full-body realistic animal photography, complete animal figure from head to tail, natural fur and coat texture")
 	} else {
-		lowerSubject := strings.ToLower(strings.Join(parts, " "))
-		// When the subject mentions weapons, shields, or waist-level gear, widen framing to waist-up so props aren't cropped out.
-		for _, propCue := range []string{"sword", "blade", "scimitar", "shield", "bow", "spear", "lance", "axe", "dagger", "staff", "halberd", "waist", "belt"} {
-			if strings.Contains(lowerSubject, propCue) {
-				finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "medium waist-up portrait")
-				break
-			}
+		const fullBodyFraming = "full-body standing portrait, complete figure from head to toe showing full outfit limbs and tail if any, head framed near upper third, clear facial features"
+		if strings.Contains(finalPos, "upper body portrait") {
+			finalPos = strings.ReplaceAll(finalPos, "upper body portrait", fullBodyFraming)
+		} else if !strings.Contains(strings.ToLower(finalPos), "full-body") && !strings.Contains(strings.ToLower(finalPos), "full body") {
+			finalPos = fullBodyFraming + ", " + finalPos
 		}
+		lowerSubject := strings.ToLower(strings.Join(parts, " "))
 		// When the subject explicitly specifies unarmored/minimal/tribal attire, strip generic fabric/leather armor bias from base_positive.
 		for _, attireCue := range []string{"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor", "tribal", "no shirt"} {
 			if strings.Contains(lowerSubject, attireCue) {
@@ -419,6 +478,11 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 			}
 		}
 	}
+
+	if bgClause := BuildSceneBackgroundClauseWithWorld(scene, locSeedPrompt, wp); bgClause != "" {
+		finalPos = finalPos + ", background setting: " + bgClause
+	}
+
 	if len(finalPos) > 1800 {
 		finalPos = finalPos[:1800]
 	}
