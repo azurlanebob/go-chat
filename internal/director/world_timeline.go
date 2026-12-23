@@ -522,8 +522,14 @@ func BuildSceneStateVisualPromptWithWorld(loc *domain.Location, status string, s
 	for _, t := range LookupMedievalVisualTags(cue, wp) {
 		parts = append(parts, t)
 	}
-	pos, _ := BuildLayeredVisualPromptsWithWorld(strings.Join(parts, ", "), "", wp)
-	return pos
+	// Location visuals must use a dedicated architectural/landscape base — NEVER the character portrait
+	// BasePositive (which contains "upper body portrait", "sharp focus on eyes", "realistic skin texture").
+	sceneBase := "raw candid 35mm architectural and landscape photograph, wide establishing shot, natural ambient lighting, authentic historical environment, empty scenery, no people, no humans, no portrait, no face, no text, no watermark"
+	combined := SanitizeVisualPositivePrompt(sceneBase + ", " + strings.Join(parts, ", "))
+	if len(combined) > 1800 {
+		combined = combined[:1800]
+	}
+	return combined
 }
 
 // hydrateSceneTimelineForViewer loads <= asOfStarTs location state, active weather, lazy item fates,
@@ -1037,10 +1043,18 @@ func (d *SceneDirector) processLocationVisualJob(job avatarJob) {
 	visualPrompt := BuildSceneStateVisualPromptWithWorld(&job.Location, job.LocationStatus, job.SceneSnapshot, wp)
 	_ = d.timelineRepo.UpdateLocationVisualSeed(ctx, wp.ID, job.Location.ID, job.Location.VisualSeedPrompt, visualSeed)
 
+	sceneNeg := strings.TrimSpace(wp.VisualPipeline.BaseNegative)
+	noPeopleNeg := "person, people, human, portrait, face, close-up face, selfie, man, woman, character, figure, crowd"
+	if sceneNeg != "" {
+		sceneNeg = sceneNeg + ", " + noPeopleNeg
+	} else {
+		sceneNeg = noPeopleNeg
+	}
+
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
 		NPCID:            job.Location.ID,
 		Prompt:           visualPrompt,
-		NegativePrompt:   wp.VisualPipeline.BaseNegative,
+		NegativePrompt:   sceneNeg,
 		Preset:           VisualPresetScene,
 		Seed:             visualSeed,
 		Steps:            4,

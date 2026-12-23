@@ -149,6 +149,50 @@ func TestAvatarPromptWidensFramingForWeaponsAndStripsArmorBiasForTribalUnarmored
 	}
 }
 
+func TestLocationVisualPromptNeverIncludesPortraitKeywordsAndCompanionCanDepart(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+	loc := &domain.Location{
+		ID:               "loc-harbor-street",
+		Name:             "港邊街道",
+		VisualSeedPrompt: "wide establishing architectural photograph of a cobblestone medieval harbor street, timber facades, wooden docks",
+	}
+	scene := domain.SceneSnapshot{Location: "港邊街道", Weather: "晴朗微風", TimeOfDay: "清晨"}
+	visPrompt := director.BuildSceneStateVisualPromptWithWorld(loc, domain.EntityStatusIntact, scene, &wp)
+	for _, bad := range []string{"upper body portrait", "sharp focus on eyes", "realistic skin texture", "photography portrait"} {
+		if containsSubstring(visPrompt, bad) {
+			t.Fatalf("location visual prompt must NOT contain portrait keyword %q, got %q", bad, visPrompt)
+		}
+	}
+	if !containsSubstring(visPrompt, "no people") {
+		t.Fatalf("expected location visual prompt to enforce empty scenery (no people), got %q", visPrompt)
+	}
+
+	// Verify companion NPC can be dismissed via departed_npc_ids and stops following on transition
+	rc := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊街道", Weather: "晴朗微風"},
+		NPCs: []domain.NPC{
+			{ID: "npc-knight", Name: "流浪劍士・雷恩", Mobility: domain.NPCMobilityCompanion, HomeLocation: "港邊酒館", Location: "港邊街道", IsActive: true, IsEngaged: true},
+			{ID: "npc-guard-1", Name: "紅亞", Mobility: domain.NPCMobilityCompanion, HomeLocation: "森林部落", Location: "港邊街道", IsActive: true, IsEngaged: true},
+		},
+	}
+	delta := &director.SceneTransitionDelta{
+		IsTransition:   true,
+		Location:       "市場",
+		DepartedNPCIDs: []string{"npc-knight"},
+	}
+	cal := domain.DefaultCalendars()["orion"]
+	director.ApplySceneTransitionToRoomWithWorld(&rc, delta, "你快去你的碼頭吧，我們往市場走", 0, cal, false, &wp)
+
+	active := rc.ActiveNPCs()
+	if len(active) != 1 || active[0].ID != "npc-guard-1" {
+		t.Fatalf("expected dismissed npc-knight to leave party and only npc-guard-1 remain active, got %+v", active)
+	}
+	if rc.NPCs[0].Mobility != domain.NPCMobilityAnchored {
+		t.Fatalf("expected dismissed npc-knight mobility downgraded to anchored, got %q", rc.NPCs[0].Mobility)
+	}
+}
+
 func containsSubstring(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }

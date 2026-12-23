@@ -39,6 +39,7 @@ type SceneTransitionDelta struct {
 	TimeOfDay              string           `json:"time_of_day"`
 	Atmosphere             string           `json:"atmosphere"`
 	ReactivatedNPCIDs      []string         `json:"reactivated_npc_ids,omitempty"`
+	DepartedNPCIDs         []string         `json:"departed_npc_ids,omitempty"`
 	EngagedNPCNames        []string         `json:"engaged_npc_names"`
 	RespondingNPCNames     []string         `json:"responding_npc_names"`
 	SpawnedNPCs            []SpawnedNPCSpec `json:"spawned_npcs"`
@@ -56,7 +57,9 @@ var (
 		"注意到", "看見", "看到", "看了看", "周圍", "遇見", "遇到", "發現", "出現", "迎面", "身旁", "面前",
 		"角落", "有一桌", "有一個", "有一位", "有一名",
 		"打招呼", "打聲招呼", "搭話", "等待回應", "哈囉", "嗨", "你好", "您好", "說話", "聊聊", "談談",
+		"道別", "告別", "分開", "分道揚鑣", "不必跟", "不用跟", "別跟", "不要跟", "各自", "快去", "反方向",
 		"leave", "walk into", "step into", "enter", "head to", "arrive", "return to",
+		"farewell", "goodbye", "part ways", "stop following", "go your own way",
 		"walked over", "went to", "approached", "looked around", "spotted", "noticed", "saw",
 		"there is", "there are", "corner", "table", "sitting", "drinking", "dining",
 		"greet", "say hello", "talk to", "speak to", "stranger", "someone", "woman", "man",
@@ -239,8 +242,9 @@ func BuildSceneTransitionPromptsWithWorld(
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
    - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力。
 5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動，請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
-6. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
-7. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
+6. departed_npc_ids：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」），請將該 NPC 的 id 填入 departed_npc_ids，系統會解除其隨行狀態並使其離場。
+7. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
+8. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
 {
   "is_transition": false,
   "reason": "簡短敘事轉場說明（繁體中文，不含工程術語）",
@@ -250,6 +254,7 @@ func BuildSceneTransitionPromptsWithWorld(
   "time_of_day": "",
   "atmosphere": "",
   "reactivated_npc_ids": [],
+  "departed_npc_ids": [],
   "engaged_npc_names": [],
   "responding_npc_names": [],
   "spawned_npcs": [
@@ -839,6 +844,33 @@ func ApplySceneTransitionToRoomWithWorld(
 				rc.Scene.TimeOfDay = delta.TimeOfDay
 			}
 			sceneChanged = true
+		}
+	}
+
+	// Process explicit companion dismissal / parting ways BEFORE applying location mobility
+	// so dismissed companions do not follow the player to the new location.
+	if len(delta.DepartedNPCIDs) > 0 {
+		depSet := make(map[string]bool, len(delta.DepartedNPCIDs))
+		for _, id := range delta.DepartedNPCIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				depSet[trimmed] = true
+			}
+		}
+		for i := range rc.NPCs {
+			npc := &rc.NPCs[i]
+			if !depSet[npc.ID] && !depSet[npc.Name] {
+				continue
+			}
+			if npc.EffectiveMobility() == domain.NPCMobilityCompanion {
+				npc.Mobility = domain.NPCMobilityAnchored
+				if npc.HomeLocation == "" {
+					npc.HomeLocation = prevLoc
+				}
+			}
+			npc.IsActive = false
+			npc.IsEngaged = false
+			npcChanged = true
 		}
 	}
 
