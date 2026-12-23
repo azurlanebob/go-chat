@@ -194,6 +194,59 @@ func TestLocationVisualPromptNeverIncludesPortraitKeywordsAndCompanionCanDepart(
 	}
 }
 
+func TestHandleUserMessageWithStagedSceneAppliesWeatherTimeAndLocationAtomically(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	_ = repo.SaveCharacterVisibility(context.Background(), domain.PlayerCharacterContext{
+		ID:                   "char-staged-1",
+		WorldID:              domain.DefaultWorldID,
+		StartingLocation:     "港邊酒館",
+		Name:                 "旅人",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: startTime.ToTimestamp(),
+	})
+
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &director.StubStreamer{}, 3, nil)
+
+	nextTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 9, Minute: 0}
+	staged := &domain.SceneSnapshot{
+		Location: "港邊大街",
+		Weather:  "細雨綿綿",
+		StarTime: &nextTime,
+	}
+
+	msgs, err := d.HandleUserMessageWithScene(
+		context.Background(),
+		"tavern-1",
+		"u-staged",
+		"無名旅人",
+		"char-staged-1",
+		nil,
+		"我用完餐了，看向大街。",
+		"zh-TW",
+		staged,
+	)
+	if err != nil {
+		t.Fatalf("HandleUserMessageWithScene failed: %v", err)
+	}
+	if len(msgs) == 0 || msgs[0].SenderType != domain.SenderNarrator {
+		t.Fatalf("expected narrator beat for staged scene change, got %+v", msgs)
+	}
+
+	rc := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", domain.DefaultWorldID, "char-staged-1")
+	if rc.Scene.Location != "港邊大街" {
+		t.Fatalf("expected updated location 港邊大街, got %q", rc.Scene.Location)
+	}
+	if rc.Scene.Weather != "細雨綿綿" {
+		t.Fatalf("expected updated weather 細雨綿綿, got %q", rc.Scene.Weather)
+	}
+	if rc.Scene.StarTime == nil || rc.Scene.StarTime.Hour != 9 {
+		t.Fatalf("expected updated star_time hour=9, got %+v", rc.Scene.StarTime)
+	}
+}
+
 func containsSubstring(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }

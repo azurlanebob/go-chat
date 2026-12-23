@@ -1051,6 +1051,17 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	content string,
 	sourceLocale string,
 ) ([]domain.Message, error) {
+	return d.HandleUserMessageWithScene(ctx, roomID, senderID, senderName, characterID, visibility, content, sourceLocale, nil)
+}
+
+func (d *SceneDirector) HandleUserMessageWithScene(
+	ctx context.Context,
+	roomID, senderID, senderName, characterID string,
+	visibility *domain.VisibilityProfile,
+	content string,
+	sourceLocale string,
+	stagedScene *domain.SceneSnapshot,
+) ([]domain.Message, error) {
 	ctx, _, releaseTurn, ok := d.tryAcquireTurn(ctx, roomID, characterID)
 	if !ok {
 		return nil, ErrTurnInProgress
@@ -1208,7 +1219,100 @@ func (d *SceneDirector) HandleUserMessageWithLocale(
 	includeNarrator := false
 	triggerReason := "玩家發言"
 	timeUpdated := false
-	if intent.Kind != TimeIntentNone {
+
+	// Apply explicit player-staged scene changes (weather, time jump, time of day, location)
+	// atomically alongside this user message so everything is persisted and narrated in one turn.
+	if stagedScene != nil {
+		stagedChanged := false
+		prevLoc := rc.Scene.Location
+		var reasons []string
+
+		if stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location) {
+			rc.Scene.Location = stagedScene.Location
+			rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
+			applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
+			stagedChanged = true
+			includeNarrator = true
+			reasons = append(reasons, "前往"+rc.Scene.Location)
+		}
+		if stagedScene.Atmosphere != "" && !isOutOfWorldTextWithWorld(stagedScene.Atmosphere, wp) {
+			rc.Scene.Atmosphere = stagedScene.Atmosphere
+		}
+		if stagedScene.StarTime != nil {
+			nextST := stagedScene.StarTime.Normalize()
+			if nextST.ToTimestamp() != activeStarTime.ToTimestamp() {
+				activeStarTime = nextST
+				domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+				timeUpdated = true
+				stagedChanged = true
+				includeNarrator = true
+				reasons = append(reasons, "時間推進")
+			}
+		} else if stagedScene.TimeOfDay != "" && stagedScene.TimeOfDay != rc.Scene.TimeOfDay {
+			h, m := domain.TimeOfDayToHourMinute(stagedScene.TimeOfDay)
+			activeStarTime = activeStarTime.AdvanceToTimeOfDay(h, m, false)
+			domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+			timeUpdated = true
+			stagedChanged = true
+			includeNarrator = true
+			reasons = append(reasons, "時辰轉為"+stagedScene.TimeOfDay)
+		}
+		if stagedScene.Weather != "" && !isOutOfWorldTextWithWorld(stagedScene.Weather, wp) && stagedScene.Weather != rc.Scene.Weather {
+			if d.timelineRepo != nil {
+				loc, _ := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp)
+				wOut := CommitWeatherTransitionWithCausality(ctx, d.timelineRepo, wp, loc, stagedScene.Weather, 0, rc.Scene.StarTimestamp, characterID, "")
+				if wOut.EstablishedWeather != "" {
+					rc.Scene.Weather = wOut.EstablishedWeather
+					rc.Scene.WeatherEndsAtStarTimestamp = wOut.EstablishedEndsAt
+					rc.Scene.WeatherTranslations = wOut.WeatherTranslations
+				} else {
+					rc.Scene.Weather = stagedScene.Weather
+				}
+				if wOut.CausalityIntervention {
+					reasons = append(reasons, "天象鎖定維持"+rc.Scene.Weather)
+				} else {
+					reasons = append(reasons, "天候轉為"+rc.Scene.Weather)
+				}
+			} else {
+				rc.Scene.Weather = stagedScene.Weather
+				reasons = append(reasons, "天候轉為"+rc.Scene.Weather)
+			}
+			stagedChanged = true
+			includeNarrator = true
+		}
+
+		if stagedChanged {
+			if len(reasons) > 0 {
+				triggerReason = strings.Join(reasons, "、")
+			}
+			if timeUpdated && characterID != "" && d.knowledgeRepo != nil {
+				if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, activeStarTime); err == nil && updated != nil {
+					speaker = updated
+				}
+			}
+			d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+			d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+			d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
+			d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
+			d.mu.Lock()
+			d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
+			d.mu.Unlock()
+			d.persistRoomContext(ctx, rc.Clone(), nil)
+			stagedCopy := rc.Scene
+			_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+				Type:            "scene.updated",
+				RoomID:          roomID,
+				CharacterID:     characterID,
+				Scene:           &stagedCopy,
+				NPCs:            rc.ActiveNPCs(),
+				LocationHistory: append([]string(nil), rc.LocationHistory...),
+				TransitionReason: triggerReason,
+				CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+	}
+
+	if intent.Kind != TimeIntentNone && !timeUpdated {
 		nextStarTime, majorShift := ApplyTimeIntent(activeStarTime, intent)
 		activeStarTime = nextStarTime
 		domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)

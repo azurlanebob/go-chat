@@ -643,7 +643,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				// abort in-flight narration; reconnected clients receive events via Redis Pub/Sub.
 				turnCtx, turnCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 				defer turnCancel()
-				if _, err := h.director.HandleUserMessageWithLocale(turnCtx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content, msgLocale); err != nil && h.logger != nil {
+				if _, err := h.director.HandleUserMessageWithScene(turnCtx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content, msgLocale, evt.Scene); err != nil && h.logger != nil {
 					if errors.Is(err, director.ErrTurnInProgress) {
 						h.logger.Warn("ws.user_message_ignored_turn_in_progress", "room_id", roomID, "character_id", evt.CharacterID)
 					} else {
