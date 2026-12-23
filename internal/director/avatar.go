@@ -384,6 +384,23 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 		finalPos = strings.ReplaceAll(finalPos, "upper body portrait, ", "")
 		finalPos = strings.ReplaceAll(finalPos, ", upper body portrait", "")
 		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "realistic animal photography, natural fur and coat texture")
+	} else {
+		lowerSubject := strings.ToLower(strings.Join(parts, " "))
+		// When the subject mentions weapons, shields, or waist-level gear, widen framing to waist-up so props aren't cropped out.
+		for _, propCue := range []string{"sword", "blade", "scimitar", "shield", "bow", "spear", "lance", "axe", "dagger", "staff", "halberd", "waist", "belt"} {
+			if strings.Contains(lowerSubject, propCue) {
+				finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "medium waist-up portrait")
+				break
+			}
+		}
+		// When the subject explicitly specifies unarmored/minimal/tribal attire, strip generic fabric/leather armor bias from base_positive.
+		for _, attireCue := range []string{"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor", "tribal", "no shirt"} {
+			if strings.Contains(lowerSubject, attireCue) {
+				finalPos = strings.ReplaceAll(finalPos, "authentic historical medieval fabric and leather textures, ", "")
+				finalPos = strings.ReplaceAll(finalPos, ", authentic historical medieval fabric and leather textures", "")
+				break
+			}
+		}
 	}
 	if len(finalPos) > 1800 {
 		finalPos = finalPos[:1800]

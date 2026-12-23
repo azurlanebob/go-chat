@@ -134,3 +134,30 @@ func TestOllamaStreamInlineTranslationDoesNotDeadlockSingleSlotVRAMLock(t *testi
 		}
 	}
 }
+
+func TestAvatarPromptWidensFramingForWeaponsAndStripsArmorBiasForTribalUnarmored(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+	wp.VisualPipeline.BasePositive = "realistic medieval photography portrait, upper body portrait, authentic historical medieval fabric and leather textures, natural lighting"
+	seed := "sun-tanned tribal female warrior, unarmored, holding a curved sword and wooden shield, alert expression"
+
+	prompt := director.BuildAvatarVisualPromptWithWorld(seed, "", &wp)
+	if !containsSubstring(prompt, "medium waist-up portrait") {
+		t.Fatalf("expected medium waist-up portrait for weapon-bearing NPC, got %q", prompt)
+	}
+	if containsSubstring(prompt, "authentic historical medieval fabric and leather textures") {
+		t.Fatalf("expected generic fabric/leather armor bias to be stripped for unarmored tribal warrior, got %q", prompt)
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
