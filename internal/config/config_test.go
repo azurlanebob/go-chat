@@ -36,3 +36,24 @@ func TestLoadOllamaAndVRAMDefaults(t *testing.T) {
 		t.Fatalf("expected groq -> openrouter priority order, got %+v", cfg.LLMEndpoints)
 	}
 }
+
+func TestSemanticEnvFallbackAndFiltersDeprecatedGptproto(t *testing.T) {
+	t.Setenv("LLM_BASE_URL", "")
+	t.Setenv("LLM_FALLBACK_1_BASE_URL", "https://api.gptproto.com/v1")
+	t.Setenv("LLM_FALLBACK_1_API_KEY", "deprecated-key")
+	t.Setenv("LLM_FALLBACK_1_NAME", "gptproto")
+	t.Setenv("GROQ_API_KEY", "groq-secret")
+	t.Setenv("OPENROUTER_API_KEY", "openrouter-secret")
+
+	cfg := Load()
+
+	if len(cfg.LLMEndpoints) != 2 {
+		t.Fatalf("expected 2 endpoints (gptproto filtered out), got %d: %+v", len(cfg.LLMEndpoints), cfg.LLMEndpoints)
+	}
+	if cfg.LLMEndpoints[0].Name != "groq" || cfg.LLMEndpoints[0].APIKey != "groq-secret" {
+		t.Fatalf("expected first semantic endpoint groq, got %+v", cfg.LLMEndpoints[0])
+	}
+	if cfg.LLMEndpoints[1].Name != "openrouter" || cfg.LLMEndpoints[1].APIKey != "openrouter-secret" {
+		t.Fatalf("expected second semantic endpoint openrouter, got %+v", cfg.LLMEndpoints[1])
+	}
+}

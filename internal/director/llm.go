@@ -69,11 +69,18 @@ type GeminiStreamer struct {
 }
 
 func NewGeminiStreamer(apiKey, model string) *GeminiStreamer {
+	return NewGeminiStreamerWithTimeout(apiKey, model, 60*time.Second)
+}
+
+func NewGeminiStreamerWithTimeout(apiKey, model string, timeout time.Duration) *GeminiStreamer {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
 	return &GeminiStreamer{
 		apiKey: apiKey,
 		model:  model,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: timeout,
 		},
 	}
 }
@@ -627,12 +634,19 @@ type OpenAICompatibleStreamer struct {
 }
 
 func NewOpenAICompatibleStreamer(baseURL, apiKey, model string) *OpenAICompatibleStreamer {
+	return NewOpenAICompatibleStreamerWithTimeout(baseURL, apiKey, model, 90*time.Second)
+}
+
+func NewOpenAICompatibleStreamerWithTimeout(baseURL, apiKey, model string, timeout time.Duration) *OpenAICompatibleStreamer {
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
 	return &OpenAICompatibleStreamer{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
 		model:   model,
 		httpClient: &http.Client{
-			Timeout: 90 * time.Second,
+			Timeout: timeout,
 		},
 	}
 }

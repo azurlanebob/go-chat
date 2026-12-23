@@ -176,6 +176,25 @@ type LLMProviderHealth struct {
 	CooldownRemainingS int    `json:"cooldown_remaining_sec,omitempty"`
 }
 
+// LLMProviderConfig represents a dynamic LLM routing entry loaded from TiDB llm_providers.
+// Secret tokens and internal tunnel URLs are never stored in DB; only Infisical env key names are stored.
+type LLMProviderConfig struct {
+	ID          string         `json:"id"`
+	ProviderKey string         `json:"provider_key"`
+	DisplayName string         `json:"display_name"`
+	Tier        string         `json:"tier"`   // cloud_free | local
+	Driver      string         `json:"driver"` // openai_compatible | ollama | gemini
+	BaseURL     string         `json:"base_url,omitempty"`
+	BaseURLEnv  string         `json:"base_url_env,omitempty"`
+	APIKeyEnv   string         `json:"api_key_env,omitempty"`
+	Model       string         `json:"model"`
+	SortOrder   int            `json:"sort_order"`
+	IsEnabled   bool           `json:"is_enabled"`
+	TimeoutSec  int            `json:"timeout_sec,omitempty"`
+	CooldownSec int            `json:"cooldown_sec,omitempty"`
+	Options     map[string]any `json:"options,omitempty"`
+}
+
 type LLMStatusSnapshot struct {
 	ActiveProvider string              `json:"active_provider"`
 	ActiveModel    string              `json:"active_model"`

@@ -94,8 +94,19 @@ func Load() Config {
 	primaryModel := getEnv("LLM_MODEL", "qwen2.5:7b")
 
 	var endpoints []LLMProviderEndpoint
+	hasName := make(map[string]bool)
+	appendEndpoint := func(ep LLMProviderEndpoint) {
+		if IsDeprecatedLLMProvider(ep.Name, ep.BaseURL) {
+			return
+		}
+		endpoints = append(endpoints, ep)
+		if name := strings.ToLower(strings.TrimSpace(ep.Name)); name != "" {
+			hasName[name] = true
+		}
+	}
+
 	if primaryBase != "" {
-		endpoints = append(endpoints, LLMProviderEndpoint{
+		appendEndpoint(LLMProviderEndpoint{
 			Name:    getEnv("LLM_PROVIDER_NAME", inferProviderName(primaryBase, "primary")),
 			BaseURL: primaryBase,
 			APIKey:  primaryKey,
@@ -112,11 +123,29 @@ func Load() Config {
 		if fbModel == "" {
 			fbModel = primaryModel
 		}
-		endpoints = append(endpoints, LLMProviderEndpoint{
+		appendEndpoint(LLMProviderEndpoint{
 			Name:    getEnv(prefix+"NAME", inferProviderName(fbBase, fmt.Sprintf("fallback-%d", i))),
 			BaseURL: fbBase,
 			APIKey:  strings.TrimSpace(os.Getenv(prefix + "API_KEY")),
 			Model:   fbModel,
+		})
+	}
+
+	// Semantic Env fallback (used when TiDB llm_providers table is unavailable or during Infisical migration).
+	if groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); groqKey != "" && !hasName["groq"] {
+		appendEndpoint(LLMProviderEndpoint{
+			Name:    "groq",
+			BaseURL: strings.TrimRight(getEnv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"), "/"),
+			APIKey:  groqKey,
+			Model:   getEnv("GROQ_MODEL", "qwen/qwen3.8-27b"),
+		})
+	}
+	if orKey := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); orKey != "" && !hasName["openrouter"] {
+		appendEndpoint(LLMProviderEndpoint{
+			Name:    "openrouter",
+			BaseURL: strings.TrimRight(getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"), "/"),
+			APIKey:  orKey,
+			Model:   getEnv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free"),
 		})
 	}
 
@@ -211,6 +240,12 @@ func Load() Config {
 	}
 }
 
+// IsDeprecatedLLMProvider reports whether a provider name or URL refers to a retired paid provider (e.g. gptproto).
+func IsDeprecatedLLMProvider(name, baseURL string) bool {
+	return strings.Contains(strings.ToLower(name), "gptproto") ||
+		strings.Contains(strings.ToLower(baseURL), "gptproto")
+}
+
 func inferProviderName(rawURL, fallback string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
@@ -220,8 +255,6 @@ func inferProviderName(rawURL, fallback string) string {
 	switch {
 	case strings.Contains(host, "groq"):
 		return "groq"
-	case strings.Contains(host, "gptproto"):
-		return "gptproto"
 	case strings.Contains(host, "openrouter"):
 		return "openrouter"
 	case strings.Contains(host, "cerebras"):

@@ -171,6 +171,11 @@ type LLMLogRepository interface {
 	SaveLLMLog(ctx context.Context, entry domain.LLMLogEntry) error
 }
 
+// LLMProviderRepository loads ordered, enabled LLM provider definitions from TiDB.
+type LLMProviderRepository interface {
+	ListEnabledLLMProviders(ctx context.Context) ([]domain.LLMProviderConfig, error)
+}
+
 // StorybookRepository persists auto-segmented story chapters, async generated titles,
 // and multi-perspective story_participants indexes without duplicating message content.
 type StorybookRepository interface {

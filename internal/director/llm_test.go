@@ -84,8 +84,8 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 	defer secondarySrv.Close()
 
 	router := director.NewFallbackStreamer([]director.NamedStreamer{
-		{Name: "groq", Model: "qwen/qwen3.8-27b", Streamer: director.NewOpenAICompatibleStreamer(primarySrv.URL, "k1", "qwen/qwen3.8-27b")},
-		{Name: "gptproto", Model: "gpt-4o-mini", Streamer: director.NewOpenAICompatibleStreamer(secondarySrv.URL, "k2", "gpt-4o-mini")},
+		{Key: "groq_primary", Name: "groq", Model: "qwen/qwen3.8-27b", Streamer: director.NewOpenAICompatibleStreamer(primarySrv.URL, "k1", "qwen/qwen3.8-27b")},
+		{Key: "openrouter_free", Name: "openrouter", Model: "google/gemma-4-31b-it:free", Streamer: director.NewOpenAICompatibleStreamer(secondarySrv.URL, "k2", "google/gemma-4-31b-it:free")},
 	}, 0, nil)
 
 	room := domain.RoomContext{RoomID: "tavern-1", Scene: domain.SceneSnapshot{Location: "港邊酒館"}}
@@ -99,11 +99,11 @@ func TestFallbackStreamerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 	if got1 != "備援酒館已就緒" {
 		t.Fatalf("unexpected first output: %q", got1)
 	}
-	if meta.Provider != "gptproto" || meta.Model != "gpt-4o-mini" || !meta.FallbackUsed {
+	if meta.Provider != "openrouter" || meta.Model != "google/gemma-4-31b-it:free" || !meta.FallbackUsed {
 		t.Fatalf("unexpected call meta: %+v", meta)
 	}
 	snap := router.StatusSnapshot()
-	if snap.ActiveProvider != "gptproto" || !snap.FallbackActive || len(snap.Chain) != 2 || snap.Chain[0].Healthy || !snap.Chain[1].Healthy {
+	if snap.ActiveProvider != "openrouter" || !snap.FallbackActive || len(snap.Chain) != 2 || snap.Chain[0].Healthy || !snap.Chain[1].Healthy {
 		t.Fatalf("unexpected status snapshot after 429: %+v", snap)
 	}
 	if primaryHits != 1 || secondaryHits != 1 {

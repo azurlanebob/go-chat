@@ -86,75 +86,16 @@ func main() {
 		logger.Info("tidb.not_configured_using_memory")
 	}
 
-	// 3. Multi-Provider LLM Streamer with automatic fallback & cooldown (e.g. Groq -> OpenRouter -> Optional Cloud -> Local Ollama)
-	var (
-		streamer       director.LLMStreamer
-		ollamaProvider *director.OllamaProvider
-	)
-	if cfg.OllamaBaseURL != "" {
-		ollamaProvider = director.NewOllamaProvider(
-			cfg.OllamaBaseURL,
-			cfg.OllamaModel,
-			time.Duration(cfg.OllamaTimeoutSec)*time.Second,
-			logger,
-		)
-		if vramLocker, ok := cache.(director.VRAMLock); ok {
-			ollamaProvider.SetVRAMLock(
-				vramLocker,
-				time.Duration(cfg.VRAMLockTTLSec)*time.Second,
-				time.Duration(cfg.VRAMLockAcquireTimeoutSec)*time.Second,
-			)
-		}
+	// 3. Multi-Provider LLM Streamer with TiDB dynamic routing (llm_providers) & Env fallback
+	var providerRepo repository.LLMProviderRepository
+	if pr, ok := repo.(repository.LLMProviderRepository); ok {
+		providerRepo = pr
 	}
-
-	switch cfg.LLMProvider {
-	case "gemini":
-		streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
-		logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
-	case "stub":
-		streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
-		logger.Info("llm.stub_streamer_enabled")
-	default:
-		chain := make([]director.NamedStreamer, 0, len(cfg.LLMEndpoints)+1)
-		names := make([]string, 0, len(cfg.LLMEndpoints)+1)
-		hasOllamaInChain := false
-		for _, ep := range cfg.LLMEndpoints {
-			if ep.Name == "ollama" && ollamaProvider != nil {
-				chain = append(chain, director.NamedStreamer{
-					Name:     "ollama",
-					Model:    cfg.OllamaModel,
-					Streamer: ollamaProvider,
-				})
-				names = append(names, fmt.Sprintf("ollama(%s)", cfg.OllamaModel))
-				hasOllamaInChain = true
-				continue
-			}
-			chain = append(chain, director.NamedStreamer{
-				Name:     ep.Name,
-				Model:    ep.Model,
-				Streamer: director.NewOpenAICompatibleStreamer(ep.BaseURL, ep.APIKey, ep.Model),
-			})
-			names = append(names, fmt.Sprintf("%s(%s)", ep.Name, ep.Model))
-		}
-		if ollamaProvider != nil && !hasOllamaInChain {
-			chain = append(chain, director.NamedStreamer{
-				Name:     "ollama",
-				Model:    cfg.OllamaModel,
-				Streamer: ollamaProvider,
-			})
-			names = append(names, fmt.Sprintf("ollama(%s)", cfg.OllamaModel))
-		}
-		if len(chain) > 0 {
-			streamer = director.NewFallbackStreamer(chain, cfg.LLMFallbackCooldown, logger)
-			logger.Info("llm.fallback_router_enabled", "chain", names, "cooldown_sec", int(cfg.LLMFallbackCooldown.Seconds()))
-		} else if cfg.GeminiAPIKey != "" {
-			streamer = director.NewGeminiStreamer(cfg.GeminiAPIKey, cfg.GeminiModel)
-			logger.Info("llm.gemini_streaming_enabled", "model", cfg.GeminiModel)
-		} else {
-			streamer = &director.StubStreamer{ChunkDelay: 35 * time.Millisecond}
-			logger.Info("llm.stub_streamer_enabled")
-		}
+	var vramLock director.VRAMLock
+	if vl, ok := cache.(director.VRAMLock); ok {
+		vramLock = vl
 	}
+	streamer, ollamaUnloader, _ := director.BuildLLMRouter(context.Background(), cfg, providerRepo, vramLock, logger)
 
 	// 4. Dependency Injection & HTTP/WS Server
 	hotPathSvc := service.NewHotPathService(repo, cache, logger)
@@ -178,8 +119,8 @@ func main() {
 	if vramLocker, ok := cache.(director.VRAMLock); ok && comfyGen.Configured() {
 		comfyGen.SetVRAMLock(vramLocker, time.Duration(cfg.VRAMLockTTLSec)*time.Second)
 	}
-	if ollamaProvider != nil && comfyGen.Configured() {
-		comfyGen.SetOllamaUnloader(ollamaProvider)
+	if ollamaUnloader != nil && comfyGen.Configured() {
+		comfyGen.SetOllamaUnloader(ollamaUnloader)
 	}
 	workersGen := director.NewCloudflareWorkersAIGenerator(cfg.CloudflareAccountID, cfg.CloudflareAIToken, cfg.CloudflareAIModel)
 	r2Uploader := repository.NewCloudflareR2Uploader(cfg.CloudflareAccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2BucketName, cfg.R2PublicURL)
