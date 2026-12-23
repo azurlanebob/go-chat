@@ -23,6 +23,7 @@ type SpawnedNPCSpec struct {
 	RPGClass          string   `json:"rpg_class"`
 	AppearanceSummary string   `json:"appearance_summary"`
 	AppearanceSeedEN  string   `json:"appearance_seed_en"`
+	InitialAttireEN   string   `json:"initial_attire_en,omitempty"`
 	PersonaPrompt     string   `json:"persona_prompt"`
 	SpeakingStyle     string   `json:"speaking_style"`
 	LifeGoal          string   `json:"life_goal"`
@@ -270,7 +271,8 @@ func BuildSceneTransitionPromptsWithWorld(
       "age": 28,
       "rpg_class": "%s",
       "appearance_summary": "肉眼可見外觀簡述（含膚色、體格、服飾或未著衣狀態、隨身武器與族群風格）",
-      "appearance_seed_en": "Strictly visible English physical traits for portrait consistency: MUST begin with explicit gender and race (e.g. 'female human woman' or 'male half-elf man'), then ethnicity/skin tone, build, hair, exact clothing (or explicitly unarmored/tribal attire if stated), visible weapons/props, expression, and subtle cultural/scene context. NEVER omit gender, and NEVER invent unmentioned armor, plate, leather armor, or generic European outfits that contradict the narrative. NO hidden class, exact age number, or secrets.",
+      "appearance_seed_en": "IMMUTABLE physical body traits ONLY for face/body consistency: MUST begin with explicit gender and race (e.g. 'female human woman' or 'male half-elf man'), then height/build, skin tone, facial features, eye color, hair color/style, permanent scars/tattoos. STRICTLY NO clothing, armor, robes, cloaks, or weapons (those belong in initial_attire_en)!",
+      "initial_attire_en": "MUTABLE current attire, carried weapons/gear, and expression ONLY: faithful 1:1 English translation of what they are wearing (or bare-chested/unarmored if stated) and carrying right now. NEVER invent unmentioned armor, plate, leather armor, or clothing!",
       "persona_prompt": "角色背景與當下情境",
       "speaking_style": "說話語氣",
       "life_goal": "短期或人生目標",
@@ -1055,6 +1057,7 @@ func ApplySceneTransitionToRoomWithWorld(
 				HomeLocation:             targetLoc,
 				AppearanceSummary:        fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
 				AppearanceSeedPrompt:     strings.TrimSpace(spec.AppearanceSeedEN),
+				InitialAttireEN:          strings.TrimSpace(spec.InitialAttireEN),
 				VisualSeed:               DeriveVisualSeed(npcID),
 				IsDynamic:                true,
 				SpawnedRoomID:            rc.RoomID,

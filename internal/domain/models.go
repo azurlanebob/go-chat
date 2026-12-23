@@ -333,6 +333,7 @@ type NPC struct {
 	HomeLocation               string                 `json:"home_location,omitempty"`
 	AppearanceSummary       string                 `json:"appearance_summary,omitempty"`
 	AppearanceSeedPrompt    string                 `json:"appearance_seed_prompt,omitempty"`
+	InitialAttireEN         string                 `json:"initial_attire_en,omitempty"`
 	VisualSeed              int64                  `json:"visual_seed,omitempty"`
 	IsDynamic               bool                   `json:"is_dynamic,omitempty"`
 	SpawnedRoomID           string                 `json:"spawned_room_id,omitempty"`
@@ -390,6 +391,7 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.Anomalies = nil
 	out.PersonalityProfile = nil
 	out.AppearanceSeedPrompt = ""
+	out.InitialAttireEN = ""
 	out.VisualSeed = 0
 	out.AgeAtSpawn = 0
 	out.BirthStarTimestamp = 0

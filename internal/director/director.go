@@ -4774,12 +4774,16 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 					effTs = rcCopy.Scene.StarTimestamp
 				}
 				effST := domain.StarTimeFromTimestamp(effTs)
+				initialDelta := strings.TrimSpace(npc.InitialAttireEN)
+				if initialDelta == "" {
+					initialDelta = strings.TrimSpace(npc.AppearanceSummary)
+				}
 				if d.enqueueAvatarJob(avatarJob{
 					RoomID:                 rcCopy.RoomID,
 					WorldID:                packCopy.ID,
 					NPC:                    npc,
 					TriggerReason:          domain.AvatarTriggerInitialSpawn,
-					AppearanceDelta:        strings.TrimSpace(npc.AppearanceSummary),
+					AppearanceDelta:        initialDelta,
 					EffectiveStarTime:      effST,
 					EffectiveStarTimestamp: effTs,
 					SourceMessageID:        lastMsgID,
@@ -4991,20 +4995,30 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	}
 
 	wp := d.resolveWorldPack(ctx, fallbackStr(job.WorldID, job.NPC.WorldID))
-	seedPrompt := strings.TrimSpace(job.NPC.AppearanceSeedPrompt)
-	if seedPrompt == "" {
-		seedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(job.NPC, wp)
-	}
+	seedPrompt := BuildDefaultAppearanceSeedPromptWithWorld(job.NPC, wp)
 	visualSeed := job.NPC.VisualSeed
 	if visualSeed <= 0 {
 		visualSeed = DeriveVisualSeed(job.NPC.ID)
 	}
 	_ = d.avatarRepo.UpdateNPCVisualSeed(ctx, job.NPC.ID, seedPrompt, visualSeed)
 
-	deltaForPrompt := job.AppearanceDelta
-	if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
-		// Seed prompt already encodes initial appearance; avoid duplicating Chinese summary
-		deltaForPrompt = ""
+	deltaForPrompt := strings.TrimSpace(job.AppearanceDelta)
+	if job.TriggerReason == domain.AvatarTriggerInitialSpawn && deltaForPrompt != "" {
+		// If initial attire was populated from Chinese AppearanceSummary (legacy/fallback),
+		// translate it literally to English; if already English (initial_attire_en), keep verbatim.
+		if containsNonASCII(deltaForPrompt) {
+			if t := d.getTranslator(); t != nil {
+				tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(20*time.Second))
+				if tr, tErr := t.Translate(tCtx, deltaForPrompt, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
+					deltaForPrompt = strings.TrimSpace(tr)
+				} else {
+					deltaForPrompt = ""
+				}
+				tCancel()
+			} else {
+				deltaForPrompt = ""
+			}
+		}
 	}
 	visualPrompt := BuildAvatarVisualPromptWithWorld(seedPrompt, deltaForPrompt, wp)
 

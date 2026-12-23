@@ -423,6 +423,15 @@ func BuildAvatarVisualPromptWithWorld(seedPrompt, appearanceDelta string, wp *do
 	return finalPos
 }
 
+func containsNonASCII(s string) bool {
+	for _, r := range s {
+		if r > 127 {
+			return true
+		}
+	}
+	return false
+}
+
 func isCreatureVisualPrompt(seedPrompt string, wp *domain.WorldPack) bool {
 	lower := strings.ToLower(seedPrompt)
 	if strings.Contains(lower, "animal photograph") || strings.Contains(lower, "village dog") || strings.Contains(lower, "medieval horse") || strings.Contains(lower, "wild animal") {
@@ -591,7 +600,7 @@ func BuildAvatarChangePromptsWithWorld(rc domain.RoomContext, roundText string, 
 1. 日常動作（舉杯、點頭、微笑、坐下、揮手）一律不算變化，必須回傳 {"has_change": false}！
 2. 不可包含任何肉眼看不出來的資訊（姓名、真實年齡、隱藏職業、秘密能力、內心故事）。
 3. 每輪最多只回報 1 位最明顯的 NPC 變化。
-4. appearance_delta 必須用簡潔英文撰寫肉眼可見特徵。
+4. 角色的不可變身體特徵（性別、種族、身高體格、膚色、髮色、永久傷疤）已鎖定於 appearance_seed_prompt（不含服飾與武器）；appearance_delta 負責描述「可變的當下穿著、裝備、武器與新增外顯傷勢」，必須用簡潔英文忠實直譯，嚴禁自行腦補未提及的鎧甲或服飾！
 5. 只輸出純 JSON：
 {
   "has_change": false,
