@@ -19,6 +19,28 @@ type TiDBMessageRepository struct {
 }
 
 func NewTiDBMessageRepository(dsn string) (*TiDBMessageRepository, error) {
+	return NewTiDBMessageRepositoryWithRetry(context.Background(), dsn, 5, 10*time.Second, time.Second)
+}
+
+// NewTiDBMessageRepositoryWithRetry opens a TiDB connection pool and retries PingContext
+// with exponential backoff so transient serverless cold-starts do not drop TiDB connectivity.
+func NewTiDBMessageRepositoryWithRetry(
+	ctx context.Context,
+	dsn string,
+	maxAttempts int,
+	pingTimeout time.Duration,
+	initialBackoff time.Duration,
+) (*TiDBMessageRepository, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if pingTimeout <= 0 {
+		pingTimeout = 10 * time.Second
+	}
+	if initialBackoff <= 0 {
+		initialBackoff = time.Second
+	}
+
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open tidb: %w", err)
@@ -27,13 +49,49 @@ func NewTiDBMessageRepository(dsn string) (*TiDBMessageRepository, error) {
 	db.SetMaxIdleConns(10)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
+	if err := pingWithRetry(ctx, maxAttempts, pingTimeout, initialBackoff, db.PingContext); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping tidb: %w", err)
 	}
 	return &TiDBMessageRepository{db: db}, nil
+}
+
+func pingWithRetry(
+	ctx context.Context,
+	maxAttempts int,
+	pingTimeout time.Duration,
+	initialBackoff time.Duration,
+	pingFn func(context.Context) error,
+) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	backoff := initialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+		err := pingFn(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == maxAttempts {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w (last ping error: %v)", ctx.Err(), lastErr)
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > 8*time.Second {
+			backoff = 8 * time.Second
+		}
+	}
+	return lastErr
 }
 
 func (r *TiDBMessageRepository) Close() error {

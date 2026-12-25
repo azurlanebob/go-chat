@@ -238,7 +238,7 @@ func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roo
 			}
 		}
 
-		if isHotLatest && s.cache != nil && !anyPending {
+		if isHotLatest && s.cache != nil && !anyPending && len(rows) > 0 {
 			pCtx, pSpan := tracer.Start(ctx, "redis.hot_cache.put")
 			pSpan.SetAttributes(attribute.String("db.system", "redis"))
 			var putErr error
