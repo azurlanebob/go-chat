@@ -63,24 +63,23 @@ func main() {
 		logger.Info("redis_sentinel.not_configured_using_memory")
 	}
 
-	// 2. TiDB Repository (with in-memory fallback before TiDB credentials are injected)
+	// 2. TiDB Repository (fail-fast when TIDB_HOST is configured so Kubernetes never routes traffic to an empty memory store)
 	var repo repository.MessageRepository
 	if cfg.TiDBHost != "" {
 		tlsParam := "false"
 		if cfg.TiDBTLS {
 			tlsParam = "true"
 		}
-		dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&tls=%s",
+		dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&tls=%s&timeout=10s&readTimeout=30s&writeTimeout=30s",
 			cfg.TiDBUser, cfg.TiDBPassword, cfg.TiDBHost, cfg.TiDBPort, cfg.TiDBDatabase, tlsParam)
-		tidbRepo, err := repository.NewTiDBMessageRepository(dsn)
+		tidbRepo, err := repository.NewTiDBMessageRepositoryWithRetry(context.Background(), dsn, 5, 10*time.Second, time.Second)
 		if err != nil {
-			logger.Error("tidb.connect_failed_using_memory_fallback", "error", err.Error())
-			repo = repository.NewMemoryMessageRepository()
-		} else {
-			defer tidbRepo.Close()
-			logger.Info("tidb.connected", "host", cfg.TiDBHost, "database", cfg.TiDBDatabase)
-			repo = tidbRepo
+			logger.Error("tidb.connect_failed", "host", cfg.TiDBHost, "database", cfg.TiDBDatabase, "error", err.Error())
+			os.Exit(1)
 		}
+		defer tidbRepo.Close()
+		logger.Info("tidb.connected", "host", cfg.TiDBHost, "database", cfg.TiDBDatabase)
+		repo = tidbRepo
 	} else {
 		repo = repository.NewMemoryMessageRepository()
 		logger.Info("tidb.not_configured_using_memory")
