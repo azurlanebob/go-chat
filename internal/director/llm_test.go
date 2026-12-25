@@ -305,3 +305,55 @@ func TestBuildSystemPromptIncludesRaceVisualTraits(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSystemPromptCapsKnownFactsWhilePreservingCoreIdentity(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館"},
+	}
+	speaker := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000099",
+		Name: "亞瑟",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race: "人類",
+		},
+	}
+
+	var facts []domain.NPCKnowledgeFact
+	for i := 30; i >= 1; i-- {
+		facts = append(facts, domain.NPCKnowledgeFact{
+			ID:           fmt.Sprintf("story-%d", i),
+			FactCategory: "story",
+			FactContent:  fmt.Sprintf("旅途見聞紀錄 #%02d", i),
+			SourceType:   "observed",
+		})
+	}
+	facts = append(facts, domain.NPCKnowledgeFact{
+		ID:           "id-arthur",
+		FactCategory: "identity",
+		FactContent:  "自報姓名為「亞瑟」",
+		SourceType:   "self_disclosed",
+	})
+
+	prompt := director.BuildSystemPrompt(room, director.TurnSpec{
+		SenderType: domain.SenderNPC,
+		SenderID:   "npc-innkeeper",
+		SenderName: "老闆娘・艾琳",
+		NPC: &domain.NPC{
+			ID:   "npc-innkeeper",
+			Name: "老闆娘・艾琳",
+		},
+		Speaker:    speaker,
+		KnownFacts: facts,
+	}, "你好")
+
+	if !strings.Contains(prompt, "自報姓名為「亞瑟」") {
+		t.Fatalf("expected core identity fact retained in prompt, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "旅途見聞紀錄 #30") {
+		t.Fatalf("expected newest general fact #30 in prompt")
+	}
+	if strings.Contains(prompt, "旅途見聞紀錄 #01") {
+		t.Fatalf("expected older general fact #01 evicted to bound prompt size")
+	}
+}

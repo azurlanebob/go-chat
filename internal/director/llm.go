@@ -377,11 +377,12 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		sb.WriteString("\n\n【當前對話玩家角色的公開外觀（僅肉眼可見特徵，不含未知姓名與真實年齡）】\n")
 		sb.WriteString(formatVisibilityProfileWithWorld(turn.Speaker, wp))
 
+		promptFacts := domain.SelectTieredNPCKnowledge(turn.KnownFacts, 10, 8)
 		sb.WriteString(fmt.Sprintf("\n\n【你（%s）對該角色已知的情報（僅限你親耳聽聞、目擊或他人轉述，依%s時間記錄）】\n", npcSpeakerName, eraLabel))
-		if len(turn.KnownFacts) == 0 {
+		if len(promptFacts) == 0 {
 			sb.WriteString(fmt.Sprintf("你目前尚未得知該角色任何姓名、確切歲數、秘密、出身或隱藏能力，只能稱呼對方為「%s／閣下」，並從上述肉眼可見外觀與現場對話判斷。", actorLabel))
 		} else {
-			for _, f := range turn.KnownFacts {
+			for _, f := range promptFacts {
 				prefix := ""
 				if f.FactCategory == "suspicion" {
 					prefix = "【懷疑／矛盾】"

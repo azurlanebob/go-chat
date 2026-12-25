@@ -1475,8 +1475,8 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 
 	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
 	if d.completer == nil {
-		d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, content, activeStarTime, wp)
-		if canonicalContent != content {
+		recorded := d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, content, activeStarTime, wp)
+		if !recorded && canonicalContent != content {
 			d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, canonicalContent, activeStarTime, wp)
 		}
 	}
@@ -1730,14 +1730,14 @@ func (d *SceneDirector) recordSelfDisclosuresWithWorld(
 	senderName, content string,
 	starTime domain.StarTime,
 	wp *domain.WorldPack,
-) {
+) bool {
 	if speaker == nil || speaker.ID == "" || d.knowledgeRepo == nil {
-		return
+		return false
 	}
 	pack := resolveWorldPackPtr(wp)
 	disclosures := ExtractSelfDisclosures(content)
 	if len(disclosures) == 0 {
-		return
+		return false
 	}
 	norm := starTime.Normalize()
 	ts := norm.ToTimestamp()
@@ -1750,7 +1750,14 @@ func (d *SceneDirector) recordSelfDisclosuresWithWorld(
 		}
 		_ = d.knowledgeRepo.AppendCharacterStoryFact(ctx, speaker.ID, disc.Field, disc.CardValue, norm, suspected)
 		for _, npc := range rc.NPCs {
-			_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, domain.NPCKnowledgeFact{
+			if !npc.IsPresentInScene() {
+				continue
+			}
+			existingFacts, _ := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, pack.ID, npc.ID, speaker.ID, ts)
+			if disc.Field == "name" && domain.HasDisclosedNameFact(existingFacts, disc.CardValue, suspected) {
+				continue
+			}
+			candidate := domain.NPCKnowledgeFact{
 				ID:                   domain.NewULID(),
 				WorldID:              pack.ID,
 				NPCID:                npc.ID,
@@ -1764,9 +1771,14 @@ func (d *SceneDirector) recordSelfDisclosuresWithWorld(
 				LearnedStarTime:      &norm,
 				LearnedStarTimestamp: ts,
 				IsSuspected:          suspected,
-			})
+			}
+			if domain.IsDuplicateNPCKnowledgeFact(existingFacts, candidate) {
+				continue
+			}
+			_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, candidate)
 		}
 	}
+	return true
 }
 
 func resolveWorldPackPtr(wp *domain.WorldPack) domain.WorldPack {

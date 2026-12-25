@@ -287,6 +287,9 @@ func (r *MemoryMessageRepository) SaveNPCKnowledge(_ context.Context, fact domai
 		fact.LearnedStarTimestamp = fact.LearnedStarTime.ToTimestamp()
 	}
 	key := fact.WorldID + "|" + fact.NPCID
+	if domain.IsDuplicateNPCKnowledgeFact(r.knowledge[key], fact) {
+		return nil
+	}
 	r.knowledge[key] = append(r.knowledge[key], fact)
 	return nil
 }
@@ -318,7 +321,13 @@ func (r *MemoryMessageRepository) ListNPCKnowledgeInWorld(_ context.Context, wor
 		out = append(out, f)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].LearnedStarTimestamp > out[j].LearnedStarTimestamp
+		if out[i].LearnedStarTimestamp != out[j].LearnedStarTimestamp {
+			return out[i].LearnedStarTimestamp > out[j].LearnedStarTimestamp
+		}
+		if out[i].LearnedAt != out[j].LearnedAt {
+			return out[i].LearnedAt > out[j].LearnedAt
+		}
+		return out[i].ID > out[j].ID
 	})
 	return out, nil
 }

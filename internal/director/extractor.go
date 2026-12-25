@@ -161,11 +161,9 @@ func BuildExtractionPromptsWithWorld(
 				ub.WriteString(fmt.Sprintf("- %s：尚無私人認知\n", npc.Name))
 				continue
 			}
-			snippets := make([]string, 0, len(facts))
-			for i, f := range facts {
-				if i >= 6 {
-					break
-				}
+			selected := domain.SelectTieredNPCKnowledge(facts, 8, 8)
+			snippets := make([]string, 0, len(selected))
+			for _, f := range selected {
 				snippets = append(snippets, fmt.Sprintf("[%s]%s", f.FactCategory, f.FactContent))
 			}
 			ub.WriteString(fmt.Sprintf("- %s：%s\n", npc.Name, strings.Join(snippets, "；")))
@@ -433,6 +431,8 @@ func ApplyExtractionDeltaWithKnowledge(
 		}
 	}
 
+	facts = filterDeduplicatedNPCFacts(facts, inRoomKnowledge)
+
 	return updated, changes, facts, cardChanged || len(facts) > 0
 }
 
@@ -468,20 +468,32 @@ func applyClaimedName(
 	for _, existing := range char.IdentityCard.Names {
 		if strings.EqualFold(existing.Value, claimedName) {
 			// Same name already recorded on card (including hidden self-chosen birth name from creation);
-			// still let in-room NPCs learn it now that it was disclosed!
-			facts = append(facts, buildRoomNPCFacts(
-				room,
-				char.ID,
-				"identity",
-				fmt.Sprintf("自稱名為「%s」", claimedName),
-				"self_disclosed",
-				senderID,
-				claimedName,
-				nowRFC3339,
-				starTime,
-				starTs,
-				existing.Status == domain.CardStatusSuspected,
-			)...)
+			// let uninformed present NPCs learn it now, without spamming NPCs who already know it.
+			isSusp := existing.Status == domain.CardStatusSuspected
+			for _, npc := range room.NPCs {
+				if !npc.IsPresentInScene() {
+					continue
+				}
+				if inRoomKnowledge != nil && domain.HasDisclosedNameFact(inRoomKnowledge[npc.ID], claimedName, isSusp) {
+					continue
+				}
+				facts = append(facts, domain.NPCKnowledgeFact{
+					ID:                   domain.NewULID(),
+					WorldID:              room.WorldID,
+					NPCID:                npc.ID,
+					TargetCharID:         char.ID,
+					FactCategory:         "identity",
+					FactContent:          fmt.Sprintf("自稱名為「%s」", claimedName),
+					SourceType:           "self_disclosed",
+					SourceActorID:        senderID,
+					SourceActorName:      claimedName,
+					RoomID:               room.RoomID,
+					LearnedAt:            nowRFC3339,
+					LearnedStarTime:      starTime,
+					LearnedStarTimestamp: starTs,
+					IsSuspected:          isSusp,
+				})
+			}
 			return false, nil, facts
 		}
 	}
@@ -768,6 +780,36 @@ func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, now
 		Note:             fallbackStr(note, "說詞或外觀存在疑點"),
 	})
 	return true
+}
+
+func filterDeduplicatedNPCFacts(
+	candidates []domain.NPCKnowledgeFact,
+	inRoomKnowledge map[string][]domain.NPCKnowledgeFact,
+) []domain.NPCKnowledgeFact {
+	if len(candidates) == 0 {
+		return nil
+	}
+	working := make(map[string][]domain.NPCKnowledgeFact, len(inRoomKnowledge))
+	for npcID, list := range inRoomKnowledge {
+		copied := make([]domain.NPCKnowledgeFact, len(list))
+		copy(copied, list)
+		working[npcID] = copied
+	}
+	out := make([]domain.NPCKnowledgeFact, 0, len(candidates))
+	for _, f := range candidates {
+		existing := working[f.NPCID]
+		if domain.IsDuplicateNPCKnowledgeFact(existing, f) {
+			continue
+		}
+		if strings.EqualFold(f.FactCategory, "identity") && strings.EqualFold(f.SourceType, "self_disclosed") {
+			if name := domain.ExtractDisclosedNameFromFact(f); name != "" && domain.HasDisclosedNameFact(existing, name, f.IsSuspected) {
+				continue
+			}
+		}
+		working[f.NPCID] = append(existing, f)
+		out = append(out, f)
+	}
+	return out
 }
 
 func buildRoomNPCFacts(
