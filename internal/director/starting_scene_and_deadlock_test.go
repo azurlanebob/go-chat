@@ -292,6 +292,121 @@ func TestAppearanceSeedPromptEnforcesGenderWhenLLMOmittedIt(t *testing.T) {
 	}
 }
 
+func TestCacheMissRestoresCharacterLatestSceneAndLocationNPCsFromHistory(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	laterTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 9, Minute: 30}
+	charID := "char-restore-1"
+
+	_ = repo.SaveCharacterVisibility(context.Background(), domain.PlayerCharacterContext{
+		ID:                   charID,
+		WorldID:              domain.DefaultWorldID,
+		StartingLocation:     "港邊酒館",
+		Name:                 "無名旅人",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &laterTime,
+		CurrentStarTimestamp: laterTime.ToTimestamp(),
+	})
+
+	// Seed room NPCs: anchored tavern NPCs + a dynamic elf at 迷霧森林
+	_ = repo.UpsertRoomNPC(context.Background(), "tavern-1", domain.NPC{
+		ID:           "npc-innkeeper",
+		WorldID:      domain.DefaultWorldID,
+		Name:         "老闆娘・艾琳",
+		Mobility:     domain.NPCMobilityAnchored,
+		HomeLocation: "港邊酒館",
+		Location:     "港邊酒館",
+		IsActive:     true,
+	})
+	_ = repo.UpsertRoomNPC(context.Background(), "tavern-1", domain.NPC{
+		ID:           "npc-forest-elf",
+		WorldID:      domain.DefaultWorldID,
+		Name:         "森林守望者・莉雅",
+		Race:         "精靈",
+		Mobility:     domain.NPCMobilityAnchored,
+		HomeLocation: "迷霧森林",
+		Location:     "迷霧森林",
+		IsActive:     true,
+	})
+
+	// Persist historical messages showing movement from 港邊酒館 -> 迷霧森林
+	userSenderName := "無名旅人"
+	narratorSenderName := "場景旁白"
+	_ = repo.SaveMessage(context.Background(), domain.Message{
+		ID:            "01JTESTMSG0000000000000001",
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "tavern-1",
+		CharacterID:   charID,
+		SenderType:    domain.SenderUser,
+		SenderID:      "u1",
+		SenderName:    &userSenderName,
+		Content:       "我離開酒館前往迷霧森林。",
+		StarTimestamp: startTime.ToTimestamp(),
+		SceneSnapshot: &domain.SceneSnapshot{
+			WorldID:       domain.DefaultWorldID,
+			Location:      "港邊酒館",
+			Weather:       "晴朗微風",
+			TimeOfDay:     "清晨",
+			Atmosphere:    "溫暖熱鬧",
+			StarTime:      &startTime,
+			StarTimestamp: startTime.ToTimestamp(),
+		},
+	})
+	_ = repo.SaveMessage(context.Background(), domain.Message{
+		ID:            "01JTESTMSG0000000000000002",
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "tavern-1",
+		CharacterID:   charID,
+		SenderType:    domain.SenderNarrator,
+		SenderID:      "narrator",
+		SenderName:    &narratorSenderName,
+		Content:       "你走入細雨中的迷霧森林。",
+		StarTimestamp: laterTime.ToTimestamp(),
+		SceneSnapshot: &domain.SceneSnapshot{
+			WorldID:       domain.DefaultWorldID,
+			Location:      "迷霧森林",
+			Weather:       "細雨綿綿",
+			TimeOfDay:     "清晨",
+			Atmosphere:    "林間靜謐",
+			StarTime:      &laterTime,
+			StarTimestamp: laterTime.ToTimestamp(),
+		},
+	})
+
+	// 1. Cold pod / Redis cache miss (empty in-memory & cache)
+	memCold := repository.NewMemoryCacheAndBroker()
+	dCold := director.NewSceneDirector(repo, memCold, memCold, &director.StubStreamer{}, 3, nil)
+	rcCold := dCold.GetOrDefaultRoomForWorldAndCharacter("tavern-1", domain.DefaultWorldID, charID)
+
+	if rcCold.Scene.Location != "迷霧森林" {
+		t.Fatalf("expected cold restore location 迷霧森林, got %q", rcCold.Scene.Location)
+	}
+	if rcCold.Scene.Weather != "細雨綿綿" {
+		t.Fatalf("expected cold restore weather 細雨綿綿, got %q", rcCold.Scene.Weather)
+	}
+	if len(rcCold.LocationHistory) != 2 || rcCold.LocationHistory[0] != "港邊酒館" || rcCold.LocationHistory[1] != "迷霧森林" {
+		t.Fatalf("expected restored LocationHistory [港邊酒館, 迷霧森林], got %+v", rcCold.LocationHistory)
+	}
+	activeCold := rcCold.ActiveNPCs()
+	if len(activeCold) != 1 || activeCold[0].ID != "npc-forest-elf" {
+		t.Fatalf("expected only npc-forest-elf active in 迷霧森林, got %+v", activeCold)
+	}
+
+	// 2. Warm base room in memory (e.g. d.rooms["tavern-1"] exists at 港邊酒館) + character cache miss
+	memWarm := repository.NewMemoryCacheAndBroker()
+	dWarm := director.NewSceneDirector(repo, memWarm, memWarm, &director.StubStreamer{}, 3, nil)
+	_ = dWarm.GetOrDefaultRoom("tavern-1") // populates d.rooms["tavern-1"]
+	rcWarm := dWarm.GetOrDefaultRoomForWorldAndCharacter("tavern-1", domain.DefaultWorldID, charID)
+
+	if rcWarm.Scene.Location != "迷霧森林" {
+		t.Fatalf("expected warm-base restore location 迷霧森林, got %q", rcWarm.Scene.Location)
+	}
+	activeWarm := rcWarm.ActiveNPCs()
+	if len(activeWarm) != 1 || activeWarm[0].ID != "npc-forest-elf" {
+		t.Fatalf("expected only npc-forest-elf active on warm-base restore, got %+v", activeWarm)
+	}
+}
+
 func containsSubstring(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }
