@@ -642,22 +642,61 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 		}
 	}
 
+	var latestMsgScene *domain.SceneSnapshot
+	var restoredHistory []string
+	if charID != "" {
+		latestMsgScene, restoredHistory = d.restoreCharacterSceneFromHistory(roomID, charID, charCtx)
+	}
+
 	if baseMem != nil {
 		baseMem.CharacterID = charID
-		wp := d.resolveWorldPack(context.Background(), fallbackStr(worldID, baseMem.WorldID))
-		if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
+		resolvedWorld := fallbackStr(worldID, baseMem.WorldID)
+		if latestMsgScene != nil && strings.TrimSpace(latestMsgScene.WorldID) != "" && strings.TrimSpace(worldID) == "" {
+			resolvedWorld = strings.TrimSpace(latestMsgScene.WorldID)
+		} else if charCtx != nil && strings.TrimSpace(charCtx.WorldID) != "" && strings.TrimSpace(worldID) == "" {
+			resolvedWorld = strings.TrimSpace(charCtx.WorldID)
+		}
+		wp := d.resolveWorldPack(context.Background(), resolvedWorld)
+		baseline := wp.BuildDefaultRoomBaseline(roomID)
+
+		if latestMsgScene != nil {
+			baseMem.Scene = *latestMsgScene
+			if baseMem.Scene.WorldID == "" {
+				baseMem.Scene.WorldID = wp.ID
+			}
+			if len(restoredHistory) > 0 {
+				baseMem.LocationHistory = restoredHistory
+			} else if strings.TrimSpace(baseMem.Scene.Location) != "" {
+				baseMem.LocationHistory = []string{baseMem.Scene.Location}
+			}
+		} else if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
 			startLoc := strings.TrimSpace(charCtx.StartingLocation)
 			if !LocationsMatch(baseMem.Scene.Location, startLoc) {
 				baseMem.Scene.Location = startLoc
 				baseMem.Scene.LocationID = ""
+				baseMem.Scene.LocationTranslations = nil
 				baseMem.Scene.LocationStatus = ""
+				baseMem.Scene.LocationStatusLabel = ""
+				baseMem.Scene.LocationSummary = ""
 				baseMem.Scene.LocationVisualURL = ""
+				baseMem.Scene.VisibleObjects = nil
+				if !LocationsMatch(startLoc, baseline.Location) {
+					baseMem.Scene.Atmosphere = "靜謐微涼"
+				}
 				baseMem.LocationHistory = []string{startLoc}
 			}
 		}
 		if charCtx != nil && charCtx.CurrentStarTime != nil {
 			cal := calendarForSceneWithWorld(baseMem.Scene, wp)
 			domain.SyncSceneCalendar(&baseMem.Scene, *charCtx.CurrentStarTime, cal)
+		}
+		if d.roomNPCRepo != nil {
+			ctxNPC, cancelNPC := context.WithTimeout(context.Background(), 2*time.Second)
+			loadedNPCs, err := d.roomNPCRepo.ListRoomNPCs(ctxNPC, roomID)
+			cancelNPC()
+			if err == nil && len(loadedNPCs) > 0 {
+				baseMem.NPCs = mergeRoomNPCs(baseMem.NPCs, loadedNPCs)
+			}
 		}
 		ctxInit, cancelInit := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		if d.timelineRepo != nil {
@@ -690,6 +729,9 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 	if resolvedWorldID == "" && charCtx != nil && strings.TrimSpace(charCtx.WorldID) != "" {
 		resolvedWorldID = strings.TrimSpace(charCtx.WorldID)
 	}
+	if resolvedWorldID == "" && latestMsgScene != nil && strings.TrimSpace(latestMsgScene.WorldID) != "" {
+		resolvedWorldID = strings.TrimSpace(latestMsgScene.WorldID)
+	}
 	if resolvedWorldID == "" && dbScene != nil && strings.TrimSpace(dbScene.WorldID) != "" {
 		resolvedWorldID = strings.TrimSpace(dbScene.WorldID)
 	}
@@ -700,23 +742,44 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 	wp := d.resolveWorldPack(context.Background(), resolvedWorldID)
 	baseline := wp.BuildDefaultRoomBaseline(roomID)
 	initialLocation := baseline.Location
+	initialAtmosphere := baseline.Atmosphere
 	if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
 		initialLocation = strings.TrimSpace(charCtx.StartingLocation)
+		if !LocationsMatch(initialLocation, baseline.Location) {
+			initialAtmosphere = "靜謐微涼"
+		}
 	}
 	snap := domain.SceneSnapshot{
 		WorldID:    wp.ID,
 		Location:   initialLocation,
 		Weather:    baseline.Weather,
 		TimeOfDay:  fallbackStr(wp.GenreRules.DefaultScene.TimeOfDay, "黃昏"),
-		Atmosphere: baseline.Atmosphere,
+		Atmosphere: initialAtmosphere,
 		RegionID:   baseline.RegionID,
 		RegionName: baseline.RegionName,
 	}
+	if latestMsgScene != nil {
+		snap = *latestMsgScene
+		if snap.WorldID == "" {
+			snap.WorldID = wp.ID
+		}
+		if snap.Weather == "" {
+			snap.Weather = baseline.Weather
+		}
+		if snap.RegionID == "" {
+			snap.RegionID = baseline.RegionID
+			snap.RegionName = baseline.RegionName
+		}
+	}
 	startTime := wp.DefaultStartTime()
+	if snap.StarTime != nil {
+		startTime = snap.StarTime.Normalize()
+	}
 	if charCtx != nil && charCtx.CurrentStarTime != nil {
 		startTime = charCtx.CurrentStarTime.Normalize()
 	}
-	domain.SyncSceneCalendar(&snap, startTime, baseline.Calendar)
+	cal := calendarForSceneWithWorld(snap, wp)
+	domain.SyncSceneCalendar(&snap, startTime, cal)
 	if dbScene != nil {
 		snap = *dbScene
 		if snap.WorldID == "" {
@@ -755,13 +818,18 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 		}
 	}
 
+	locationHistory := restoredHistory
+	if len(locationHistory) == 0 {
+		locationHistory = []string{snap.Location}
+	}
+
 	defaultRoom := domain.RoomContext{
 		RoomID:          roomID,
 		CharacterID:     charID,
 		WorldID:         wp.ID,
 		Scene:           snap,
 		NPCs:            npcs,
-		LocationHistory: []string{snap.Location},
+		LocationHistory: locationHistory,
 	}
 	ctxInit, cancelInit := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	if d.timelineRepo != nil {
@@ -779,6 +847,68 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 		cancel()
 	}
 	return defaultRoom.Clone()
+}
+
+// restoreCharacterSceneFromHistory reconstructs a character's latest persisted SceneSnapshot
+// and location footprints from TiDB chat history when in-memory and Redis caches miss.
+func (d *SceneDirector) restoreCharacterSceneFromHistory(
+	roomID, charID string,
+	charCtx *domain.PlayerCharacterContext,
+) (*domain.SceneSnapshot, []string) {
+	charRepo, ok := d.repo.(repository.CharacterMessageRepository)
+	if !ok || strings.TrimSpace(charID) == "" {
+		return nil, nil
+	}
+	var maxTs int64
+	if charCtx != nil && charCtx.CurrentStarTimestamp > 0 {
+		maxTs = charCtx.CurrentStarTimestamp
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	recentDesc, err := charRepo.FetchCursorPageForCharacter(ctx, roomID, charID, "", 50, maxTs)
+	cancel()
+	if err != nil || len(recentDesc) == 0 {
+		return nil, nil
+	}
+
+	var latestScene *domain.SceneSnapshot
+	for _, msg := range recentDesc {
+		if msg.SceneSnapshot != nil && strings.TrimSpace(msg.SceneSnapshot.Location) != "" {
+			cp := *msg.SceneSnapshot
+			latestScene = &cp
+			break
+		}
+	}
+
+	var history []string
+	if charCtx != nil && strings.TrimSpace(charCtx.StartingLocation) != "" {
+		history = appendLocationHistory(history, strings.TrimSpace(charCtx.StartingLocation))
+	}
+	for i := len(recentDesc) - 1; i >= 0; i-- {
+		snap := recentDesc[i].SceneSnapshot
+		if snap != nil && strings.TrimSpace(snap.Location) != "" {
+			history = appendLocationHistory(history, strings.TrimSpace(snap.Location))
+		}
+	}
+	return latestScene, history
+}
+
+func mergeRoomNPCs(existing, loaded []domain.NPC) []domain.NPC {
+	if len(loaded) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing))
+	out := make([]domain.NPC, 0, len(existing)+len(loaded))
+	for _, npc := range existing {
+		seen[npc.ID] = struct{}{}
+		out = append(out, npc)
+	}
+	for _, npc := range loaded {
+		if _, ok := seen[npc.ID]; !ok {
+			seen[npc.ID] = struct{}{}
+			out = append(out, npc)
+		}
+	}
+	return out
 }
 
 // SetRoomContext updates a room's NPCs and scene (useful for rooms with custom NPC personalities).
