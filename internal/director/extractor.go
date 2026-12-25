@@ -385,7 +385,11 @@ func ApplyExtractionDeltaWithKnowledge(
 			continue
 		}
 
-		if add.Target == "titles" && isInvalidTitleDescriptor(val) {
+		if add.Target == "titles" && (isInvalidTitleDescriptor(val) || isCharacterOwnName(updated, claimedName, val)) {
+			continue
+		}
+
+		if (add.Target == "origins" || add.Target == "skills" || add.Target == "passives") && isEventOrAssailantNarrative(val) {
 			continue
 		}
 
@@ -1170,6 +1174,29 @@ func isEventOrAssailantNarrative(val string) bool {
 	}
 	for _, kw := range eventIndicators {
 		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCharacterOwnName prevents a character's personal name or alias from leaking into titles.
+func isCharacterOwnName(char *domain.PlayerCharacterContext, claimedName, val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false
+	}
+	if claimedName != "" && strings.EqualFold(trimmed, strings.TrimSpace(claimedName)) {
+		return true
+	}
+	if char == nil {
+		return false
+	}
+	if char.Name != "" && strings.EqualFold(trimmed, strings.TrimSpace(char.Name)) {
+		return true
+	}
+	for _, n := range char.IdentityCard.Names {
+		if strings.TrimSpace(n.Value) != "" && strings.EqualFold(trimmed, strings.TrimSpace(n.Value)) {
 			return true
 		}
 	}

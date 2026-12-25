@@ -369,9 +369,15 @@ func TestApplyExtractionDeltaPreventsSuspicionsAndOtherNPCIssuesFromPollutingCar
 	}
 
 	delta := &director.ExtractionDelta{
+		ClaimedName: "支亞",
 		Additions: []director.ExtractedAddition{
+			{Target: "titles", Value: "支亞", Status: "confirmed", FactCategory: "identity"},
+			{Target: "titles", Value: "維亞", Status: "confirmed", FactCategory: "identity"},
 			{Target: "titles", Value: "被強暴而沒有穿衣服", Status: "suspected", FactCategory: "identity"},
 			{Target: "titles", Value: "坦露的胸膛", Status: "suspected", FactCategory: "identity"},
+			{Target: "origins", Value: "被強暴的女孩", Status: "confirmed", FactCategory: "identity"},
+			{Target: "skills", Value: "遭受毆打昏迷", Status: "confirmed", FactCategory: "identity"},
+			{Target: "passives", Value: "遭受侵犯", Status: "confirmed", FactCategory: "identity"},
 			{Target: "visible_equipment", Value: "被強暴而沒有穿衣服", Status: "confirmed", FactCategory: "equipment"},
 			{Target: "items", Value: "弓、灣刀、小腰包", Status: "confirmed", FactCategory: "equipment"},
 			{Target: "items", Value: "兩名女戰士護衛（紅亞 Hongya、拉哈 Rahah）", Status: "confirmed", FactCategory: "equipment"},
@@ -389,9 +395,13 @@ func TestApplyExtractionDeltaPreventsSuspicionsAndOtherNPCIssuesFromPollutingCar
 		t.Fatalf("expected changes from valid split items and NPC suspicion facts")
 	}
 
-	// 1. Titles must remain clean: only existing "森林部族族長之女"
+	// 1. Titles must remain clean: only existing "森林部族族長之女", and origins/skills/passives reject assault clauses
 	if len(updated.IdentityCard.Titles) != 1 || updated.IdentityCard.Titles[0].Value != "森林部族族長之女" {
 		t.Fatalf("expected titles to stay unpolluted, got %+v", updated.IdentityCard.Titles)
+	}
+	if len(updated.IdentityCard.Origins) != 0 || len(updated.IdentityCard.Skills) != 0 || len(updated.IdentityCard.Passives) != 0 {
+		t.Fatalf("expected origins/skills/passives to reject assault clauses, got origins=%+v skills=%+v passives=%+v",
+			updated.IdentityCard.Origins, updated.IdentityCard.Skills, updated.IdentityCard.Passives)
 	}
 
 	// 2. AppearanceNotes must not be polluted by assault/event clause
