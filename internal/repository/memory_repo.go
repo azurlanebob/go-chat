@@ -30,7 +30,7 @@ type MemoryMessageRepository struct {
 	memories      map[string]domain.NPCMemorySummary
 	rooms         map[string]domain.SceneSnapshot
 	roomNPCs      map[string][]domain.NPC
-	npcAvatars    map[string][]domain.NPCAvatar
+	actorAvatars  map[string][]domain.ActorAvatar
 	worldPacks    map[string]domain.WorldPack
 	currencies      map[string]domain.Currency
 	wallets         map[string]domain.Wallet
@@ -70,11 +70,13 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		locationVisuals:   make(map[string][]domain.LocationVisual),
 		chapters:          make(map[string]domain.Chapter),
 		storyParticipants: make(map[string]domain.StoryParticipant),
-		npcAvatars: map[string][]domain.NPCAvatar{
-			"npc-innkeeper": {
+		actorAvatars: map[string][]domain.ActorAvatar{
+			"npc:npc-innkeeper": {
 				{
 					ID:                     "01JFAVATAR0000000000000001",
 					WorldID:                domain.DefaultWorldID,
+					ActorType:              domain.ActorTypeNPC,
+					ActorID:                "npc-innkeeper",
 					NPCID:                  "npc-innkeeper",
 					EffectiveStarTime:      &zeroST,
 					EffectiveStarTimestamp: 0,
@@ -84,10 +86,12 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 					CreatedAt:              now,
 				},
 			},
-			"npc-knight": {
+			"npc:npc-knight": {
 				{
 					ID:                     "01JFAVATAR0000000000000002",
 					WorldID:                domain.DefaultWorldID,
+					ActorType:              domain.ActorTypeNPC,
+					ActorID:                "npc-knight",
 					NPCID:                  "npc-knight",
 					EffectiveStarTime:      &zeroST,
 					EffectiveStarTimestamp: 0,
@@ -554,34 +558,56 @@ func mergeUniqueTags(existing, incoming []string, capCount int) []string {
 	return out
 }
 
-func (r *MemoryMessageRepository) ListNPCAvatars(_ context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {
-	if npcID == "" {
+func actorAvatarMemKey(actorType, actorID string) string {
+	t := strings.TrimSpace(actorType)
+	if t == "" {
+		t = domain.ActorTypeNPC
+	}
+	return t + ":" + strings.TrimSpace(actorID)
+}
+
+func (r *MemoryMessageRepository) ListActorAvatars(_ context.Context, actorType, actorID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	if actorID == "" {
 		return nil, nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return filterMemoryAvatars(r.npcAvatars[npcID], maxStarTimestamp), nil
+	return filterMemoryAvatars(r.actorAvatars[actorAvatarMemKey(actorType, actorID)], maxStarTimestamp), nil
 }
 
-func (r *MemoryMessageRepository) ListNPCAvatarsBatch(_ context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error) {
+func (r *MemoryMessageRepository) ListActorAvatarsBatch(_ context.Context, actorType string, actorIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string][]domain.NPCAvatar, len(npcIDs))
-	for _, id := range npcIDs {
+	out := make(map[string][]domain.ActorAvatar, len(actorIDs))
+	for _, id := range actorIDs {
 		if id == "" {
 			continue
 		}
-		if list := filterMemoryAvatars(r.npcAvatars[id], maxStarTimestamp); len(list) > 0 {
+		if list := filterMemoryAvatars(r.actorAvatars[actorAvatarMemKey(actorType, id)], maxStarTimestamp); len(list) > 0 {
 			out[id] = list
 		}
 	}
 	return out, nil
 }
 
-func (r *MemoryMessageRepository) AppendNPCAvatar(_ context.Context, avatar domain.NPCAvatar) error {
-	if avatar.NPCID == "" || avatar.ImageURL == "" {
+func (r *MemoryMessageRepository) AppendActorAvatar(_ context.Context, avatar domain.ActorAvatar) error {
+	actorType := strings.TrimSpace(avatar.ActorType)
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
+	}
+	actorID := strings.TrimSpace(avatar.ActorID)
+	if actorID == "" {
+		actorID = strings.TrimSpace(avatar.NPCID)
+	}
+	if actorID == "" || avatar.ImageURL == "" {
 		return nil
 	}
+	avatar.ActorType = actorType
+	avatar.ActorID = actorID
+	if actorType == domain.ActorTypeNPC {
+		avatar.NPCID = actorID
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if avatar.ID == "" {
@@ -593,45 +619,91 @@ func (r *MemoryMessageRepository) AppendNPCAvatar(_ context.Context, avatar doma
 	if avatar.EffectiveStarTime != nil && avatar.EffectiveStarTimestamp == 0 {
 		avatar.EffectiveStarTimestamp = avatar.EffectiveStarTime.ToTimestamp()
 	}
-	for _, existing := range r.npcAvatars[avatar.NPCID] {
+	key := actorAvatarMemKey(actorType, actorID)
+	for _, existing := range r.actorAvatars[key] {
 		if existing.ID == avatar.ID {
 			return nil
 		}
 	}
-	r.npcAvatars[avatar.NPCID] = append(r.npcAvatars[avatar.NPCID], avatar)
-	// Also keep in-memory roomNPCs AvatarURL synced
-	for roomID, list := range r.roomNPCs {
-		for i := range list {
-			if list[i].ID == avatar.NPCID {
-				list[i].AvatarURL = avatar.ImageURL
-				list[i].Avatars = append(list[i].Avatars, avatar)
+	r.actorAvatars[key] = append(r.actorAvatars[key], avatar)
+
+	if actorType == domain.ActorTypeNPC {
+		for roomID, list := range r.roomNPCs {
+			for i := range list {
+				if list[i].ID == actorID {
+					list[i].AvatarURL = avatar.ImageURL
+					list[i].Avatars = append(list[i].Avatars, avatar)
+				}
 			}
+			r.roomNPCs[roomID] = list
 		}
-		r.roomNPCs[roomID] = list
+	} else if actorType == domain.ActorTypeCharacter {
+		if ch, ok := r.characters[actorID]; ok {
+			ch.AvatarURL = avatar.ImageURL
+			ch.Avatars = append(ch.Avatars, avatar)
+			r.characters[actorID] = ch
+		}
 	}
 	return nil
 }
 
-func (r *MemoryMessageRepository) UpdateNPCVisualSeed(_ context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
-	if npcID == "" {
+func (r *MemoryMessageRepository) UpdateActorVisualSeed(_ context.Context, actorType, actorID, appearanceSeedPrompt string, visualSeed int64) error {
+	if actorID == "" {
 		return nil
+	}
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for roomID, list := range r.roomNPCs {
-		for i := range list {
-			if list[i].ID == npcID {
-				if appearanceSeedPrompt != "" && list[i].AppearanceSeedPrompt == "" {
-					list[i].AppearanceSeedPrompt = appearanceSeedPrompt
-				}
-				if visualSeed != 0 && list[i].VisualSeed == 0 {
-					list[i].VisualSeed = visualSeed
+	if actorType == domain.ActorTypeNPC {
+		for roomID, list := range r.roomNPCs {
+			for i := range list {
+				if list[i].ID == actorID {
+					if appearanceSeedPrompt != "" && list[i].AppearanceSeedPrompt == "" {
+						list[i].AppearanceSeedPrompt = appearanceSeedPrompt
+					}
+					if visualSeed != 0 && list[i].VisualSeed == 0 {
+						list[i].VisualSeed = visualSeed
+					}
 				}
 			}
+			r.roomNPCs[roomID] = list
 		}
-		r.roomNPCs[roomID] = list
+	} else if actorType == domain.ActorTypeCharacter {
+		if ch, ok := r.characters[actorID]; ok {
+			if appearanceSeedPrompt != "" && ch.AppearanceSeedPrompt == "" {
+				ch.AppearanceSeedPrompt = appearanceSeedPrompt
+			}
+			if visualSeed != 0 && ch.VisualSeed == 0 {
+				ch.VisualSeed = visualSeed
+			}
+			r.characters[actorID] = ch
+		}
 	}
 	return nil
+}
+
+func (r *MemoryMessageRepository) ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	return r.ListActorAvatars(ctx, domain.ActorTypeNPC, npcID, maxStarTimestamp)
+}
+
+func (r *MemoryMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error) {
+	return r.ListActorAvatarsBatch(ctx, domain.ActorTypeNPC, npcIDs, maxStarTimestamp)
+}
+
+func (r *MemoryMessageRepository) AppendNPCAvatar(ctx context.Context, avatar domain.ActorAvatar) error {
+	if avatar.ActorType == "" {
+		avatar.ActorType = domain.ActorTypeNPC
+	}
+	if avatar.ActorID == "" {
+		avatar.ActorID = avatar.NPCID
+	}
+	return r.AppendActorAvatar(ctx, avatar)
+}
+
+func (r *MemoryMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
+	return r.UpdateActorVisualSeed(ctx, domain.ActorTypeNPC, npcID, appearanceSeedPrompt, visualSeed)
 }
 
 func filterMemoryAvatars(list []domain.NPCAvatar, maxStarTimestamp int64) []domain.NPCAvatar {

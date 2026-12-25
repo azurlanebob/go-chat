@@ -1232,3 +1232,205 @@ func TestWebSocketMultiplexedCharacterSubscriptionsAndStreamCharacterID(t *testi
 		t.Fatalf("expected all multiplexed events (startA=%v deltaA=%v endA=%v sceneB=%v)", sawStreamStartA, sawStreamDeltaA, sawStreamEndA, sawSceneB)
 	}
 }
+
+func TestActorAvatarEndpointAndCircleEncounterWS(t *testing.T) {
+	h, repo := newTestHandler(3)
+	ctx := context.Background()
+
+	t1 := domain.StarTime{Year: 1100, Month: 2, Day: 1, Hour: 18, Minute: 0}
+	t2 := domain.StarTime{Year: 1100, Month: 2, Day: 1, Hour: 18, Minute: 25}
+	tFuture := domain.StarTime{Year: 1100, Month: 2, Day: 2, Hour: 10, Minute: 0}
+	t1Ts := t1.ToTimestamp()
+	t2Ts := t2.ToTimestamp()
+	tFutureTs := tFuture.ToTimestamp()
+
+	charA := "01JCHARCIRCLE00000000000A"
+	charB := "01JCHARCIRCLE00000000000B"
+
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charA,
+		WorldID:              "world-orion",
+		Name:                 "HiddenNameA",
+		CurrentStarTime:      &t1,
+		CurrentStarTimestamp: t1Ts,
+		StartingLocation:     "The Rust Anchor Tavern",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "精靈",
+			Gender:          "女",
+			BodyType:        "纖細",
+			AppearanceNotes: "Silver cloak traveler",
+		},
+	})
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charB,
+		WorldID:              "world-orion",
+		Name:                 "HiddenNameB",
+		CurrentStarTime:      &t2,
+		CurrentStarTimestamp: t2Ts,
+		StartingLocation:     "The Rust Anchor Tavern",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			Gender:          "男",
+			BodyType:        "健壯",
+			AppearanceNotes: "Scarred mercenary",
+		},
+	})
+
+	_ = repo.AppendActorAvatar(ctx, domain.ActorAvatar{
+		ID:                     "01JAVCHARA00000000000001",
+		ActorType:              domain.ActorTypeCharacter,
+		ActorID:                charA,
+		EffectiveStarTime:      &t1,
+		EffectiveStarTimestamp: t1Ts,
+		ImageURL:               "https://cdn.azurlane.uk/characters/" + charA + "/cloak.png",
+		TriggerReason:          domain.AvatarTriggerInitialSpawn,
+	})
+	_ = repo.AppendActorAvatar(ctx, domain.ActorAvatar{
+		ID:                     "01JAVCHARA00000000000002",
+		ActorType:              domain.ActorTypeCharacter,
+		ActorID:                charA,
+		EffectiveStarTime:      &tFuture,
+		EffectiveStarTimestamp: tFutureTs,
+		ImageURL:               "https://cdn.azurlane.uk/characters/" + charA + "/future_armor.png",
+		TriggerReason:          domain.AvatarTriggerEquipmentChanged,
+	})
+
+	// 1. Unified /v1/actors/{actorType}/{actorId}/avatars filters future portraits when as_of_star_timestamp <= t2Ts
+	rec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/actors/character/"+charA+"/avatars?as_of_star_timestamp="+strconv.FormatInt(t2Ts, 10), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from actor avatars endpoint, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var avResp struct {
+		Data []domain.ActorAvatar `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &avResp); err != nil {
+		t.Fatalf("decode actor avatars: %v", err)
+	}
+	if len(avResp.Data) != 1 || !strings.Contains(avResp.Data[0].ImageURL, "cloak.png") {
+		t.Fatalf("expected only causal cloak avatar <= t2Ts, got %+v", avResp.Data)
+	}
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tavern-1?locale=en&character_id="
+
+	wsA, _, err := websocket.DefaultDialer.Dial(wsBase+charA, nil)
+	if err != nil {
+		t.Fatalf("dial wsA: %v", err)
+	}
+	defer wsA.Close()
+
+	wsB, _, err := websocket.DefaultDialer.Dial(wsBase+charB, nil)
+	if err != nil {
+		t.Fatalf("dial wsB: %v", err)
+	}
+	defer wsB.Close()
+
+	readUntil := func(conn *websocket.Conn, timeout time.Duration, pred func(domain.WSEvent) bool) (domain.WSEvent, bool) {
+		dl := time.Now().Add(timeout)
+		for time.Now().Before(dl) {
+			_ = conn.SetReadDeadline(dl)
+			var evt domain.WSEvent
+			if err := conn.ReadJSON(&evt); err != nil {
+				return domain.WSEvent{}, false
+			}
+			if pred(evt) {
+				return evt, true
+			}
+		}
+		return domain.WSEvent{}, false
+	}
+
+	// Both receive co-located presence with public appearance label (never leaking hidden names)
+	presB, ok := readUntil(wsB, 3*time.Second, func(e domain.WSEvent) bool {
+		return e.Type == "presence.updated" && len(e.Travelers) > 0
+	})
+	if !ok {
+		t.Fatalf("expected wsB to see co-located charA in presence.updated")
+	}
+	if presB.Travelers[0].CharacterID != charA || strings.Contains(presB.Travelers[0].DisplayLabel, "HiddenNameA") {
+		t.Fatalf("unexpected traveler privacy or identity: %+v", presB.Travelers[0])
+	}
+	if len(presB.Travelers[0].Avatars) != 1 || !strings.Contains(presB.Travelers[0].Avatars[0].ImageURL, "cloak.png") {
+		t.Fatalf("expected causal <= t2Ts avatar on co-located traveler, got %+v", presB.Travelers[0].Avatars)
+	}
+
+	// 2. Invite & consent gate
+	if err := wsA.WriteJSON(domain.WSEvent{
+		Type:              "circle.invite",
+		CharacterID:       charA,
+		TargetCharacterID: charB,
+		KnockMessage:      "May I sit by the hearth?",
+		Locale:            "en",
+	}); err != nil {
+		t.Fatalf("write circle.invite: %v", err)
+	}
+
+	invEvt, ok := readUntil(wsB, 3*time.Second, func(e domain.WSEvent) bool {
+		return e.Type == "presence.updated" && len(e.PendingInvites) == 1
+	})
+	if !ok {
+		t.Fatalf("expected wsB to receive pending invite")
+	}
+	inviteID := invEvt.PendingInvites[0].ID
+
+	if err := wsB.WriteJSON(domain.WSEvent{
+		Type:        "circle.invite.accept",
+		CharacterID: charB,
+		InviteID:    inviteID,
+		Locale:      "en",
+	}); err != nil {
+		t.Fatalf("write circle.invite.accept: %v", err)
+	}
+
+	joinedA, ok := readUntil(wsA, 3*time.Second, func(e domain.WSEvent) bool {
+		return e.Type == "presence.updated" && e.Circle != nil && len(e.Circle.MemberIDs) == 2
+	})
+	if !ok {
+		t.Fatalf("expected wsA to receive aligned circle after consent")
+	}
+	if joinedA.Circle.SyncStarTs != t2Ts {
+		t.Fatalf("expected forward-aligned sync_star_timestamp=%d, got %d", t2Ts, joinedA.Circle.SyncStarTs)
+	}
+
+	// 3. Peer user.message broadcasts to circle member with char: prefix and causal avatar
+	if err := wsA.WriteJSON(domain.WSEvent{
+		Type:        "user.message",
+		CharacterID: charA,
+		SenderID:    "player-same-account",
+		SenderName:  "HiddenNameA",
+		Content:     "Good evening, stranger.",
+		Locale:      "en",
+	}); err != nil {
+		t.Fatalf("write user.message in circle: %v", err)
+	}
+
+	peerMsg, ok := readUntil(wsB, 3*time.Second, func(e domain.WSEvent) bool {
+		return e.Type == "message.created" && e.SenderID == "char:"+charA
+	})
+	if !ok {
+		t.Fatalf("expected wsB to receive mirrored circle message with char: prefix")
+	}
+	if !strings.Contains(peerMsg.SenderAvatarURL, "cloak.png") {
+		t.Fatalf("expected peer message to carry causal cloak avatar, got %q", peerMsg.SenderAvatarURL)
+	}
+	if strings.Contains(peerMsg.SenderName, "HiddenNameA") {
+		t.Fatalf("peer sender_name must not leak hidden name before self-disclosure, got %q", peerMsg.SenderName)
+	}
+
+	// 4. Consent-free immediate leave
+	if err := wsA.WriteJSON(domain.WSEvent{
+		Type:        "circle.leave",
+		CharacterID: charA,
+		Locale:      "en",
+	}); err != nil {
+		t.Fatalf("write circle.leave: %v", err)
+	}
+
+	if _, ok := readUntil(wsA, 3*time.Second, func(e domain.WSEvent) bool {
+		return e.Type == "presence.updated" && e.Circle == nil
+	}); !ok {
+		t.Fatalf("expected wsA circle cleared immediately on leave")
+	}
+}

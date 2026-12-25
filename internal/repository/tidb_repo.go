@@ -371,29 +371,34 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 	}
 
 	var (
-		id                 string
-		worldID            string
-		startingLocation   string
-		name               string
-		appearanceTemplate string
-		visJSON            []byte
-		cardJSON           []byte
-		startJSON          []byte
-		currJSON           []byte
-		currTs             int64
-		birthYear          int
-		birthTs            int64
-		age                int
+		id                   string
+		worldID              string
+		startingLocation     string
+		name                 string
+		appearanceTemplate   string
+		appearanceSeedPrompt string
+		visualSeed           int64
+		avatarURL            string
+		visJSON              []byte
+		cardJSON             []byte
+		startJSON            []byte
+		currJSON             []byte
+		currTs               int64
+		birthYear            int
+		birthTs              int64
+		age                  int
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
+		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
+		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
+		       visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
 		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "starting_location") {
+	`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "starting_location") || strings.Contains(strings.ToLower(err.Error()), "appearance_seed_prompt")) {
 		err = r.db.QueryRowContext(ctx, `
 			SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
 			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
@@ -438,6 +443,9 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		StartingLocation:     strings.TrimSpace(startingLocation),
 		Name:                 name,
 		AppearanceTemplate:   appearanceTemplate,
+		AppearanceSeedPrompt: appearanceSeedPrompt,
+		VisualSeed:           visualSeed,
+		AvatarURL:            avatarURL,
 		Age:                  age,
 		BirthStarYear:        birthYear,
 		BirthStarTimestamp:   birthTs,
@@ -1398,25 +1406,30 @@ func (r *TiDBMessageRepository) SaveMemorySummary(ctx context.Context, mem domai
 	return err
 }
 
-func (r *TiDBMessageRepository) ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error) {
-	if npcID == "" {
+func (r *TiDBMessageRepository) ListActorAvatars(ctx context.Context, actorType, actorID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	if actorID == "" {
 		return nil, nil
 	}
-	m, err := r.ListNPCAvatarsBatch(ctx, []string{npcID}, maxStarTimestamp)
+	m, err := r.ListActorAvatarsBatch(ctx, actorType, []string{actorID}, maxStarTimestamp)
 	if err != nil {
 		return nil, err
 	}
-	return m[npcID], nil
+	return m[actorID], nil
 }
 
-func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error) {
-	out := make(map[string][]domain.NPCAvatar)
-	if len(npcIDs) == 0 {
+func (r *TiDBMessageRepository) ListActorAvatarsBatch(ctx context.Context, actorType string, actorIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error) {
+	out := make(map[string][]domain.ActorAvatar)
+	if len(actorIDs) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, 0, len(npcIDs))
-	args := make([]any, 0, len(npcIDs)+1)
-	for _, id := range npcIDs {
+	cleanType := strings.TrimSpace(actorType)
+	if cleanType == "" {
+		cleanType = domain.ActorTypeNPC
+	}
+	placeholders := make([]string, 0, len(actorIDs))
+	args := make([]any, 0, len(actorIDs)+2)
+	args = append(args, cleanType)
+	for _, id := range actorIDs {
 		if id == "" {
 			continue
 		}
@@ -1427,17 +1440,17 @@ func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs 
 		return out, nil
 	}
 
-	whereClause := fmt.Sprintf("npc_id IN (%s)", strings.Join(placeholders, ","))
+	whereClause := fmt.Sprintf("actor_type = ? AND actor_id IN (%s)", strings.Join(placeholders, ","))
 	if maxStarTimestamp >= 0 {
 		whereClause += " AND effective_star_timestamp <= ?"
 		args = append(args, maxStarTimestamp)
 	}
 
 	q := fmt.Sprintf(`
-		SELECT id, npc_id, effective_star_time, COALESCE(effective_star_timestamp, 0),
+		SELECT id, COALESCE(world_id, 'world_medieval'), actor_type, actor_id, effective_star_time, COALESCE(effective_star_timestamp, 0),
 		       image_url, COALESCE(visual_prompt, ''), COALESCE(appearance_delta, ''),
 		       COALESCE(trigger_reason, 'initial_spawn'), COALESCE(source_message_id, ''), created_at
-		FROM npc_avatars
+		FROM actor_avatars
 		WHERE %s
 		ORDER BY effective_star_timestamp ASC, created_at ASC, id ASC
 	`, whereClause)
@@ -1450,13 +1463,15 @@ func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs 
 
 	for rows.Next() {
 		var (
-			av        domain.NPCAvatar
+			av        domain.ActorAvatar
 			starRaw   []byte
 			createdAt time.Time
 		)
 		if err := rows.Scan(
 			&av.ID,
-			&av.NPCID,
+			&av.WorldID,
+			&av.ActorType,
+			&av.ActorID,
 			&starRaw,
 			&av.EffectiveStarTimestamp,
 			&av.ImageURL,
@@ -1468,6 +1483,9 @@ func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs 
 		); err != nil {
 			return nil, err
 		}
+		if av.ActorType == domain.ActorTypeNPC {
+			av.NPCID = av.ActorID
+		}
 		if len(starRaw) > 0 {
 			var st domain.StarTime
 			if json.Unmarshal(starRaw, &st) == nil {
@@ -1476,13 +1494,21 @@ func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs 
 			}
 		}
 		av.CreatedAt = createdAt.UTC().Format(time.RFC3339)
-		out[av.NPCID] = append(out[av.NPCID], av)
+		out[av.ActorID] = append(out[av.ActorID], av)
 	}
 	return out, rows.Err()
 }
 
-func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar domain.NPCAvatar) error {
-	if avatar.NPCID == "" || avatar.ImageURL == "" {
+func (r *TiDBMessageRepository) AppendActorAvatar(ctx context.Context, avatar domain.ActorAvatar) error {
+	actorType := strings.TrimSpace(avatar.ActorType)
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
+	}
+	actorID := strings.TrimSpace(avatar.ActorID)
+	if actorID == "" {
+		actorID = strings.TrimSpace(avatar.NPCID)
+	}
+	if actorID == "" || avatar.ImageURL == "" {
 		return nil
 	}
 	if avatar.ID == "" {
@@ -1519,32 +1545,51 @@ func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar doma
 	}
 
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO npc_avatars (
-			id, world_id, npc_id, effective_star_time, effective_star_timestamp,
+		INSERT INTO actor_avatars (
+			id, world_id, actor_type, actor_id, effective_star_time, effective_star_timestamp,
 			image_url, visual_prompt, appearance_delta, trigger_reason, source_message_id, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			image_url = VALUES(image_url)
-	`, avatar.ID, worldID, avatar.NPCID, nullableBytes(starJSON), starTs,
+	`, avatar.ID, worldID, actorType, actorID, nullableBytes(starJSON), starTs,
 		avatar.ImageURL, nullableStr(avatar.VisualPrompt), nullableStr(delta),
 		reason, nullableStr(avatar.SourceMessageID), createdAt)
 	if err != nil {
 		return err
 	}
 
-	_, _ = r.db.ExecContext(ctx, `
-		UPDATE npcs SET avatar_url = ?, updated_at = ? WHERE id = ? AND (avatar_url IS NULL OR avatar_url = '')
-	`, avatar.ImageURL, createdAt, avatar.NPCID)
+	if actorType == domain.ActorTypeNPC {
+		_, _ = r.db.ExecContext(ctx, `
+			UPDATE npcs SET avatar_url = ?, updated_at = ? WHERE id = ? AND (avatar_url IS NULL OR avatar_url = '')
+		`, avatar.ImageURL, createdAt, actorID)
+	} else if actorType == domain.ActorTypeCharacter {
+		_, _ = r.db.ExecContext(ctx, `
+			UPDATE player_characters SET avatar_url = ?, updated_at = ? WHERE id = ?
+		`, avatar.ImageURL, createdAt, actorID)
+	}
 	return nil
 }
 
-func (r *TiDBMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
-	if npcID == "" {
+func (r *TiDBMessageRepository) UpdateActorVisualSeed(ctx context.Context, actorType, actorID, appearanceSeedPrompt string, visualSeed int64) error {
+	if actorID == "" {
 		return nil
+	}
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
 	}
 	var seedParam any
 	if visualSeed > 0 {
 		seedParam = visualSeed
+	}
+	if actorType == domain.ActorTypeCharacter {
+		_, err := r.db.ExecContext(ctx, `
+			UPDATE player_characters
+			SET appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), ?),
+			    visual_seed = COALESCE(visual_seed, ?),
+			    updated_at = ?
+			WHERE id = ?
+		`, nullableStr(appearanceSeedPrompt), seedParam, time.Now().UTC(), actorID)
+		return err
 	}
 	_, err := r.db.ExecContext(ctx, `
 		UPDATE npcs
@@ -1552,8 +1597,30 @@ func (r *TiDBMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, 
 		    visual_seed = COALESCE(visual_seed, ?),
 		    updated_at = ?
 		WHERE id = ?
-	`, nullableStr(appearanceSeedPrompt), seedParam, time.Now().UTC(), npcID)
+	`, nullableStr(appearanceSeedPrompt), seedParam, time.Now().UTC(), actorID)
 	return err
+}
+
+func (r *TiDBMessageRepository) ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	return r.ListActorAvatars(ctx, domain.ActorTypeNPC, npcID, maxStarTimestamp)
+}
+
+func (r *TiDBMessageRepository) ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error) {
+	return r.ListActorAvatarsBatch(ctx, domain.ActorTypeNPC, npcIDs, maxStarTimestamp)
+}
+
+func (r *TiDBMessageRepository) AppendNPCAvatar(ctx context.Context, avatar domain.ActorAvatar) error {
+	if avatar.ActorType == "" {
+		avatar.ActorType = domain.ActorTypeNPC
+	}
+	if avatar.ActorID == "" {
+		avatar.ActorID = avatar.NPCID
+	}
+	return r.AppendActorAvatar(ctx, avatar)
+}
+
+func (r *TiDBMessageRepository) UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error {
+	return r.UpdateActorVisualSeed(ctx, domain.ActorTypeNPC, npcID, appearanceSeedPrompt, visualSeed)
 }
 
 func (r *TiDBMessageRepository) GetWorldPack(ctx context.Context, worldID string) (*domain.WorldPack, error) {

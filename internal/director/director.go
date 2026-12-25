@@ -29,10 +29,14 @@ type pendingTimeTurn struct {
 }
 
 type avatarJob struct {
-	Kind                   string // "npc_avatar" (default) | "location_visual"
+	Kind                   string // "actor_avatar" (default) | "npc_avatar" (legacy) | "location_visual"
+	ActorType              string // "npc" | "character"
+	ActorID                string
+	PriorityHigh           bool
 	RoomID                 string
 	WorldID                string
 	NPC                    domain.NPC
+	Character              domain.PlayerCharacterContext
 	TriggerReason          string
 	AppearanceDelta        string
 	Location               domain.Location
@@ -98,8 +102,11 @@ type SceneDirector struct {
 	inFlightAvatar     map[string]bool
 	npcAvatarCooldown  map[string]time.Time
 	internalThoughts   map[string][]string
+	presence           map[string]map[string]*roomPresenceEntry
+	circleStates       map[string]*roomCircleState
 	avatarDailyDate    string
 	avatarDailyCount   int
+	highAvatarQueue    chan avatarJob
 	avatarQueue        chan avatarJob
 	avatarWorkerOnce   sync.Once
 	llmLogQueue        chan domain.LLMLogEntry
@@ -224,6 +231,9 @@ func NewSceneDirector(
 		inFlightAvatar:     make(map[string]bool),
 		npcAvatarCooldown:  make(map[string]time.Time),
 		internalThoughts:   make(map[string][]string),
+		presence:           make(map[string]map[string]*roomPresenceEntry),
+		circleStates:       make(map[string]*roomCircleState),
+		highAvatarQueue:    make(chan avatarJob, 32),
 		avatarQueue:        make(chan avatarJob, 64),
 		llmLogQueue:        make(chan domain.LLMLogEntry, 256),
 	}
@@ -1012,6 +1022,8 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
 	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, nil, wp)
 	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
+	d.EnsureCharacterAvatarAsync(ctx, roomID, characterID)
+	d.BroadcastRoomPresence(ctx, roomID)
 	sceneCopy := rc.Scene
 	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
 		Type:            "scene.updated",
@@ -1075,6 +1087,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		rc.Scene.WorldID = wp.ID
 	}
 	prevLoc := rc.Scene.Location
+	prevStarTs := rc.Scene.StarTimestamp
 	if next.Location != "" {
 		if !LocationsMatch(prevLoc, next.Location) {
 			rc.Scene.LocationID = ""
@@ -1132,6 +1145,12 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	if next.Location != "" && !LocationsMatch(prevLoc, rc.Scene.Location) {
 		rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
 		applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
+		if characterID != "" {
+			d.LeaveCircle(ctx, roomID, characterID)
+		}
+	}
+	if characterID != "" && prevStarTs > 0 && absInt64(rc.Scene.StarTimestamp-prevStarTs) > coLocatedMaxStarDiffMinutes {
+		d.LeaveCircle(ctx, roomID, characterID)
 	}
 
 	d.mu.Lock()
@@ -1160,6 +1179,13 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
+
+	if characterID != "" {
+		if rc.Scene.StarTime != nil {
+			d.syncCircleStarTime(ctx, roomID, characterID, *rc.Scene.StarTime, wp, roundReason)
+		}
+		d.BroadcastRoomPresence(ctx, roomID)
+	}
 
 	return d.runRoundWithSpeaker(ctx, rc, true, roundReason, speaker)
 }
@@ -1363,9 +1389,13 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	if stagedScene != nil {
 		stagedChanged := false
 		prevLoc := rc.Scene.Location
+		prevStagedTs := rc.Scene.StarTimestamp
 		var reasons []string
 
 		if stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location) {
+			if characterID != "" {
+				d.LeaveCircle(ctx, roomID, characterID)
+			}
 			rc.Scene.Location = stagedScene.Location
 			rc.Scene.LocationID = ""
 			rc.Scene.LocationTranslations = nil
@@ -1429,6 +1459,9 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 			if len(reasons) > 0 {
 				triggerReason = strings.Join(reasons, "、")
 			}
+			if timeUpdated && characterID != "" && absInt64(rc.Scene.StarTimestamp-prevStagedTs) > coLocatedMaxStarDiffMinutes {
+				d.LeaveCircle(ctx, roomID, characterID)
+			}
 			if timeUpdated && characterID != "" && d.knowledgeRepo != nil {
 				if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, activeStarTime); err == nil && updated != nil {
 					speaker = updated
@@ -1457,12 +1490,16 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	}
 
 	if intent.Kind != TimeIntentNone && !timeUpdated {
+		prevIntentTs := rc.Scene.StarTimestamp
 		nextStarTime, majorShift := ApplyTimeIntent(activeStarTime, intent)
 		activeStarTime = nextStarTime
 		domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
 		includeNarrator = majorShift
 		triggerReason = intent.Description
 		timeUpdated = true
+		if characterID != "" && (majorShift || absInt64(rc.Scene.StarTimestamp-prevIntentTs) > coLocatedMaxStarDiffMinutes) {
+			d.LeaveCircle(ctx, roomID, characterID)
+		}
 
 		if characterID != "" && d.knowledgeRepo != nil {
 			if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, activeStarTime); err == nil && updated != nil {
@@ -1638,7 +1675,15 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
 		return nil, err
 	}
-	speaker, _ = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
+	var ticked bool
+	speaker, ticked = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
+
+	var speakerAvatarURL string
+	if characterID != "" && d.avatarRepo != nil {
+		if list, err := d.avatarRepo.ListActorAvatars(ctx, domain.ActorTypeCharacter, characterID, sceneCopy.StarTimestamp); err == nil {
+			speakerAvatarURL, _ = domain.ResolveAvatarAt(list, sceneCopy.StarTimestamp)
+		}
+	}
 
 	glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
 	userTransCtx := ctx
@@ -1656,6 +1701,7 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		SenderType:       userMsg.SenderType,
 		SenderID:         userMsg.SenderID,
 		SenderName:       senderName,
+		SenderAvatarURL:  speakerAvatarURL,
 		CharacterID:      characterID,
 		SourceLocale:     srcLocale,
 		Content:          canonicalContent,
@@ -1669,7 +1715,28 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 
 	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
 
-	return d.runRoundWithChoreography(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames, fastPlan, decision, decisionElapsedApplied || timeUpdated)
+	if characterID != "" && (timeUpdated || ticked) && rc.Scene.StarTime != nil {
+		d.syncCircleStarTime(ctx, roomID, characterID, *rc.Scene.StarTime, wp, triggerReason)
+	}
+	if characterID != "" && (timeUpdated || ticked || sceneChanged) {
+		d.BroadcastRoomPresence(ctx, roomID)
+	}
+
+	_, circleMembers := d.getCircleMembers(roomID, characterID)
+	if len(circleMembers) >= 2 {
+		d.mirrorCircleUserMessageToPeers(ctx, roomID, characterID, userMsg, canonicalContent, content, srcLocale, userTranslations, circleMembers, wp)
+		if !isExplicitlyAddressingNPC(rc, content, canonicalContent) && !sceneChanged && !includeNarrator {
+			// In a multi-player circle, NPCs default to silent_observe unless directly addressed or scene changes.
+			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, content, canonicalContent, nil, wp)
+			return []domain.Message{userMsg}, nil
+		}
+	}
+
+	generated, runErr := d.runRoundWithChoreography(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames, fastPlan, decision, decisionElapsedApplied || timeUpdated)
+	if runErr == nil && len(circleMembers) >= 2 && len(generated) > 0 {
+		d.mirrorGeneratedMessagesToCirclePeers(ctx, roomID, characterID, generated, circleMembers, wp)
+	}
+	return generated, runErr
 }
 
 func (d *SceneDirector) scheduleBackgroundExtraction(
@@ -1744,6 +1811,9 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, chosen, cal)
+	if chosenID != "keep_current" && charID != "" {
+		d.LeaveCircle(ctx, roomID, charID)
+	}
 	sceneChanged, _, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransitionWithWorld(ctx, &rc, pending.OriginalText, pending.UserMsg.Content, cal, false, wp)
 	if chosenID != "keep_current" {
 		rc.MessageCountSinceTick = 0
@@ -2049,6 +2119,17 @@ func (d *SceneDirector) runBackgroundExtraction(
 		NPCKnowledgeAdded: persistedFacts,
 		CreatedAt:         now,
 	})
+
+	if hasCharacterVisualChange(changes) {
+		reason := domain.AvatarTriggerEquipmentChanged
+		for _, ch := range changes {
+			if ch.Section == "appearance_notes" || ch.Section == "race" || ch.Section == "body_type" {
+				reason = domain.AvatarTriggerAppearanceChanged
+				break
+			}
+		}
+		d.enqueueCharacterAvatarUpdate(ctx, rc, updated, reason, userMsg.ID, wp)
+	}
 }
 
 func (d *SceneDirector) resolvePublicSenderLabel(
@@ -4905,6 +4986,40 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 		tCtx, cancel := context.WithTimeout(checkCtx, d.effectiveLLMTimeout(15*time.Second))
 		defer cancel()
 
+		// 0. Lazy backfill missing initial portrait for active player character (with high priority)
+		if rcCopy.CharacterID != "" && d.knowledgeRepo != nil {
+			if existingCharAvs, err := d.avatarRepo.ListActorAvatars(tCtx, domain.ActorTypeCharacter, rcCopy.CharacterID, -1); err == nil && len(existingCharAvs) == 0 {
+				if charCtx, cErr := d.knowledgeRepo.GetCharacterVisibility(tCtx, rcCopy.CharacterID); cErr == nil && charCtx != nil {
+					effTs := rcCopy.Scene.StarTimestamp
+					if effTs <= 0 {
+						effTs = charCtx.CurrentStarTimestamp
+					}
+					effST := domain.StarTimeFromTimestamp(effTs)
+					if charCtx.StartingStarTime != nil {
+						effST = charCtx.StartingStarTime.Normalize()
+						if effTs <= 0 {
+							effTs = effST.ToTimestamp()
+						}
+					}
+					d.enqueueAvatarJob(avatarJob{
+						Kind:                   "actor_avatar",
+						ActorType:              domain.ActorTypeCharacter,
+						ActorID:                charCtx.ID,
+						PriorityHigh:           true,
+						RoomID:                 rcCopy.RoomID,
+						WorldID:                packCopy.ID,
+						Character:              *charCtx,
+						TriggerReason:          domain.AvatarTriggerInitialSpawn,
+						AppearanceDelta:        BuildCharacterAppearanceDelta(*charCtx, &packCopy),
+						EffectiveStarTime:      effST,
+						EffectiveStarTimestamp: effTs,
+						SourceMessageID:        lastMsgID,
+						SceneSnapshot:          rcCopy.Scene,
+					})
+				}
+			}
+		}
+
 		// 1. Check all present NPCs for missing initial avatars (initial_spawn / lazy backfill)
 		active := rcCopy.ActiveNPCs()
 		initialQueued := make(map[string]bool)
@@ -4999,6 +5114,190 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 	}()
 }
 
+func hasCharacterVisualChange(changes []domain.CharacterCardChange) bool {
+	for _, ch := range changes {
+		switch ch.Section {
+		case "visible_equipment", "appearance_notes", "race", "body_type":
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureCharacterAvatarAsync enqueues high-priority initial portrait generation when a player
+// character enters a room and has no avatar timeline entries yet.
+func (d *SceneDirector) EnsureCharacterAvatarAsync(ctx context.Context, roomID, characterID string) {
+	if characterID == "" || d.avatarRepo == nil || d.knowledgeRepo == nil {
+		return
+	}
+	d.mu.RLock()
+	gen := d.avatarGen
+	up := d.uploader
+	d.mu.RUnlock()
+	if gen == nil || up == nil {
+		return
+	}
+
+	bgCtx := context.WithoutCancel(ctx)
+	d.startBgTask()
+	go func() {
+		defer d.finishBgTask()
+		tCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+		defer cancel()
+		existing, err := d.avatarRepo.ListActorAvatars(tCtx, domain.ActorTypeCharacter, characterID, -1)
+		if err != nil || len(existing) > 0 {
+			return
+		}
+		charCtx, err := d.knowledgeRepo.GetCharacterVisibility(tCtx, characterID)
+		if err != nil || charCtx == nil {
+			return
+		}
+		rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, charCtx.WorldID, characterID)
+		wp := d.resolveWorldPack(tCtx, fallbackStr(charCtx.WorldID, rc.WorldID))
+		effST := wp.DefaultStartTime()
+		if charCtx.StartingStarTime != nil {
+			effST = charCtx.StartingStarTime.Normalize()
+		} else if rc.Scene.StarTime != nil {
+			effST = rc.Scene.StarTime.Normalize()
+		}
+		effTs := effST.ToTimestamp()
+		if effTs <= 0 {
+			effTs = charCtx.CurrentStarTimestamp
+		}
+		d.enqueueAvatarJob(avatarJob{
+			Kind:                   "actor_avatar",
+			ActorType:              domain.ActorTypeCharacter,
+			ActorID:                charCtx.ID,
+			PriorityHigh:           true,
+			RoomID:                 roomID,
+			WorldID:                wp.ID,
+			Character:              *charCtx,
+			TriggerReason:          domain.AvatarTriggerInitialSpawn,
+			AppearanceDelta:        BuildCharacterAppearanceDelta(*charCtx, wp),
+			EffectiveStarTime:      effST,
+			EffectiveStarTimestamp: effTs,
+			SceneSnapshot:          rc.Scene,
+		})
+	}()
+}
+
+func (d *SceneDirector) enqueueCharacterAvatarUpdate(
+	ctx context.Context,
+	rc domain.RoomContext,
+	char *domain.PlayerCharacterContext,
+	triggerReason, sourceMessageID string,
+	wp *domain.WorldPack,
+) {
+	if char == nil || char.ID == "" {
+		return
+	}
+	d.mu.RLock()
+	gen := d.avatarGen
+	up := d.uploader
+	d.mu.RUnlock()
+	if gen == nil || up == nil || d.avatarRepo == nil {
+		return
+	}
+	effTs := rc.Scene.StarTimestamp
+	effST := resolveWorldPackPtr(wp).DefaultStartTime()
+	if rc.Scene.StarTime != nil {
+		effST = rc.Scene.StarTime.Normalize()
+		if effTs == 0 {
+			effTs = effST.ToTimestamp()
+		}
+	} else if effTs > 0 {
+		effST = domain.StarTimeFromTimestamp(effTs)
+	}
+	d.enqueueAvatarJob(avatarJob{
+		Kind:                   "actor_avatar",
+		ActorType:              domain.ActorTypeCharacter,
+		ActorID:                char.ID,
+		PriorityHigh:           true,
+		RoomID:                 rc.RoomID,
+		WorldID:                fallbackStr(rc.WorldID, char.WorldID),
+		Character:              *char,
+		TriggerReason:          triggerReason,
+		AppearanceDelta:        BuildCharacterAppearanceDelta(*char, wp),
+		EffectiveStarTime:      effST,
+		EffectiveStarTimestamp: effTs,
+		SourceMessageID:        sourceMessageID,
+		SceneSnapshot:          rc.Scene,
+	})
+}
+
+func (d *SceneDirector) mirrorGeneratedMessagesToCirclePeers(
+	ctx context.Context,
+	roomID, speakerCharID string,
+	generated []domain.Message,
+	members []string,
+	wp *domain.WorldPack,
+) {
+	for _, m := range generated {
+		var trMap map[string]string
+		if d.transRepo != nil {
+			for _, loc := range d.ActiveRoomLocales(ctx, roomID) {
+				if loc == "" || loc == domain.DefaultLocale {
+					continue
+				}
+				if loaded, err := d.transRepo.GetTranslations(ctx, []string{m.ID}, loc); err == nil && loaded[m.ID] != "" {
+					if trMap == nil {
+						trMap = make(map[string]string)
+					}
+					trMap[loc] = loaded[m.ID]
+				}
+			}
+		}
+		for _, mid := range members {
+			if mid == speakerCharID {
+				continue
+			}
+			peerMsg := m
+			peerMsg.ID = domain.NewULID()
+			peerMsg.CharacterID = mid
+			_ = d.repo.SaveMessage(ctx, peerMsg)
+			if d.transRepo != nil {
+				for loc, tr := range trMap {
+					_ = d.transRepo.SaveTranslation(ctx, peerMsg.ID, loc, tr)
+				}
+			}
+			if d.cache != nil {
+				_ = d.cache.InvalidateRoom(ctx, roomID)
+			}
+			var avatarURL string
+			if m.SenderAvatarURL != nil {
+				avatarURL = *m.SenderAvatarURL
+			}
+			var orig string
+			if m.OriginalContent != nil {
+				orig = *m.OriginalContent
+			}
+			var senderName string
+			if m.SenderName != nil {
+				senderName = *m.SenderName
+			}
+			_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+				Type:             "message.created",
+				RoomID:           roomID,
+				MessageID:        peerMsg.ID,
+				SenderType:       peerMsg.SenderType,
+				BeatType:         peerMsg.BeatType,
+				SenderID:         peerMsg.SenderID,
+				SenderName:       senderName,
+				SenderAvatarURL:  avatarURL,
+				CharacterID:      mid,
+				SourceLocale:     peerMsg.SourceLocale,
+				Content:          peerMsg.Content,
+				CanonicalContent: peerMsg.Content,
+				OriginalContent:  orig,
+				Translations:     trMap,
+				Scene:            peerMsg.SceneSnapshot,
+				StarTimestamp:    peerMsg.StarTimestamp,
+				CreatedAt:        peerMsg.CreatedAt,
+			})
+		}
+	}
+}
+
 func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 	if job.Kind == "location_visual" {
 		if job.Location.ID == "" {
@@ -5013,7 +5312,7 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 			d.mu.Unlock()
 			return false
 		}
-		if !d.hasDailyAvatarQuotaLocked() {
+		if !d.hasDailyAvatarQuotaLocked(false) {
 			d.mu.Unlock()
 			return false
 		}
@@ -5032,10 +5331,28 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 			return false
 		}
 	}
-	if job.NPC.ID == "" {
+
+	actorType := strings.TrimSpace(job.ActorType)
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
+	}
+	actorID := strings.TrimSpace(job.ActorID)
+	if actorID == "" {
+		if actorType == domain.ActorTypeCharacter {
+			actorID = strings.TrimSpace(job.Character.ID)
+		} else {
+			actorID = strings.TrimSpace(job.NPC.ID)
+		}
+	}
+	if actorID == "" {
 		return false
 	}
-	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
+	job.ActorType = actorType
+	job.ActorID = actorID
+
+	flightKey := fmt.Sprintf("%s|%s|%s|%d", actorType, actorID, job.TriggerReason, job.EffectiveStarTimestamp)
+	cooldownKey := actorType + ":" + actorID
+	isCharPriority := actorType == domain.ActorTypeCharacter
 
 	d.mu.Lock()
 	if d.inFlightAvatar == nil {
@@ -5046,24 +5363,29 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 		return false
 	}
 	if job.TriggerReason != domain.AvatarTriggerInitialSpawn && d.avatarCooldown > 0 {
-		if lastAt, ok := d.npcAvatarCooldown[job.NPC.ID]; ok && time.Since(lastAt) < d.avatarCooldown {
+		if lastAt, ok := d.npcAvatarCooldown[cooldownKey]; ok && time.Since(lastAt) < d.avatarCooldown {
 			d.mu.Unlock()
 			return false
 		}
 	}
-	if !d.hasDailyAvatarQuotaLocked() {
+	if !d.hasDailyAvatarQuotaLocked(isCharPriority) {
 		d.mu.Unlock()
 		if d.logger != nil {
-			d.logger.Warn("avatar.daily_limit_reached", "npc_id", job.NPC.ID, "limit", d.avatarDailyLimit)
+			d.logger.Warn("avatar.daily_limit_reached", "actor_type", actorType, "actor_id", actorID, "limit", d.avatarDailyLimit)
 		}
 		return false
 	}
 	d.inFlightAvatar[flightKey] = true
 	d.mu.Unlock()
 
+	targetQueue := d.avatarQueue
+	if (job.PriorityHigh || isCharPriority) && d.highAvatarQueue != nil {
+		targetQueue = d.highAvatarQueue
+	}
+
 	d.startBgTask()
 	select {
-	case d.avatarQueue <- job:
+	case targetQueue <- job:
 		return true
 	default:
 		d.mu.Lock()
@@ -5071,17 +5393,39 @@ func (d *SceneDirector) enqueueAvatarJob(job avatarJob) bool {
 		d.mu.Unlock()
 		d.finishBgTask()
 		if d.logger != nil {
-			d.logger.Warn("avatar.queue_full_dropped", "npc_id", job.NPC.ID)
+			d.logger.Warn("avatar.queue_full_dropped", "actor_type", actorType, "actor_id", actorID)
 		}
 		return false
 	}
 }
 
-// runAvatarWorker processes queued avatar jobs strictly sequentially (concurrency = 1)
-// to protect Cloudflare Workers AI quotas while keeping chat streaming non-blocking.
+// runAvatarWorker processes queued avatar jobs strictly sequentially (concurrency = 1),
+// prioritizing high-priority player character portraits ahead of NPC/location jobs.
 func (d *SceneDirector) runAvatarWorker() {
-	for job := range d.avatarQueue {
-		d.processAvatarJob(job)
+	for {
+		if d.highAvatarQueue != nil {
+			select {
+			case job, ok := <-d.highAvatarQueue:
+				if !ok {
+					return
+				}
+				d.processAvatarJob(job)
+				continue
+			default:
+			}
+		}
+		select {
+		case job, ok := <-d.highAvatarQueue:
+			if !ok {
+				return
+			}
+			d.processAvatarJob(job)
+		case job, ok := <-d.avatarQueue:
+			if !ok {
+				return
+			}
+			d.processAvatarJob(job)
+		}
 	}
 }
 
@@ -5099,7 +5443,19 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		return
 	}
 
-	flightKey := fmt.Sprintf("%s|%s|%d", job.NPC.ID, job.TriggerReason, job.EffectiveStarTimestamp)
+	actorType := strings.TrimSpace(job.ActorType)
+	if actorType == "" {
+		actorType = domain.ActorTypeNPC
+	}
+	actorID := strings.TrimSpace(job.ActorID)
+	if actorID == "" {
+		if actorType == domain.ActorTypeCharacter {
+			actorID = strings.TrimSpace(job.Character.ID)
+		} else {
+			actorID = strings.TrimSpace(job.NPC.ID)
+		}
+	}
+	flightKey := fmt.Sprintf("%s|%s|%s|%d", actorType, actorID, job.TriggerReason, job.EffectiveStarTimestamp)
 	defer func() {
 		d.mu.Lock()
 		delete(d.inFlightAvatar, flightKey)
@@ -5110,7 +5466,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	gen := d.avatarGen
 	up := d.uploader
 	d.mu.RUnlock()
-	if gen == nil || up == nil || d.avatarRepo == nil {
+	if gen == nil || up == nil || d.avatarRepo == nil || actorID == "" {
 		return
 	}
 
@@ -5118,7 +5474,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	defer cancel()
 
 	// Avoid duplicate initial_spawn or identical timestamp+delta entry
-	existing, err := d.avatarRepo.ListNPCAvatars(ctx, job.NPC.ID, -1)
+	existing, err := d.avatarRepo.ListActorAvatars(ctx, actorType, actorID, -1)
 	if err == nil {
 		if job.TriggerReason == domain.AvatarTriggerInitialSpawn && len(existing) > 0 {
 			return
@@ -5131,41 +5487,54 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		}
 	}
 
-	if !d.tryConsumeDailyAvatarQuota() {
+	isCharPriority := actorType == domain.ActorTypeCharacter
+	if !d.tryConsumeDailyAvatarQuotaFor(isCharPriority) {
 		if d.logger != nil {
-			d.logger.Warn("avatar.daily_limit_reached", "npc_id", job.NPC.ID, "limit", d.avatarDailyLimit)
+			d.logger.Warn("avatar.daily_limit_reached", "actor_type", actorType, "actor_id", actorID, "limit", d.avatarDailyLimit)
 		}
 		return
 	}
 
-	wp := d.resolveWorldPack(ctx, fallbackStr(job.WorldID, job.NPC.WorldID))
-	seedPrompt := BuildDefaultAppearanceSeedPromptWithWorld(job.NPC, wp)
-	visualSeed := job.NPC.VisualSeed
-	if visualSeed <= 0 {
-		visualSeed = DeriveVisualSeed(job.NPC.ID)
-	}
-	_ = d.avatarRepo.UpdateNPCVisualSeed(ctx, job.NPC.ID, seedPrompt, visualSeed)
-
-	deltaForPrompt := strings.TrimSpace(job.AppearanceDelta)
-	if job.TriggerReason == domain.AvatarTriggerInitialSpawn && deltaForPrompt != "" {
-		// If initial attire was populated from Chinese AppearanceSummary (legacy/fallback),
-		// translate it literally to English; if already English (initial_attire_en), keep verbatim.
-		if containsNonASCII(deltaForPrompt) {
-			if t := d.getTranslator(); t != nil {
-				tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(20*time.Second))
-				if tr, tErr := t.Translate(tCtx, deltaForPrompt, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
-					deltaForPrompt = strings.TrimSpace(tr)
-				} else {
-					deltaForPrompt = ""
-				}
-				tCancel()
-			} else {
-				deltaForPrompt = ""
-			}
+	worldHint := job.WorldID
+	if worldHint == "" {
+		if isCharPriority {
+			worldHint = job.Character.WorldID
+		} else {
+			worldHint = job.NPC.WorldID
 		}
 	}
+	wp := d.resolveWorldPack(ctx, worldHint)
+
+	var seedPrompt string
+	var visualSeed int64
+	if isCharPriority {
+		seedPrompt = BuildCharacterAppearanceSeedPromptWithWorld(job.Character, wp)
+		visualSeed = job.Character.VisualSeed
+	} else {
+		seedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(job.NPC, wp)
+		visualSeed = job.NPC.VisualSeed
+	}
+	if visualSeed <= 0 {
+		visualSeed = DeriveVisualSeed(actorID)
+	}
+	_ = d.avatarRepo.UpdateActorVisualSeed(ctx, actorType, actorID, seedPrompt, visualSeed)
+
+	deltaForPrompt := strings.TrimSpace(job.AppearanceDelta)
+	if deltaForPrompt != "" && containsNonASCII(deltaForPrompt) {
+		if t := d.getTranslator(); t != nil {
+			tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(20*time.Second))
+			if tr, tErr := t.Translate(tCtx, deltaForPrompt, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
+				deltaForPrompt = strings.TrimSpace(tr)
+			} else if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
+				deltaForPrompt = ""
+			}
+			tCancel()
+		} else if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
+			deltaForPrompt = ""
+		}
+	}
+
 	// Resolve current live scene background context for this portrait generation/update
-	// (never persisted to npcs.appearance_seed_prompt; recorded in npc_avatars.visual_prompt for debugging).
 	locSeedPrompt := ""
 	sceneSnap := job.SceneSnapshot
 	if strings.TrimSpace(sceneSnap.Location) != "" {
@@ -5191,7 +5560,7 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	visualPrompt := BuildAvatarVisualPromptWithScene(seedPrompt, deltaForPrompt, scenePtr, locSeedPrompt, wp)
 
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
-		NPCID:            job.NPC.ID,
+		NPCID:            actorID,
 		Prompt:           visualPrompt,
 		NegativePrompt:   wp.VisualPipeline.BaseNegative,
 		Preset:           VisualPresetFullBody,
@@ -5203,19 +5572,23 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	if err != nil {
 		d.refundDailyAvatarQuota()
 		if d.logger != nil {
-			d.logger.Warn("avatar.generate_failed", "npc_id", job.NPC.ID, "reason", job.TriggerReason, "error", err.Error())
+			d.logger.Warn("avatar.generate_failed", "actor_type", actorType, "actor_id", actorID, "reason", job.TriggerReason, "error", err.Error())
 		}
 		return
 	}
 
 	avatarID := domain.NewULID()
 	ext := ImageExtensionForContentType(res.ContentType)
-	objectKey := fmt.Sprintf("npcs/%s/%d_%s.%s", job.NPC.ID, job.EffectiveStarTimestamp, avatarID, ext)
+	keyPrefix := "npcs"
+	if isCharPriority {
+		keyPrefix = "characters"
+	}
+	objectKey := fmt.Sprintf("%s/%s/%d_%s.%s", keyPrefix, actorID, job.EffectiveStarTimestamp, avatarID, ext)
 	publicURL, err := up.PutObject(ctx, objectKey, res.ContentType, res.ImageBytes)
 	if err != nil {
 		d.refundDailyAvatarQuota()
 		if d.logger != nil {
-			d.logger.Warn("avatar.r2_upload_failed", "npc_id", job.NPC.ID, "object_key", objectKey, "error", err.Error())
+			d.logger.Warn("avatar.r2_upload_failed", "actor_type", actorType, "actor_id", actorID, "object_key", objectKey, "error", err.Error())
 		}
 		return
 	}
@@ -5228,10 +5601,11 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		effST = domain.StarTimeFromTimestamp(job.EffectiveStarTimestamp)
 	}
 
-	record := domain.NPCAvatar{
+	record := domain.ActorAvatar{
 		ID:                     avatarID,
 		WorldID:                wp.ID,
-		NPCID:                  job.NPC.ID,
+		ActorType:              actorType,
+		ActorID:                actorID,
 		EffectiveStarTime:      &effST,
 		EffectiveStarTimestamp: job.EffectiveStarTimestamp,
 		ImageURL:               publicURL,
@@ -5241,26 +5615,31 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		SourceMessageID:        job.SourceMessageID,
 		CreatedAt:              now,
 	}
-	if err := d.avatarRepo.AppendNPCAvatar(ctx, record); err != nil {
+	if !isCharPriority {
+		record.NPCID = actorID
+	}
+	if err := d.avatarRepo.AppendActorAvatar(ctx, record); err != nil {
 		d.refundDailyAvatarQuota()
 		if d.logger != nil {
-			d.logger.Warn("avatar.persist_failed", "npc_id", job.NPC.ID, "error", err.Error())
+			d.logger.Warn("avatar.persist_failed", "actor_type", actorType, "actor_id", actorID, "error", err.Error())
 		}
 		return
 	}
 
 	d.mu.Lock()
-	d.npcAvatarCooldown[job.NPC.ID] = time.Now()
-	d.updateRoomSessionsLocked(job.RoomID, func(rc *domain.RoomContext) {
-		for i := range rc.NPCs {
-			if rc.NPCs[i].ID == job.NPC.ID {
-				rc.NPCs[i].AvatarURL = publicURL
-				rc.NPCs[i].AppearanceSeedPrompt = seedPrompt
-				rc.NPCs[i].VisualSeed = visualSeed
-				rc.NPCs[i].Avatars = append(rc.NPCs[i].Avatars, record)
+	d.npcAvatarCooldown[actorType+":"+actorID] = time.Now()
+	if !isCharPriority {
+		d.updateRoomSessionsLocked(job.RoomID, func(rc *domain.RoomContext) {
+			for i := range rc.NPCs {
+				if rc.NPCs[i].ID == actorID {
+					rc.NPCs[i].AvatarURL = publicURL
+					rc.NPCs[i].AppearanceSeedPrompt = seedPrompt
+					rc.NPCs[i].VisualSeed = visualSeed
+					rc.NPCs[i].Avatars = append(rc.NPCs[i].Avatars, record)
+				}
 			}
-		}
-	})
+		})
+	}
 	d.mu.Unlock()
 
 	if d.cache != nil {
@@ -5269,20 +5648,37 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 
 	publicRecord := record
 	publicRecord.VisualPrompt = ""
-	_ = d.broker.Publish(ctx, job.RoomID, domain.WSEvent{
-		Type:                   "npc.avatar.updated",
-		RoomID:                 job.RoomID,
-		NPCID:                  job.NPC.ID,
-		SenderID:               job.NPC.ID,
-		SenderName:             job.NPC.Name,
-		Avatar:                 &publicRecord,
-		AvatarURL:              publicURL,
-		EffectiveStarTimestamp: record.EffectiveStarTimestamp,
-		CreatedAt:              now,
-	})
+	if isCharPriority {
+		_ = d.broker.Publish(ctx, job.RoomID, domain.WSEvent{
+			Type:                   "character.avatar.updated",
+			RoomID:                 job.RoomID,
+			ActorType:              domain.ActorTypeCharacter,
+			ActorID:                actorID,
+			CharacterID:            actorID,
+			Avatar:                 &publicRecord,
+			AvatarURL:              publicURL,
+			EffectiveStarTimestamp: record.EffectiveStarTimestamp,
+			CreatedAt:              now,
+		})
+		d.BroadcastRoomPresence(ctx, job.RoomID)
+	} else {
+		_ = d.broker.Publish(ctx, job.RoomID, domain.WSEvent{
+			Type:                   "npc.avatar.updated",
+			RoomID:                 job.RoomID,
+			ActorType:              domain.ActorTypeNPC,
+			ActorID:                actorID,
+			NPCID:                  actorID,
+			SenderID:               actorID,
+			SenderName:             job.NPC.Name,
+			Avatar:                 &publicRecord,
+			AvatarURL:              publicURL,
+			EffectiveStarTimestamp: record.EffectiveStarTimestamp,
+			CreatedAt:              now,
+		})
+	}
 }
 
-func (d *SceneDirector) hasDailyAvatarQuotaLocked() bool {
+func (d *SceneDirector) hasDailyAvatarQuotaLocked(characterPriority bool) bool {
 	if d.avatarDailyLimit <= 0 {
 		return true
 	}
@@ -5291,13 +5687,25 @@ func (d *SceneDirector) hasDailyAvatarQuotaLocked() bool {
 		d.avatarDailyDate = today
 		d.avatarDailyCount = 0
 	}
-	return d.avatarDailyCount < d.avatarDailyLimit
+	limit := d.avatarDailyLimit
+	if characterPriority {
+		reserve := d.avatarDailyLimit / 2
+		if reserve < 10 {
+			reserve = 10
+		}
+		limit += reserve
+	}
+	return d.avatarDailyCount < limit
 }
 
 func (d *SceneDirector) tryConsumeDailyAvatarQuota() bool {
+	return d.tryConsumeDailyAvatarQuotaFor(false)
+}
+
+func (d *SceneDirector) tryConsumeDailyAvatarQuotaFor(characterPriority bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.hasDailyAvatarQuotaLocked() {
+	if !d.hasDailyAvatarQuotaLocked(characterPriority) {
 		return false
 	}
 	d.avatarDailyCount++

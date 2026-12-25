@@ -284,15 +284,20 @@ func (p *NPCPersonalityProfile) NormalizeDimensions() {
 }
 
 const (
+	ActorTypeNPC       = "npc"
+	ActorTypeCharacter = "character"
+
 	AvatarTriggerInitialSpawn      = "initial_spawn"
 	AvatarTriggerEquipmentChanged  = "equipment_changed"
 	AvatarTriggerAppearanceChanged = "appearance_changed"
 )
 
-type NPCAvatar struct {
+type ActorAvatar struct {
 	ID                     string    `json:"id"`
 	WorldID                string    `json:"world_id,omitempty"`
-	NPCID                  string    `json:"npc_id"`
+	ActorType              string    `json:"actor_type,omitempty"`
+	ActorID                string    `json:"actor_id,omitempty"`
+	NPCID                  string    `json:"npc_id,omitempty"`
 	EffectiveStarTime      *StarTime `json:"effective_star_time,omitempty"`
 	EffectiveStarTimestamp int64     `json:"effective_star_timestamp"`
 	ImageURL               string    `json:"image_url"`
@@ -302,6 +307,9 @@ type NPCAvatar struct {
 	SourceMessageID        string    `json:"source_message_id,omitempty"`
 	CreatedAt              string    `json:"created_at,omitempty"`
 }
+
+// NPCAvatar is an alias to the unified ActorAvatar timeline model.
+type NPCAvatar = ActorAvatar
 
 type NPC struct {
 	ID                         string                 `json:"id"`
@@ -344,14 +352,14 @@ type NPC struct {
 	DiscoveredStarTimestamp int64                  `json:"discovered_star_timestamp,omitempty"`
 }
 
-// ResolveNPCAvatarAt filters an NPC's append-only avatar timeline strictly to
+// ResolveAvatarAt filters an actor's append-only avatar timeline strictly to
 // effective_star_timestamp <= asOfStarTimestamp (when asOfStarTimestamp >= 0) and
 // returns the active URL plus the causally safe slice.
-func ResolveNPCAvatarAt(avatars []NPCAvatar, asOfStarTimestamp int64) (string, []NPCAvatar) {
+func ResolveAvatarAt(avatars []ActorAvatar, asOfStarTimestamp int64) (string, []ActorAvatar) {
 	if len(avatars) == 0 {
 		return "", nil
 	}
-	filtered := make([]NPCAvatar, 0, len(avatars))
+	filtered := make([]ActorAvatar, 0, len(avatars))
 	for _, av := range avatars {
 		if asOfStarTimestamp >= 0 && av.EffectiveStarTimestamp > asOfStarTimestamp {
 			continue
@@ -372,6 +380,11 @@ func ResolveNPCAvatarAt(avatars []NPCAvatar, asOfStarTimestamp int64) (string, [
 		}
 	}
 	return best.ImageURL, filtered
+}
+
+// ResolveNPCAvatarAt delegates to ResolveAvatarAt for NPC timelines.
+func ResolveNPCAvatarAt(avatars []ActorAvatar, asOfStarTimestamp int64) (string, []ActorAvatar) {
+	return ResolveAvatarAt(avatars, asOfStarTimestamp)
 }
 
 // SanitizeNPCForViewer strips unrevealed internal attributes (rpg_class, persona_prompt,
@@ -903,6 +916,10 @@ type PlayerCharacterContext struct {
 	StartingLocation     string            `json:"starting_location,omitempty"`
 	Name                 string            `json:"name,omitempty"`
 	AppearanceTemplate   string            `json:"appearance_template,omitempty"`
+	AppearanceSeedPrompt string            `json:"-"`
+	VisualSeed           int64             `json:"-"`
+	AvatarURL            string            `json:"avatar_url,omitempty"`
+	Avatars              []ActorAvatar     `json:"avatars,omitempty"`
 	Age                  int               `json:"age,omitempty"`
 	BirthStarYear        int               `json:"birth_star_year,omitempty"`
 	BirthStarTimestamp   int64             `json:"birth_star_timestamp,omitempty"`
@@ -926,12 +943,20 @@ func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 		c := *p.CurrentStarTime
 		currCopy = &c
 	}
+	var avatarsCopy []ActorAvatar
+	if len(p.Avatars) > 0 {
+		avatarsCopy = append([]ActorAvatar(nil), p.Avatars...)
+	}
 	return &PlayerCharacterContext{
 		ID:                   p.ID,
 		WorldID:              p.WorldID,
 		StartingLocation:     p.StartingLocation,
 		Name:                 p.Name,
 		AppearanceTemplate:   p.AppearanceTemplate,
+		AppearanceSeedPrompt: p.AppearanceSeedPrompt,
+		VisualSeed:           p.VisualSeed,
+		AvatarURL:            p.AvatarURL,
+		Avatars:              avatarsCopy,
 		Age:                  p.Age,
 		BirthStarYear:        p.BirthStarYear,
 		BirthStarTimestamp:   p.BirthStarTimestamp,
@@ -1061,6 +1086,63 @@ func (rc RoomContext) ActiveNPCs() []NPC {
 	return out
 }
 
+type CoLocatedTraveler struct {
+	CharacterID       string        `json:"character_id"`
+	DisplayLabel      string        `json:"display_label"`
+	KnownName         string        `json:"known_name,omitempty"`
+	Race              string        `json:"race"`
+	Gender            string        `json:"gender,omitempty"`
+	BodyType          string        `json:"body_type,omitempty"`
+	AppearanceSummary string        `json:"appearance_summary"`
+	AvatarURL         string        `json:"avatar_url,omitempty"`
+	Avatars           []ActorAvatar `json:"avatars,omitempty"`
+	StarTimestamp     int64         `json:"star_timestamp"`
+	StarTime          *StarTime     `json:"star_time,omitempty"`
+	Location          string        `json:"location"`
+	LocationID        string        `json:"location_id,omitempty"`
+	CircleID          string        `json:"circle_id,omitempty"`
+	Status            string        `json:"status"` // "in_your_circle" | "knocking_you" | "outgoing_knock" | "in_other_circle" | "solo"
+	InviteID          string        `json:"invite_id,omitempty"`
+	PendingApprovals  int           `json:"pending_approvals,omitempty"`
+	TotalApprovals    int           `json:"total_approvals,omitempty"`
+}
+
+type CircleMember struct {
+	CharacterID  string `json:"character_id"`
+	DisplayLabel string `json:"display_label"`
+	AvatarURL    string `json:"avatar_url,omitempty"`
+}
+
+type ConversationCircle struct {
+	ID           string   `json:"id"`
+	RoomID       string   `json:"room_id"`
+	WorldID      string   `json:"world_id"`
+	LocationID   string   `json:"location_id,omitempty"`
+	Location     string   `json:"location"`
+	MemberIDs    []string `json:"member_ids"`
+	SyncStarTs   int64    `json:"sync_star_timestamp"`
+	SyncStarTime StarTime `json:"sync_star_time"`
+	UpdatedAt    string   `json:"updated_at,omitempty"`
+}
+
+type CircleKnockInvite struct {
+	ID              string          `json:"id"`
+	RoomID          string          `json:"room_id"`
+	WorldID         string          `json:"world_id"`
+	LocationID      string          `json:"location_id,omitempty"`
+	Location        string          `json:"location"`
+	InitiatorID     string          `json:"initiator_id"`
+	InitiatorLabel  string          `json:"initiator_label,omitempty"`
+	TargetID        string          `json:"target_id"`
+	TargetCircleID  string          `json:"target_circle_id,omitempty"`
+	ApproverIDs     []string        `json:"approver_ids"`
+	ApprovedBy      map[string]bool `json:"approved_by"`
+	KnockMessage    string          `json:"knock_message,omitempty"`
+	KnockLocale     string          `json:"knock_locale,omitempty"`
+	InitiatorStarTs int64           `json:"initiator_star_timestamp"`
+	CreatedAt       string          `json:"created_at"`
+}
+
 type WSEvent struct {
 	Type                   string                   `json:"type"`
 	RoomID                 string                   `json:"room_id,omitempty"`
@@ -1071,8 +1153,10 @@ type WSEvent struct {
 	SenderID               string                   `json:"sender_id,omitempty"`
 	SenderName             string                   `json:"sender_name,omitempty"`
 	SenderAvatarURL        string                   `json:"sender_avatar_url,omitempty"`
+	ActorType              string                   `json:"actor_type,omitempty"`
+	ActorID                string                   `json:"actor_id,omitempty"`
 	NPCID                  string                   `json:"npc_id,omitempty"`
-	Avatar                 *NPCAvatar               `json:"avatar,omitempty"`
+	Avatar                 *ActorAvatar             `json:"avatar,omitempty"`
 	AvatarURL              string                   `json:"avatar_url,omitempty"`
 	LocationID             string                   `json:"location_id,omitempty"`
 	LocationVisual         *LocationVisual          `json:"location_visual,omitempty"`
@@ -1080,6 +1164,15 @@ type WSEvent struct {
 	EffectiveStarTimestamp int64                    `json:"effective_star_timestamp,omitempty"`
 	StarTimestamp          int64                    `json:"star_timestamp,omitempty"`
 	CharacterID            string                   `json:"character_id,omitempty"`
+	TargetCharacterID      string                   `json:"target_character_id,omitempty"`
+	InviteID               string                   `json:"invite_id,omitempty"`
+	KnockMessage           string                   `json:"knock_message,omitempty"`
+	Notice                 string                   `json:"notice,omitempty"`
+	Travelers              []CoLocatedTraveler      `json:"travelers,omitempty"`
+	Circle                 *ConversationCircle      `json:"circle,omitempty"`
+	CircleMembers          []CircleMember           `json:"circle_members,omitempty"`
+	PendingInvites         []CircleKnockInvite      `json:"pending_invites,omitempty"`
+	OutgoingInvite         *CircleKnockInvite       `json:"outgoing_invite,omitempty"`
 	CharacterName     string                   `json:"character_name,omitempty"`
 	VisibilityProfile *VisibilityProfile       `json:"visibility_profile,omitempty"`
 	IdentityCard      *IdentityCard            `json:"identity_card,omitempty"`

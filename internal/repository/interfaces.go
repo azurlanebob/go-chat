@@ -62,14 +62,24 @@ type NPCMemoryRepository interface {
 	SaveMemorySummary(ctx context.Context, mem domain.NPCMemorySummary) error
 }
 
-// NPCAvatarRepository persists and queries append-only NPC avatar timelines ordered by Star Calendar.
-type NPCAvatarRepository interface {
-	// ListNPCAvatars returns avatars for npcID. When maxStarTimestamp >= 0, enforces effective_star_timestamp <= maxStarTimestamp.
-	ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.NPCAvatar, error)
-	ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.NPCAvatar, error)
-	AppendNPCAvatar(ctx context.Context, avatar domain.NPCAvatar) error
+// ActorAvatarRepository (also aliased as NPCAvatarRepository) persists and queries unified
+// append-only actor_avatars timelines (npc & character) ordered by Star Calendar.
+type ActorAvatarRepository interface {
+	// ListActorAvatars returns avatars for (actorType, actorID). When maxStarTimestamp >= 0, enforces effective_star_timestamp <= maxStarTimestamp.
+	ListActorAvatars(ctx context.Context, actorType, actorID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error)
+	ListActorAvatarsBatch(ctx context.Context, actorType string, actorIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error)
+	AppendActorAvatar(ctx context.Context, avatar domain.ActorAvatar) error
+	UpdateActorVisualSeed(ctx context.Context, actorType, actorID, appearanceSeedPrompt string, visualSeed int64) error
+
+	// Backward-compatible NPC wrapper methods
+	ListNPCAvatars(ctx context.Context, npcID string, maxStarTimestamp int64) ([]domain.ActorAvatar, error)
+	ListNPCAvatarsBatch(ctx context.Context, npcIDs []string, maxStarTimestamp int64) (map[string][]domain.ActorAvatar, error)
+	AppendNPCAvatar(ctx context.Context, avatar domain.ActorAvatar) error
 	UpdateNPCVisualSeed(ctx context.Context, npcID, appearanceSeedPrompt string, visualSeed int64) error
 }
+
+// NPCAvatarRepository aliases ActorAvatarRepository for compatibility.
+type NPCAvatarRepository = ActorAvatarRepository
 
 // ObjectUploader uploads generated binary assets to S3-compatible object storage (e.g. Cloudflare R2).
 type ObjectUploader interface {
