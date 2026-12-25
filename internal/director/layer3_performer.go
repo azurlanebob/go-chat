@@ -173,7 +173,7 @@ func buildPublicBeatContext(prior []SceneBeatOutput, beatNames map[string]string
 		return ""
 	}
 	var sb strings.Builder
-	sb.WriteString("Earlier public beats in this same round (react naturally to these visible actions and words):\n")
+	sb.WriteString("Earlier public beats ALREADY performed in this same round (do NOT repeat or re-narrate them; continue forward with ONLY your own assigned beat):\n")
 	for _, b := range prior {
 		name := beatNames[b.SpeakerID]
 		if name == "" {
@@ -368,6 +368,8 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 func buildSceneBeatsJSONSchema(planned []BeatPlan) map[string]any {
 	speakerSeen := make(map[string]bool, len(planned)+1)
 	speakerIDs := make([]string, 0, len(planned)+1)
+	beatTypeSeen := make(map[string]bool, len(planned)+1)
+	beatTypes := make([]string, 0, len(planned)+1)
 	for _, b := range planned {
 		id := strings.TrimSpace(b.SpeakerID)
 		if b.BeatType == BeatTypeNarrator {
@@ -377,42 +379,56 @@ func buildSceneBeatsJSONSchema(planned []BeatPlan) map[string]any {
 			speakerSeen[id] = true
 			speakerIDs = append(speakerIDs, id)
 		}
+		bt := string(b.BeatType)
+		if bt != "" && !beatTypeSeen[bt] {
+			beatTypeSeen[bt] = true
+			beatTypes = append(beatTypes, bt)
+		}
 	}
 	speakerProp := map[string]any{"type": "string"}
 	if len(speakerIDs) > 0 {
 		speakerProp["enum"] = speakerIDs
 	}
+	if len(beatTypes) == 0 {
+		beatTypes = []string{
+			string(BeatTypeNarrator),
+			string(BeatTypeDialogue),
+			string(BeatTypeActionOnly),
+			string(BeatTypeInterrupt),
+		}
+	}
+
+	beatsArraySchema := map[string]any{
+		"type": "array",
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"beat_type": map[string]any{
+					"type": "string",
+					"enum": beatTypes,
+				},
+				"speaker_id":       speakerProp,
+				"action":           map[string]any{"type": "string"},
+				"dialogue":         map[string]any{"type": []string{"string", "null"}},
+				"internal_thought": map[string]any{"type": "string"},
+				"affinity_delta":   map[string]any{"type": "integer"},
+				"impression_tags": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
+			},
+			"required": []string{"beat_type", "speaker_id", "action", "dialogue"},
+		},
+	}
+	if len(planned) > 0 {
+		beatsArraySchema["minItems"] = len(planned)
+		beatsArraySchema["maxItems"] = len(planned)
+	}
 
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"beats": map[string]any{
-				"type": "array",
-				"items": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"beat_type": map[string]any{
-							"type": "string",
-							"enum": []string{
-								string(BeatTypeNarrator),
-								string(BeatTypeDialogue),
-								string(BeatTypeActionOnly),
-								string(BeatTypeInterrupt),
-							},
-						},
-						"speaker_id":       speakerProp,
-						"action":           map[string]any{"type": "string"},
-						"dialogue":         map[string]any{"type": []string{"string", "null"}},
-						"internal_thought": map[string]any{"type": "string"},
-						"affinity_delta":   map[string]any{"type": "integer"},
-						"impression_tags": map[string]any{
-							"type":  "array",
-							"items": map[string]any{"type": "string"},
-						},
-					},
-					"required": []string{"beat_type", "speaker_id", "action", "dialogue"},
-				},
-			},
+			"beats": beatsArraySchema,
 		},
 		"required": []string{"beats"},
 	}
@@ -430,10 +446,19 @@ func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutp
 	if len(payload.Beats) == 0 {
 		return nil, fmt.Errorf("scene_beats returned 0 beats")
 	}
+	if len(planned) > 0 && len(payload.Beats) != len(planned) {
+		return nil, fmt.Errorf("scene_beats returned %d beats, expected strictly %d matching planned beats", len(payload.Beats), len(planned))
+	}
 
-	allowedSpeakers := make(map[string]bool, len(planned))
+	expectedSpeakers := make(map[string]int, len(planned))
+	expectedPairs := make(map[string]int, len(planned))
 	for _, p := range planned {
-		allowedSpeakers[p.SpeakerID] = true
+		sid := strings.TrimSpace(p.SpeakerID)
+		if p.BeatType == BeatTypeNarrator {
+			sid = "narrator"
+		}
+		expectedSpeakers[sid]++
+		expectedPairs[sid+"|"+string(p.BeatType)]++
 	}
 
 	out := make([]SceneBeatOutput, 0, len(payload.Beats))
@@ -443,8 +468,17 @@ func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutp
 		}
 		if b.BeatType == BeatTypeNarrator {
 			b.SpeakerID = "narrator"
-		} else if !allowedSpeakers[b.SpeakerID] {
-			return nil, fmt.Errorf("beat[%d] unauthorized speaker_id %q", i, b.SpeakerID)
+		}
+		if len(planned) > 0 {
+			if expectedSpeakers[b.SpeakerID] <= 0 {
+				return nil, fmt.Errorf("beat[%d] unauthorized or duplicate speaker_id %q", i, b.SpeakerID)
+			}
+			pairKey := b.SpeakerID + "|" + string(b.BeatType)
+			if expectedPairs[pairKey] <= 0 {
+				return nil, fmt.Errorf("beat[%d] beat_type %q does not match planned beat for speaker_id %q", i, b.BeatType, b.SpeakerID)
+			}
+			expectedSpeakers[b.SpeakerID]--
+			expectedPairs[pairKey]--
 		}
 		if b.BeatType == BeatTypeActionOnly {
 			b.Dialogue = nil
@@ -509,10 +543,15 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		roleplayStyle = "寫實沉浸式世界觀風格"
 	}
 	sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；依多語系英語基準規則以自然英文撰寫 action 與 dialogue。\n", roleplayStyle))
+	if len(beats) == 1 {
+		sb.WriteString("\n[STRICT BEAT COUNT]\nOutput EXACTLY 1 beat in the \"beats\" array matching Planned Beat #1 (exact speaker_id and beat_type). Do NOT add extra beats, do NOT write actions or dialogue for the player or any other character, and do NOT repeat events already performed in earlier beats.\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("\n[STRICT BEAT COUNT]\nOutput EXACTLY %d beats in the \"beats\" array — strictly 1-to-1 matching the Planned Beats below (exact speaker_id and beat_type). Do NOT invent extra beats, do NOT duplicate any speaker, do NOT write actions or dialogue for the player or unscheduled characters, and do NOT repeat events already performed in earlier beats.\n", len(beats)))
+	}
 	sb.WriteString("\n[Planned Beats & Per-Character Constraints]\n")
 	for i, b := range beats {
 		if b.BeatType == BeatTypeNarrator {
-			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write concise evocative English narration ONLY in %s without moral lecturing; NEVER speak for characters or leak hidden player names/traits.)\n",
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write 1-2 sentences of concise evocative English environment/atmosphere narration ONLY in %s without moral lecturing; NEVER speak dialogue for any character, NEVER narrate multi-turn NPC exchanges or player reactions, and NEVER leak hidden player names/traits.)\n",
 				i+1, b.BeatType, b.Cue, roleplayStyle))
 			continue
 		}

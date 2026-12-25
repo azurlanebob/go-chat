@@ -365,3 +365,70 @@ func TestLayer1GatekeeperDeflectsPromptInjectionAndAssetTransition(t *testing.T)
 		t.Fatalf("expected Layer 1 FactNotes guarding ownership & prompt injection, got %+v", qcs.streamed)
 	}
 }
+
+func TestLayer3RejectsExcessDuplicateBeatsAndMismatchedBeatType(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+
+	charID := "char-dup-guard"
+	startST := domain.StarTime{Year: 1101, Month: 1, Day: 29, Hour: 14, Minute: 34}
+	_ = repo.SaveCharacterVisibility(context.Background(), domain.PlayerCharacterContext{
+		ID:                   charID,
+		Name:                 "亞瑟",
+		CurrentStarTime:      &startST,
+		CurrentStarTimestamp: startST.ToTimestamp(),
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			AppearanceNotes: "身披舊斗篷",
+		},
+	})
+	// Asymmetric knowledge forces 2 isolated single-beat groups (innkeeper + knight)
+	_ = repo.SaveNPCKnowledge(context.Background(), domain.NPCKnowledgeFact{
+		ID:                   domain.NewULID(),
+		NPCID:                "npc-innkeeper",
+		TargetCharID:         charID,
+		FactCategory:         "identity",
+		FactContent:          "真實姓名是亞瑟",
+		SourceType:           "self_disclosed",
+		SourceActorName:      "亞瑟",
+		LearnedStarTimestamp: startST.ToTimestamp(),
+	})
+
+	qcs := &queueCompleterStreamer{
+		layer3Resps: []string{
+			// Group 1 attempt 1: LLM erroneously emits 4 beats for a single planned beat -> must be rejected & retried
+			`{"beats":[` +
+				`{"beat_type":"dialogue","speaker_id":"npc-innkeeper","action":"steps closer","dialogue":"First line."},` +
+				`{"beat_type":"action_only","speaker_id":"npc-innkeeper","action":"grips the counter","dialogue":null},` +
+				`{"beat_type":"action_only","speaker_id":"npc-innkeeper","action":"glances at the traveler","dialogue":null},` +
+				`{"beat_type":"dialogue","speaker_id":"npc-innkeeper","action":"exhales","dialogue":"Fourth line."}` +
+				`]}`,
+			// Group 1 attempt 2 (retry): strictly 1 beat matching planned dialogue
+			`{"beats":[{"beat_type":"dialogue","speaker_id":"npc-innkeeper","action":"nods calmly","dialogue":"Take a seat by the hearth."}]}`,
+			// Group 2 attempt 1: LLM returns mismatched beat_type (action_only instead of planned dialogue) -> must be rejected & retried
+			`{"beats":[{"beat_type":"action_only","speaker_id":"npc-knight","action":"rests his hand on his hilt","dialogue":null}]}`,
+			// Group 2 attempt 2 (retry): strictly 1 beat matching planned dialogue
+			`{"beats":[{"beat_type":"dialogue","speaker_id":"npc-knight","action":"leans back","dialogue":"Keep your eyes open tonight."}]}`,
+		},
+	}
+	d := director.NewSceneDirector(repo, mem, mem, qcs, 3, nil)
+	defer d.WaitBackgroundTasks()
+	d.SetCompleter(qcs)
+
+	msgs, err := d.HandleUserMessageWithCharacter(context.Background(), "tavern-1", "u1", "亞瑟", charID, nil, "各位，今晚外頭風雨交加，我們好好談談。")
+	if err != nil {
+		t.Fatalf("expected retry to recover from excess/mismatched beats, got %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected strictly 2 messages (1 per planned beat), got %d: %+v", len(msgs), msgs)
+	}
+	if len(qcs.layer3Calls) != 4 {
+		t.Fatalf("expected 4 total Layer 3 calls (1 retry per group), got %d", len(qcs.layer3Calls))
+	}
+	if !strings.Contains(qcs.layer3Calls[1], "expected strictly 1") {
+		t.Fatalf("expected Group 1 retry prompt to include strict beat count error, got:\n%s", qcs.layer3Calls[1])
+	}
+	if !strings.Contains(qcs.layer3Calls[3], "does not match planned beat") {
+		t.Fatalf("expected Group 2 retry prompt to include beat_type mismatch error, got:\n%s", qcs.layer3Calls[3])
+	}
+}
