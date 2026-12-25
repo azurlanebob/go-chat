@@ -3,10 +3,13 @@ package director_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/azurlanebob/go-chat/internal/director"
 	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
 )
 
 func TestShouldSkipExtraction(t *testing.T) {
@@ -164,4 +167,95 @@ func TestApplyExtractionDeltaAppendOnlyTimestampsSuspectedAndPersonality(t *test
 		t.Fatalf("expected knight suspicions > 0 and child suspicions == 0, got knight=%d child=%d", knightSuspicions, childSuspicions)
 	}
 	_ = context.Background()
+}
+
+func TestApplyExtractionDeltaDeduplicatesAndRetainsTieredPromptContext(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館"},
+		NPCs: []domain.NPC{
+			{ID: "npc-knight", Name: "流浪劍士・雷恩", IsActive: true},
+			{ID: "npc-newcomer", Name: "旅人學徒・米洛", IsActive: true},
+		},
+	}
+	char := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000009",
+		Name: "亞瑟",
+		IdentityCard: domain.IdentityCard{
+			Names: domain.CardEntryList{{Value: "亞瑟", Status: domain.CardStatusConfirmed}},
+		},
+	}
+
+	// npc-knight already heard 亞瑟 via self-disclosure AND has 8 newer story facts (> old 6-item limit)
+	knightKnowledge := []domain.NPCKnowledgeFact{}
+	for i := 8; i >= 1; i-- {
+		knightKnowledge = append(knightKnowledge, domain.NPCKnowledgeFact{
+			ID:           fmt.Sprintf("k-story-%d", i),
+			WorldID:      domain.DefaultWorldID,
+			NPCID:        "npc-knight",
+			TargetCharID: char.ID,
+			FactCategory: "story",
+			FactContent:  fmt.Sprintf("目擊現場事件 #%d", i),
+			SourceType:   "observed",
+		})
+	}
+	knightKnowledge = append(knightKnowledge, domain.NPCKnowledgeFact{
+		ID:           "k-id-1",
+		WorldID:      domain.DefaultWorldID,
+		NPCID:        "npc-knight",
+		TargetCharID: char.ID,
+		FactCategory: "identity",
+		FactContent:  "自報姓名為「亞瑟」",
+		SourceType:   "self_disclosed",
+	})
+	inRoomKnowledge := map[string][]domain.NPCKnowledgeFact{
+		"npc-knight":   knightKnowledge,
+		"npc-newcomer": nil,
+	}
+
+	_, userPrompt := director.BuildExtractionPromptsWithWorld(char, room, nil, "叫我亞瑟就好", inRoomKnowledge, nil)
+	if !strings.Contains(userPrompt, "自報姓名為「亞瑟」") {
+		t.Fatalf("expected tiered extraction prompt to retain core identity fact beyond 6-item limit, got:\n%s", userPrompt)
+	}
+
+	delta := &director.ExtractionDelta{ClaimedName: "亞瑟"}
+	_, _, addedFacts, hasChanges := director.ApplyExtractionDeltaWithKnowledge(char, delta, room, "user-1", "2026-12-25T00:00:00Z", nil, inRoomKnowledge)
+	if !hasChanges || len(addedFacts) != 1 || addedFacts[0].NPCID != "npc-newcomer" {
+		t.Fatalf("expected only uninformed npc-newcomer to receive claimed name fact, got hasChanges=%v facts=%+v", hasChanges, addedFacts)
+	}
+}
+
+func TestMemoryRepoSaveNPCKnowledgeDeduplicatesSpamPreservingSources(t *testing.T) {
+	repo := repository.NewMemoryMessageRepository()
+	ctx := context.Background()
+
+	fact1 := domain.NPCKnowledgeFact{
+		ID:           "f1",
+		WorldID:      domain.DefaultWorldID,
+		NPCID:        "npc-innkeeper",
+		TargetCharID: "char-1",
+		FactCategory: "identity",
+		FactContent:  "自稱名為「亞瑟」",
+		SourceType:   "self_disclosed",
+	}
+	factDup := fact1
+	factDup.ID = "f2"
+	factDup.FactContent = " 自稱名為「亞瑟」 "
+
+	factGossip := fact1
+	factGossip.ID = "f3"
+	factGossip.SourceType = "npc_gossip"
+	factGossip.SourceActorName = "雷恩"
+
+	_ = repo.SaveNPCKnowledge(ctx, fact1)
+	_ = repo.SaveNPCKnowledge(ctx, factDup)
+	_ = repo.SaveNPCKnowledge(ctx, factGossip)
+
+	got, err := repo.ListNPCKnowledgeInWorld(ctx, domain.DefaultWorldID, "npc-innkeeper", "char-1", 0)
+	if err != nil {
+		t.Fatalf("ListNPCKnowledgeInWorld failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected duplicate self_disclosed skipped and npc_gossip preserved (total 2), got %d: %+v", len(got), got)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -672,6 +673,32 @@ func (r *TiDBMessageRepository) SaveNPCKnowledge(ctx context.Context, fact domai
 		visibility = domain.KnowledgeVisibilityCharacter
 	}
 
+	dupRows, err := r.db.QueryContext(ctx, `
+		SELECT COALESCE(world_id, 'world_medieval'), npc_id, target_character_id, COALESCE(visibility, 'character'),
+		       fact_category, fact_content, source_type, COALESCE(is_suspected, 0)
+		FROM npc_character_knowledge
+		WHERE world_id = ? AND npc_id = ? AND target_character_id = ? AND COALESCE(visibility, 'character') = ?
+		  AND fact_category = ? AND source_type = ? AND COALESCE(is_suspected, 0) = ?
+		ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
+		LIMIT 100
+	`, worldID, fact.NPCID, fact.TargetCharID, visibility, fact.FactCategory, fact.SourceType, fact.IsSuspected)
+	if err == nil {
+		var existing []domain.NPCKnowledgeFact
+		for dupRows.Next() {
+			var ef domain.NPCKnowledgeFact
+			if scanErr := dupRows.Scan(
+				&ef.WorldID, &ef.NPCID, &ef.TargetCharID, &ef.Visibility,
+				&ef.FactCategory, &ef.FactContent, &ef.SourceType, &ef.IsSuspected,
+			); scanErr == nil {
+				existing = append(existing, ef)
+			}
+		}
+		_ = dupRows.Close()
+		if domain.IsDuplicateNPCKnowledgeFact(existing, fact) {
+			return nil
+		}
+	}
+
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO npc_character_knowledge (
 			id, world_id, npc_id, target_character_id, visibility, fact_category, fact_content,
@@ -700,26 +727,41 @@ func (r *TiDBMessageRepository) ListNPCKnowledgeInWorld(ctx context.Context, wor
 		rows *sql.Rows
 		err  error
 	)
+	const cols = `id, COALESCE(world_id, 'world_medieval') AS world_id, npc_id, target_character_id, COALESCE(visibility, 'character') AS visibility,
+			       fact_category, fact_content, source_type, COALESCE(source_actor_id, '') AS source_actor_id, source_actor_name,
+			       COALESCE(room_id, '') AS room_id, learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0) AS learned_star_timestamp, COALESCE(is_suspected, 0) AS is_suspected`
 	if asOfStarTimestamp > 0 {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, COALESCE(world_id, 'world_medieval'), npc_id, target_character_id, COALESCE(visibility, 'character'),
-			       fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name,
-			       COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			(SELECT `+cols+`
 			FROM npc_character_knowledge
 			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world') AND (learned_star_timestamp = 0 OR learned_star_timestamp <= ?)
+			  AND (fact_category IN ('identity', 'suspicion') OR COALESCE(is_suspected, 0) = 1)
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
-			LIMIT 40
-		`, worldID, npcID, targetCharacterID, asOfStarTimestamp)
+			LIMIT 40)
+			UNION ALL
+			(SELECT `+cols+`
+			FROM npc_character_knowledge
+			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world') AND (learned_star_timestamp = 0 OR learned_star_timestamp <= ?)
+			  AND fact_category NOT IN ('identity', 'suspicion') AND COALESCE(is_suspected, 0) = 0
+			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
+			LIMIT 40)
+		`, worldID, npcID, targetCharacterID, asOfStarTimestamp, worldID, npcID, targetCharacterID, asOfStarTimestamp)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, COALESCE(world_id, 'world_medieval'), npc_id, target_character_id, COALESCE(visibility, 'character'),
-			       fact_category, fact_content, source_type, COALESCE(source_actor_id, ''), source_actor_name,
-			       COALESCE(room_id, ''), learned_at, learned_star_time, COALESCE(learned_star_timestamp, 0), COALESCE(is_suspected, 0)
+			(SELECT `+cols+`
 			FROM npc_character_knowledge
 			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world')
+			  AND (fact_category IN ('identity', 'suspicion') OR COALESCE(is_suspected, 0) = 1)
 			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
-			LIMIT 40
-		`, worldID, npcID, targetCharacterID)
+			LIMIT 40)
+			UNION ALL
+			(SELECT `+cols+`
+			FROM npc_character_knowledge
+			WHERE world_id = ? AND npc_id = ? AND (target_character_id = ? OR visibility = 'world')
+			  AND fact_category NOT IN ('identity', 'suspicion') AND COALESCE(is_suspected, 0) = 0
+			ORDER BY learned_star_timestamp DESC, learned_at DESC, id DESC
+			LIMIT 40)
+		`, worldID, npcID, targetCharacterID, worldID, npcID, targetCharacterID)
 	}
 	if err != nil {
 		return nil, err
@@ -762,7 +804,19 @@ func (r *TiDBMessageRepository) ListNPCKnowledgeInWorld(ctx context.Context, wor
 		}
 		facts = append(facts, f)
 	}
-	return facts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(facts, func(i, j int) bool {
+		if facts[i].LearnedStarTimestamp != facts[j].LearnedStarTimestamp {
+			return facts[i].LearnedStarTimestamp > facts[j].LearnedStarTimestamp
+		}
+		if facts[i].LearnedAt != facts[j].LearnedAt {
+			return facts[i].LearnedAt > facts[j].LearnedAt
+		}
+		return facts[i].ID > facts[j].ID
+	})
+	return facts, nil
 }
 
 func (r *TiDBMessageRepository) GetRoomScene(ctx context.Context, roomID string) (*domain.SceneSnapshot, error) {

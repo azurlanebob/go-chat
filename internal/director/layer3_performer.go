@@ -600,7 +600,7 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			sb.WriteString("   Recent private internal thoughts (backend-only continuity, NEVER speak aloud): " + strings.Join(thoughts, " | ") + "\n")
 		}
 		if speaker != nil {
-			facts := npcFacts[npc.ID]
+			facts := domain.SelectTieredNPCKnowledge(npcFacts[npc.ID], 10, 8)
 			if len(facts) == 0 {
 				sb.WriteString(fmt.Sprintf("   Known facts about %s (%s): NONE — do NOT reveal unknown real name, exact age, or hidden abilities.\n", actorLabel, eraLabel))
 			} else {
