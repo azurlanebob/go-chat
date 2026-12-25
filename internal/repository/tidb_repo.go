@@ -629,15 +629,6 @@ func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, ch
 				Note:             "故事中自報姓名",
 			})
 		}
-		if !hasEntryVal(card.Titles, value) {
-			card.Titles = append(card.Titles, domain.CardEntry{
-				Value:            value,
-				Status:           status,
-				RecordedAt:       nowIso,
-				RecordedStarTime: &norm,
-				Note:             "自報稱呼",
-			})
-		}
 	} else {
 		status := domain.CardStatusConfirmed
 		if suspected {

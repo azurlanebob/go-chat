@@ -330,3 +330,98 @@ func TestApplyExtractionDeltaSplitsJoinedEquipmentAndFiltersBodyDescriptors(t *t
 		t.Fatalf("expected changes and NPC facts, got changes=%d facts=%d", len(changes), len(facts))
 	}
 }
+
+func TestApplyExtractionDeltaPreventsSuspicionsAndOtherNPCIssuesFromPollutingCard(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "forest-1",
+		Scene:  domain.SceneSnapshot{Location: "森林深處"},
+		NPCs: []domain.NPC{
+			{
+				ID:       "npc-hongya",
+				Name:     "紅亞",
+				IsActive: true,
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 70,
+				},
+			},
+		},
+	}
+
+	char := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000038",
+		Name: "維亞",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			AppearanceNotes: "小麥色皮膚，身材勻稱",
+			VisibleEquipment: domain.CardEntryList{
+				{Value: "弓", Status: domain.CardStatusConfirmed},
+			},
+		},
+		IdentityCard: domain.IdentityCard{
+			Names:  domain.CardEntryList{{Value: "維亞", Status: domain.CardStatusConfirmed}},
+			Titles: domain.CardEntryList{{Value: "森林部族族長之女", Status: domain.CardStatusConfirmed}},
+		},
+	}
+
+	sysPrompt, _ := director.BuildExtractionPromptsWithWorld(char, room, nil, "樹下蜷縮著一名被強暴而沒有穿衣服的女孩", nil, nil)
+	if !strings.Contains(sysPrompt, "主角 vs 他人嚴格隔離") || !strings.Contains(sysPrompt, "嚴禁藉 suspicions 憑空新增") {
+		t.Fatalf("expected strict isolation & suspicion constraints in system prompt")
+	}
+
+	delta := &director.ExtractionDelta{
+		Additions: []director.ExtractedAddition{
+			{Target: "titles", Value: "被強暴而沒有穿衣服", Status: "suspected", FactCategory: "identity"},
+			{Target: "titles", Value: "坦露的胸膛", Status: "suspected", FactCategory: "identity"},
+			{Target: "visible_equipment", Value: "被強暴而沒有穿衣服", Status: "confirmed", FactCategory: "equipment"},
+			{Target: "items", Value: "弓、灣刀、小腰包", Status: "confirmed", FactCategory: "equipment"},
+			{Target: "items", Value: "兩名女戰士護衛（紅亞 Hongya、拉哈 Rahah）", Status: "confirmed", FactCategory: "equipment"},
+			{Target: "items", Value: "腰包內裝有基本物品，包含金錢，但未指定具體金額。", Status: "confirmed", FactCategory: "equipment"},
+		},
+		Suspicions: []director.ExtractedSuspicion{
+			{FactContent: "現場出現未著衣物的受難女孩", CardTarget: "titles", CardValue: "被強暴而沒有穿衣服", Note: "不應新增"},
+			{FactContent: "意外空目標", CardTarget: "", CardValue: "奇怪的隱式稱號", Note: "不應落入 default titles"},
+			{FactContent: "外觀疑點", CardTarget: "appearance", CardValue: "衣衫不整", Note: "不應落入 default titles"},
+		},
+	}
+
+	updated, _, facts, ok := director.ApplyExtractionDeltaWithKnowledge(char, delta, room, "user-1", "2026-12-25T16:00:00Z", nil, nil)
+	if !ok {
+		t.Fatalf("expected changes from valid split items and NPC suspicion facts")
+	}
+
+	// 1. Titles must remain clean: only existing "森林部族族長之女"
+	if len(updated.IdentityCard.Titles) != 1 || updated.IdentityCard.Titles[0].Value != "森林部族族長之女" {
+		t.Fatalf("expected titles to stay unpolluted, got %+v", updated.IdentityCard.Titles)
+	}
+
+	// 2. AppearanceNotes must not be polluted by assault/event clause
+	if strings.Contains(updated.VisibilityProfile.AppearanceNotes, "強暴") {
+		t.Fatalf("expected appearance_notes to reject assault narrative, got %q", updated.VisibilityProfile.AppearanceNotes)
+	}
+
+	// 3. Items must be split cleanly ("弓", "灣刀", "小腰包") with guards & descriptive sentences rejected
+	gotItems := make([]string, 0, len(updated.IdentityCard.Items))
+	for _, it := range updated.IdentityCard.Items {
+		gotItems = append(gotItems, it.Value)
+	}
+	wantItems := []string{"弓", "灣刀", "小腰包"}
+	if len(gotItems) != len(wantItems) {
+		t.Fatalf("expected split items %v, got %v", wantItems, gotItems)
+	}
+	for i := range wantItems {
+		if gotItems[i] != wantItems[i] {
+			t.Fatalf("items[%d] = %q, want %q (all=%v)", i, gotItems[i], wantItems[i], gotItems)
+		}
+	}
+
+	// 4. Skeptical NPC still receives suspicion observations without polluting character card
+	var suspFacts int
+	for _, f := range facts {
+		if f.FactCategory == "suspicion" && f.NPCID == "npc-hongya" {
+			suspFacts++
+		}
+	}
+	if suspFacts == 0 {
+		t.Fatalf("expected high-suspicion NPC to still receive suspicion observations")
+	}
+}

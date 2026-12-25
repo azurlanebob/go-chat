@@ -116,12 +116,15 @@ func BuildExtractionPromptsWithWorld(
 
 【嚴格過濾鐵則】
 1. 假設、玩笑、疑問、轉述他人、模糊未定（例如「要是我會某種絕技就好了」「你覺得我像不像…」「聽說某處有個…」）一律不可改卡！請回傳 {"skip": true}。
-2. 支援上下文接續確認（例如 NPC 剛問「你會某項技能？」、玩家答「對，以前在學院／組織學過」➔ 可抽取對應 skill 與 origin）。
-3. 不可刪除舊項目：身分轉變或送出／丟棄物品請填入 transitions，系統會自動標記為 historical 保留歷史。
-4. 不可臆測未提及的設定；若設定有矛盾（例如外觀與自稱身分明顯反差，或與先前記憶衝突），請同時列入 suspicions。
-5. visible_equipment 僅能填入「單一」具體穿戴或手持之武器／防具／隨身物品名稱（若有多件裝備請拆成多筆獨立 additions，嚴禁用頓號「、」或逗號「，,」串接）；若該裝備已列於「外顯裝備」清單中請勿重複抽取。
-6. 嚴禁將純身體部位、膚色、髮型、體態或裸露／未著衣物狀態（如「坦露的胸膛」「未著衣物」「小麥色皮膚」「傷疤」）填入 visible_equipment；所有純身體外觀描述一律歸入 appearance_notes。
-7. 只輸出純 JSON，不要附加任何 Markdown 說明文字，格式如下：
+2. 主角 vs 他人嚴格隔離：僅抽取「玩家操控主角本人」明確獲得、穿戴、自稱或發生的設定；絕對禁止把場景旁白、其他在場 NPC（例如被害人、路人、護衛、同伴）的外觀、穿著／裸露狀態、受傷或遭遇抽進主角的身份卡或外顯裝備。
+3. 支援上下文接續確認（例如 NPC 剛問「你會某項技能？」、玩家答「對，以前在學院／組織學過」➔ 可抽取對應 skill 與 origin）。
+4. 不可刪除舊項目：身分轉變或送出／丟棄物品請填入 transitions，系統會自動標記為 historical 保留歷史。
+5. 不可臆測未提及的設定；若設定有矛盾（例如外觀與自稱身分明顯反差，或與先前記憶衝突），請同時列入 suspicions。
+6. titles 僅能填入正式稱號、頭銜、封號或外號（如「聖騎士」「屠龍者」）；嚴禁將衣著或裸露狀態（如「沒有穿衣服」「坦露的胸膛」）、身體特徵、人名或遭遇事件句填入 titles。
+7. visible_equipment 與 items 僅能填入「單一」具體穿戴、手持或隨身攜帶的實體裝備／道具名稱（多件物品請拆成多筆獨立 additions，嚴禁用頓號「、」或逗號「，,」串接，也禁止寫成描述整句）；嚴禁將人物／NPC／護衛同伴（如「兩名女戰士護衛」）填入 items 或 visible_equipment。
+8. 嚴禁將純身體部位、膚色、髮型、體態或裸露／未著衣物狀態（如「坦露的胸膛」「未著衣物」「沒有穿衣服」「小麥色皮膚」「傷疤」）填入 visible_equipment 或 items；僅屬主角本人的純身體外觀描述一律歸入 appearance_notes。
+9. suspicions 僅能針對玩家身份卡或外顯裝備上「已存在」的條目標記疑點（或透過 fact_content 記錄在場 NPC 的觀察疑點），嚴禁藉 suspicions 憑空新增原本不存在的新稱號或物品。
+10. 只輸出純 JSON，不要附加任何 Markdown 說明文字，格式如下：
 {
   "skip": false,
   "claimed_name": "",
@@ -296,6 +299,9 @@ func ApplyExtractionDeltaWithKnowledge(
 
 		if add.Target == "visible_equipment" {
 			for _, itemVal := range splitVisibleEquipmentValues(val) {
+				if isEventOrAssailantNarrative(itemVal) {
+					continue
+				}
 				targetSection := "visible_equipment"
 				if isAppearanceOnlyDescriptor(itemVal) {
 					if status != domain.CardStatusConfirmed {
@@ -334,6 +340,56 @@ func ApplyExtractionDeltaWithKnowledge(
 					)...)
 				}
 			}
+			continue
+		}
+
+		if add.Target == "items" {
+			if isInvalidItemDescriptor(val) {
+				continue
+			}
+			for _, itemVal := range splitVisibleEquipmentValues(val) {
+				if isInvalidItemDescriptor(itemVal) {
+					continue
+				}
+				entry := domain.CardEntry{
+					Value:            itemVal,
+					Status:           status,
+					RecordedAt:       nowRFC3339,
+					RecordedStarTime: starTimePtr,
+					Note:             strings.TrimSpace(add.Note),
+				}
+				addedToCard, secName := appendToSection(updated, "items", entry)
+				if addedToCard {
+					cardChanged = true
+					changes = append(changes, domain.CharacterCardChange{
+						Section: secName,
+						Value:   itemVal,
+						Action:  "added",
+						Status:  status,
+					})
+					facts = append(facts, buildRoomNPCFacts(
+						room,
+						updated.ID,
+						normalizeFactCategory(add.FactCategory, secName),
+						formatFactContent(secName, itemVal),
+						factSourceForSection(secName),
+						senderID,
+						actorDisplayForKnowledge,
+						nowRFC3339,
+						starTimePtr,
+						starTs,
+						status == domain.CardStatusSuspected,
+					)...)
+				}
+			}
+			continue
+		}
+
+		if add.Target == "titles" && isInvalidTitleDescriptor(val) {
+			continue
+		}
+
+		if add.Target == "appearance_notes" && isEventOrAssailantNarrative(val) {
 			continue
 		}
 
@@ -507,30 +563,30 @@ func ApplyExtractionDeltaWithKnowledge(
 		}
 	}
 
-	// 4. Handle suspicions (mark card entries suspected + write suspicion to skeptical NPCs)
+	// 4. Handle suspicions (mark ONLY existing card entries suspected + write suspicion to skeptical NPCs)
 	for _, susp := range delta.Suspicions {
 		factText := strings.TrimSpace(susp.FactContent)
 		targetVal := strings.TrimSpace(susp.CardValue)
 		if targetVal != "" {
-			if susp.CardTarget == "visible_equipment" {
+			if susp.CardTarget == "visible_equipment" || susp.CardTarget == "items" {
 				for _, tok := range splitVisibleEquipmentValues(targetVal) {
-					if isAppearanceOnlyDescriptor(tok) {
+					if isEventOrAssailantNarrative(tok) || isAppearanceOnlyDescriptor(tok) {
 						continue
 					}
-					if markOrAddSuspected(updated, susp.CardTarget, tok, nowRFC3339, starTimePtr, susp.Note) {
+					if markExistingEntrySuspected(updated, susp.CardTarget, tok, susp.Note) {
 						cardChanged = true
 						changes = append(changes, domain.CharacterCardChange{
-							Section: "visible_equipment",
+							Section: susp.CardTarget,
 							Value:   tok,
 							Action:  "suspected",
 							Status:  domain.CardStatusSuspected,
 						})
 					}
 				}
-			} else if markOrAddSuspected(updated, susp.CardTarget, targetVal, nowRFC3339, starTimePtr, susp.Note) {
+			} else if markExistingEntrySuspected(updated, susp.CardTarget, targetVal, susp.Note) {
 				cardChanged = true
 				changes = append(changes, domain.CharacterCardChange{
-					Section: fallbackStr(susp.CardTarget, "titles"),
+					Section: susp.CardTarget,
 					Value:   targetVal,
 					Action:  "suspected",
 					Status:  domain.CardStatusSuspected,
@@ -876,13 +932,17 @@ func markSectionEntryHistorical(char *domain.PlayerCharacterContext, section, ol
 	return changed
 }
 
-func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, nowRFC3339 string, starTime *domain.StarTime, note string) bool {
+// markExistingEntrySuspected marks an already-recorded non-historical card entry as suspected.
+// It never invents new entries on the card and rejects unrecognized target sections.
+func markExistingEntrySuspected(char *domain.PlayerCharacterContext, section, value, note string) bool {
 	var target *domain.CardEntryList
 	switch section {
 	case "visible_equipment":
 		target = &char.VisibilityProfile.VisibleEquipment
 	case "origins":
 		target = &char.IdentityCard.Origins
+	case "titles":
+		target = &char.IdentityCard.Titles
 	case "skills":
 		target = &char.IdentityCard.Skills
 	case "passives":
@@ -892,7 +952,7 @@ func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, now
 	case "names":
 		target = &char.IdentityCard.Names
 	default:
-		target = &char.IdentityCard.Titles
+		return false
 	}
 
 	for i := range *target {
@@ -907,15 +967,7 @@ func markOrAddSuspected(char *domain.PlayerCharacterContext, section, value, now
 			return true
 		}
 	}
-
-	*target = append(*target, domain.CardEntry{
-		Value:            value,
-		Status:           domain.CardStatusSuspected,
-		RecordedAt:       nowRFC3339,
-		RecordedStarTime: starTime,
-		Note:             fallbackStr(note, "說詞或外觀存在疑點"),
-	})
-	return true
+	return false
 }
 
 func filterDeduplicatedNPCFacts(
@@ -1060,9 +1112,9 @@ func isAppearanceOnlyDescriptor(val string) bool {
 	lower := strings.ToLower(trimmed)
 
 	nudityOrUnclothedIndicators := []string{
-		"未著", "沒穿", "不穿", "無衣", "赤裸", "裸露", "坦露", "袒露",
-		"不著寸縷", "自然狀態", "unclothed", "without cloth", "no cloth",
-		"naked", "nude", "bare chest", "bare-chest", "exposed chest", "topless",
+		"未著", "沒穿", "沒有穿", "未穿", "不穿", "無衣", "赤裸", "赤身", "裸露", "裸體",
+		"坦露", "袒露", "不著寸縷", "衣不蔽體", "自然狀態", "unclothed", "without cloth",
+		"no cloth", "naked", "nude", "bare chest", "bare-chest", "exposed chest", "topless",
 	}
 	for _, kw := range nudityOrUnclothedIndicators {
 		if strings.Contains(lower, kw) {
@@ -1099,6 +1151,91 @@ func isAppearanceOnlyDescriptor(val string) bool {
 	}
 	for _, kw := range bodyOrAppearanceIndicators {
 		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isEventOrAssailantNarrative rejects incident/assault/crime clauses that belong to scene narration or NPCs.
+func isEventOrAssailantNarrative(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	eventIndicators := []string{
+		"強暴", "性侵", "侵犯", "強姦", "猥褻", "虐待", "毆打", "受傷", "昏迷",
+		"rape", "raped", "assault", "assaulted", "molest", "abused",
+	}
+	for _, kw := range eventIndicators {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInvalidTitleDescriptor prevents nudity/body descriptors, events, or descriptive sentences from entering titles.
+func isInvalidTitleDescriptor(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	if isEventOrAssailantNarrative(trimmed) || isAppearanceOnlyDescriptor(trimmed) {
+		return true
+	}
+	if strings.HasSuffix(trimmed, "。") || strings.HasSuffix(trimmed, ".") {
+		return true
+	}
+	runes := utf8.RuneCountInString(trimmed)
+	if runes > 24 && (strings.ContainsAny(trimmed, "，,。；;而卻但")) {
+		return true
+	}
+	return false
+}
+
+// isInvalidItemDescriptor prevents NPCs/companions, nudity/body phrases, and descriptive sentences from entering items.
+func isInvalidItemDescriptor(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Count(trimmed, "（") != strings.Count(trimmed, "）") || strings.Count(trimmed, "(") != strings.Count(trimmed, ")") {
+		return true
+	}
+	if isEventOrAssailantNarrative(trimmed) || isAppearanceOnlyDescriptor(trimmed) {
+		return true
+	}
+	if strings.HasSuffix(trimmed, "。") || strings.HasSuffix(trimmed, ".") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	sentenceIndicators := []string{
+		"包含", "未指定", "具體金額", "裝有基本", "內裝有", "待確認", "not specified", "contains basic",
+	}
+	for _, kw := range sentenceIndicators {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	if utf8.RuneCountInString(trimmed) > 24 && strings.ContainsAny(trimmed, "，,。；;") {
+		return true
+	}
+	// Reject people/NPCs/bodyguards accidentally extracted into items
+	personIndicators := []string{
+		"護衛", "保鑣", "侍衛", "隨從", "僕人", "女戰士", "戰士", "士兵", "騎士",
+		"女孩", "少女", "男孩", "少年", "男子", "女子", "同伴", "夥伴", "旅伴",
+		"兩名", "一名", "幾名", "幾位", "數名", "bodyguard", "escort", "guard", "companion",
+	}
+	for _, kw := range personIndicators {
+		if strings.Contains(lower, kw) {
+			// Allow obvious inanimate armor/weapon items that might include "騎士" e.g. "騎士長劍" / "騎士鎧甲"
+			if strings.Contains(lower, "劍") || strings.Contains(lower, "甲") || strings.Contains(lower, "盾") ||
+				strings.Contains(lower, "袍") || strings.Contains(lower, "徽") || strings.Contains(lower, "令") ||
+				strings.Contains(lower, "書") || strings.Contains(lower, "人偶") || strings.Contains(lower, "雕像") {
+				continue
+			}
 			return true
 		}
 	}
