@@ -119,7 +119,9 @@ func BuildExtractionPromptsWithWorld(
 2. 支援上下文接續確認（例如 NPC 剛問「你會某項技能？」、玩家答「對，以前在學院／組織學過」➔ 可抽取對應 skill 與 origin）。
 3. 不可刪除舊項目：身分轉變或送出／丟棄物品請填入 transitions，系統會自動標記為 historical 保留歷史。
 4. 不可臆測未提及的設定；若設定有矛盾（例如外觀與自稱身分明顯反差，或與先前記憶衝突），請同時列入 suspicions。
-5. 只輸出純 JSON，不要附加任何 Markdown 說明文字，格式如下：
+5. visible_equipment 僅能填入「單一」具體穿戴或手持之武器／防具／隨身物品名稱（若有多件裝備請拆成多筆獨立 additions，嚴禁用頓號「、」或逗號「，,」串接）；若該裝備已列於「外顯裝備」清單中請勿重複抽取。
+6. 嚴禁將純身體部位、膚色、髮型、體態或裸露／未著衣物狀態（如「坦露的胸膛」「未著衣物」「小麥色皮膚」「傷疤」）填入 visible_equipment；所有純身體外觀描述一律歸入 appearance_notes。
+7. 只輸出純 JSON，不要附加任何 Markdown 說明文字，格式如下：
 {
   "skip": false,
   "claimed_name": "",
@@ -291,6 +293,50 @@ func ApplyExtractionDeltaWithKnowledge(
 		if add.Status == domain.CardStatusSuspected {
 			status = domain.CardStatusSuspected
 		}
+
+		if add.Target == "visible_equipment" {
+			for _, itemVal := range splitVisibleEquipmentValues(val) {
+				targetSection := "visible_equipment"
+				if isAppearanceOnlyDescriptor(itemVal) {
+					if status != domain.CardStatusConfirmed {
+						continue
+					}
+					targetSection = "appearance_notes"
+				}
+				entry := domain.CardEntry{
+					Value:            itemVal,
+					Status:           status,
+					RecordedAt:       nowRFC3339,
+					RecordedStarTime: starTimePtr,
+					Note:             strings.TrimSpace(add.Note),
+				}
+				addedToCard, secName := appendToSection(updated, targetSection, entry)
+				if addedToCard {
+					cardChanged = true
+					changes = append(changes, domain.CharacterCardChange{
+						Section: secName,
+						Value:   itemVal,
+						Action:  "added",
+						Status:  status,
+					})
+					facts = append(facts, buildRoomNPCFacts(
+						room,
+						updated.ID,
+						normalizeFactCategory(add.FactCategory, secName),
+						formatFactContent(secName, itemVal),
+						factSourceForSection(secName),
+						senderID,
+						actorDisplayForKnowledge,
+						nowRFC3339,
+						starTimePtr,
+						starTs,
+						status == domain.CardStatusSuspected,
+					)...)
+				}
+			}
+			continue
+		}
+
 		entry := domain.CardEntry{
 			Value:            val,
 			Status:           status,
@@ -329,6 +375,81 @@ func ApplyExtractionDeltaWithKnowledge(
 		oldVal := strings.TrimSpace(tr.OldValue)
 		newVal := strings.TrimSpace(tr.NewValue)
 		if oldVal == "" {
+			continue
+		}
+		if tr.Section == "visible_equipment" {
+			oldCandidates := []string{oldVal}
+			for _, tok := range splitVisibleEquipmentValues(oldVal) {
+				if !strings.EqualFold(tok, oldVal) {
+					oldCandidates = append(oldCandidates, tok)
+				}
+			}
+			anyMarked := false
+			for _, candidate := range oldCandidates {
+				if markSectionEntryHistorical(updated, tr.Section, candidate) {
+					anyMarked = true
+					cardChanged = true
+					changes = append(changes, domain.CharacterCardChange{
+						Section: tr.Section,
+						Value:   candidate,
+						Action:  "historical",
+						Status:  domain.CardStatusHistorical,
+					})
+					if tr.Action != "replace" || newVal == "" {
+						facts = append(facts, buildRoomNPCFacts(
+							room,
+							updated.ID,
+							normalizeFactCategory("", tr.Section),
+							fmt.Sprintf("不再持有／卸下「%s」（%s）", candidate, fallbackStr(tr.Note, "現場見證")),
+							"observed",
+							senderID,
+							actorDisplayForKnowledge,
+							nowRFC3339,
+							starTimePtr,
+							starTs,
+							false,
+						)...)
+					}
+				}
+			}
+			if anyMarked && tr.Action == "replace" && newVal != "" {
+				for _, tok := range splitVisibleEquipmentValues(newVal) {
+					targetSec := tr.Section
+					if isAppearanceOnlyDescriptor(tok) {
+						targetSec = "appearance_notes"
+					}
+					entry := domain.CardEntry{
+						Value:            tok,
+						Status:           domain.CardStatusConfirmed,
+						RecordedAt:       nowRFC3339,
+						RecordedStarTime: starTimePtr,
+						Note:             fallbackStr(strings.TrimSpace(tr.Note), "由「"+oldVal+"」轉變"),
+					}
+					if appended, secName := appendToSection(updated, targetSec, entry); appended {
+						changes = append(changes, domain.CharacterCardChange{
+							Section: secName,
+							Value:   tok,
+							Action:  "added",
+							Status:  domain.CardStatusConfirmed,
+						})
+					}
+					if targetSec == "visible_equipment" {
+						facts = append(facts, buildRoomNPCFacts(
+							room,
+							updated.ID,
+							normalizeFactCategory("", tr.Section),
+							fmt.Sprintf("由「%s」轉為「%s」（%s）", oldVal, tok, fallbackStr(tr.Note, "現場見證")),
+							"observed",
+							senderID,
+							actorDisplayForKnowledge,
+							nowRFC3339,
+							starTimePtr,
+							starTs,
+							false,
+						)...)
+					}
+				}
+			}
 			continue
 		}
 		if markSectionEntryHistorical(updated, tr.Section, oldVal) {
@@ -391,7 +512,22 @@ func ApplyExtractionDeltaWithKnowledge(
 		factText := strings.TrimSpace(susp.FactContent)
 		targetVal := strings.TrimSpace(susp.CardValue)
 		if targetVal != "" {
-			if markOrAddSuspected(updated, susp.CardTarget, targetVal, nowRFC3339, starTimePtr, susp.Note) {
+			if susp.CardTarget == "visible_equipment" {
+				for _, tok := range splitVisibleEquipmentValues(targetVal) {
+					if isAppearanceOnlyDescriptor(tok) {
+						continue
+					}
+					if markOrAddSuspected(updated, susp.CardTarget, tok, nowRFC3339, starTimePtr, susp.Note) {
+						cardChanged = true
+						changes = append(changes, domain.CharacterCardChange{
+							Section: "visible_equipment",
+							Value:   tok,
+							Action:  "suspected",
+							Status:  domain.CardStatusSuspected,
+						})
+					}
+				}
+			} else if markOrAddSuspected(updated, susp.CardTarget, targetVal, nowRFC3339, starTimePtr, susp.Note) {
 				cardChanged = true
 				changes = append(changes, domain.CharacterCardChange{
 					Section: fallbackStr(susp.CardTarget, "titles"),
@@ -887,4 +1023,84 @@ func formatFactContent(section, value string) string {
 	default:
 		return value
 	}
+}
+
+func splitVisibleEquipmentValues(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case '、', '，', ',', '；', ';':
+			return true
+		default:
+			return false
+		}
+	})
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		tok = strings.Trim(tok, "「」『』\"' ")
+		if tok == "" {
+			continue
+		}
+		key := strings.ToLower(tok)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func isAppearanceOnlyDescriptor(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+
+	nudityOrUnclothedIndicators := []string{
+		"未著", "沒穿", "不穿", "無衣", "赤裸", "裸露", "坦露", "袒露",
+		"不著寸縷", "自然狀態", "unclothed", "without cloth", "no cloth",
+		"naked", "nude", "bare chest", "bare-chest", "exposed chest", "topless",
+	}
+	for _, kw := range nudityOrUnclothedIndicators {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+
+	equipmentOrGarmentIndicators := []string{
+		"甲", "鎧", "袍", "衣", "裙", "褲", "靴", "鞋", "帽", "盔", "盾",
+		"劍", "刀", "弓", "箭", "槍", "矛", "戟", "斧", "錘", "杖", "匕首",
+		"包", "袋", "囊", "帶", "環", "鍊", "戒", "符", "書", "卷軸", "藥",
+		"斗篷", "披風", "手套", "護手", "護腕", "護腿", "護肩", "護胸",
+		"面具", "面紗", "燈", "火把", "器", "具", "裝", "飾", "服", "裳", "衫",
+		"巾", "帕", "扇", "琴", "笛", "鏡", "鑰匙", "徽章", "令牌",
+		"sword", "blade", "bow", "dagger", "axe", "spear", "staff", "wand",
+		"shield", "armor", "armour", "mail", "plate", "robe", "cloak", "cape",
+		"hood", "coat", "tunic", "shirt", "boots", "gloves", "helm", "helmet",
+		"pouch", "bag", "satchel", "belt", "ring", "necklace", "amulet",
+		"lantern", "torch", "weapon", "gear",
+	}
+	for _, kw := range equipmentOrGarmentIndicators {
+		if strings.Contains(lower, kw) {
+			return false
+		}
+	}
+
+	bodyOrAppearanceIndicators := []string{
+		"胸膛", "胸口", "上圍", "皮膚", "肌膚", "膚色", "身材", "體態", "體格", "體型",
+		"五官", "臉頰", "臉龐", "面容", "眉眼", "眉心", "髮", "瞳", "雙眼", "眼眸",
+		"耳朵", "尖耳", "犬齒", "龍鱗", "鱗片", "鱗紋", "尾", "羽翼", "翅膀",
+		"傷疤", "刀疤", "疤痕", "胎記", "紋身", "刺青", "神情", "神態", "氣質",
+		"chest", "skin", "complexion", "hair", "eye", "ear", "tail", "wing",
+		"horn", "scale", "scar", "tattoo", "build", "physique", "figure", "demeanor",
+	}
+	for _, kw := range bodyOrAppearanceIndicators {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }

@@ -259,3 +259,74 @@ func TestMemoryRepoSaveNPCKnowledgeDeduplicatesSpamPreservingSources(t *testing.
 		t.Fatalf("expected duplicate self_disclosed skipped and npc_gossip preserved (total 2), got %d: %+v", len(got), got)
 	}
 }
+
+func TestApplyExtractionDeltaSplitsJoinedEquipmentAndFiltersBodyDescriptors(t *testing.T) {
+	room := domain.RoomContext{
+		RoomID: "tavern-1",
+		Scene:  domain.SceneSnapshot{Location: "港邊酒館"},
+		NPCs: []domain.NPC{
+			{
+				ID:       "npc-innkeeper",
+				Name:     "老闆娘・艾琳",
+				IsActive: true,
+				PersonalityProfile: &domain.NPCPersonalityProfile{
+					SuspicionLevel: 60,
+				},
+			},
+		},
+	}
+
+	char := &domain.PlayerCharacterContext{
+		ID:   "01JCHAR0000000000000000032",
+		Name: "維亞",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race:            "人類",
+			AppearanceNotes: "小麥色皮膚，身材勻稱",
+			VisibleEquipment: domain.CardEntryList{
+				{Value: "弓", Status: domain.CardStatusConfirmed},
+			},
+		},
+	}
+
+	delta := &director.ExtractionDelta{
+		Additions: []director.ExtractedAddition{
+			{Target: "visible_equipment", Value: "弓、灣刀、小腰包、坦露的胸膛", Status: "confirmed", FactCategory: "equipment"},
+			{Target: "visible_equipment", Value: "龍鱗胸甲, 未著衣物", Status: "confirmed", FactCategory: "equipment"},
+		},
+		Suspicions: []director.ExtractedSuspicion{
+			{FactContent: "衣著反常引人注目", CardTarget: "visible_equipment", CardValue: "坦露的胸膛", Note: "暴露外觀"},
+			{FactContent: "武器來歷可疑", CardTarget: "visible_equipment", CardValue: "灣刀", Note: "來歷不明"},
+		},
+	}
+
+	updated, changes, facts, ok := director.ApplyExtractionDeltaWithKnowledge(char, delta, room, "user-1", "2026-12-25T02:00:00Z", nil, nil)
+	if !ok {
+		t.Fatalf("expected changes")
+	}
+
+	// VisibleEquipment must contain split individual gear only, no joined strings, no duplicate 弓, no body descriptors
+	gotEquip := make([]string, 0, len(updated.VisibilityProfile.VisibleEquipment))
+	for _, e := range updated.VisibilityProfile.VisibleEquipment {
+		gotEquip = append(gotEquip, e.Value+":"+e.Status)
+	}
+	wantEquip := []string{"弓:confirmed", "灣刀:suspected", "小腰包:confirmed", "龍鱗胸甲:confirmed"}
+	if len(gotEquip) != len(wantEquip) {
+		t.Fatalf("unexpected visible_equipment %v, want %v", gotEquip, wantEquip)
+	}
+	for i := range wantEquip {
+		if gotEquip[i] != wantEquip[i] {
+			t.Fatalf("visible_equipment[%d] = %q, want %q (all=%v)", i, gotEquip[i], wantEquip[i], gotEquip)
+		}
+	}
+
+	// Body/nudity descriptors must reroute to appearance_notes instead of visible_equipment
+	if !strings.Contains(updated.VisibilityProfile.AppearanceNotes, "坦露的胸膛") ||
+		!strings.Contains(updated.VisibilityProfile.AppearanceNotes, "未著衣物") {
+		t.Fatalf("expected body descriptors routed to appearance_notes, got %q", updated.VisibilityProfile.AppearanceNotes)
+	}
+
+	// Verify changes & suspicion facts still recorded properly
+	if len(changes) == 0 || len(facts) == 0 {
+		t.Fatalf("expected changes and NPC facts, got changes=%d facts=%d", len(changes), len(facts))
+	}
+}
