@@ -1156,3 +1156,178 @@ func (r *TiDBMessageRepository) ApplyItemFateUpdateACID(ctx context.Context, req
 
 // StarTimeFromTimestamp is re-exported cleanly via domain package helper if needed.
 var _ = fmt.Sprint
+
+func (r *TiDBMessageRepository) FindNPCItemProvenance(ctx context.Context, worldID, npcID, templateCode, itemQuery string, asOfStarTs int64) (*ItemProvenanceRecord, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if npcID == "" {
+		return nil, nil
+	}
+	held, err := r.ListInventories(ctx, worldID, domain.OwnerTypeNPC, npcID)
+	if err == nil {
+		for _, item := range held {
+			if item.TerminatedStarTimestamp != nil || item.Quantity <= 0 {
+				continue
+			}
+			if inventoryMatchesQuery(item, "", templateCode, itemQuery) {
+				return &ItemProvenanceRecord{
+					InventoryID:      item.ID,
+					CanonicalName:    item.CanonicalName,
+					OriginalName:     item.OriginalName,
+					TemplateCode:     item.TemplateCode,
+					CurrentOwnerType: item.OwnerType,
+					CurrentOwnerID:   item.OwnerID,
+				}, nil
+			}
+		}
+	}
+
+	var rows *sql.Rows
+	if asOfStarTs > 0 {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ? AND effective_star_timestamp <= ?
+			ORDER BY effective_star_timestamp DESC, id DESC
+			LIMIT 250
+		`, worldID, domain.EntityTypeItem, asOfStarTs)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ?
+			ORDER BY effective_star_timestamp DESC, id DESC
+			LIMIT 250
+		`, worldID, domain.EntityTypeItem)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			continue
+		}
+		fromType, fromID := extractOwnerRefFromPayload(st.StatePayload, "from_owner")
+		toType, toID := extractOwnerRefFromPayload(st.StatePayload, "to_owner")
+		isFromNPC := fromType == domain.OwnerTypeNPC && fromID == npcID
+		isLostByNPC := toType == domain.OwnerTypeNPC && toID == npcID &&
+			(st.Status == domain.ItemEventConsumed || st.Status == domain.ItemEventMelted || st.Status == domain.ItemStatusDestroyed)
+		if !isFromNPC && !isLostByNPC {
+			continue
+		}
+		cand := domain.InventoryItem{
+			ID:            st.EntityID,
+			TemplateCode:  payloadString(st.StatePayload, "template_code"),
+			CanonicalName: payloadString(st.StatePayload, "canonical_name"),
+		}
+		if inv, invErr := r.GetInventoryItemByID(ctx, worldID, st.EntityID); invErr == nil && inv != nil {
+			cand = *inv
+		}
+		if !inventoryMatchesQuery(cand, "", templateCode, itemQuery) {
+			continue
+		}
+		return &ItemProvenanceRecord{
+			InventoryID:        st.EntityID,
+			CanonicalName:      cand.CanonicalName,
+			OriginalName:       cand.OriginalName,
+			TemplateCode:       cand.TemplateCode,
+			CurrentOwnerType:   cand.OwnerType,
+			CurrentOwnerID:     cand.OwnerID,
+			GivenAtStarTs:      st.EffectiveStarTimestamp,
+			RecipientOwnerType: toType,
+			RecipientOwnerID:   toID,
+			WasGivenByNPC:      isFromNPC && (st.Status == domain.ItemEventTransferred || st.Status == domain.ItemEventSplitOut || st.Status == domain.ItemEventDropped || st.Status == domain.ItemEventPlaced),
+			WasConsumedOrLost:  isLostByNPC || st.Status == domain.ItemEventConsumed || st.Status == domain.ItemEventMelted || st.Status == domain.ItemStatusDestroyed,
+		}, nil
+	}
+	return nil, rows.Err()
+}
+
+func (r *TiDBMessageRepository) ListNPCGivenItemProvenance(ctx context.Context, worldID, npcID string, asOfStarTs int64) ([]ItemProvenanceRecord, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if npcID == "" {
+		return nil, nil
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if asOfStarTs > 0 {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ? AND status IN (?, ?) AND effective_star_timestamp <= ?
+			ORDER BY effective_star_timestamp DESC, id DESC
+			LIMIT 200
+		`, worldID, domain.EntityTypeItem, domain.ItemEventTransferred, domain.ItemEventSplitOut, asOfStarTs)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type = ? AND status IN (?, ?)
+			ORDER BY effective_star_timestamp DESC, id DESC
+			LIMIT 200
+		`, worldID, domain.EntityTypeItem, domain.ItemEventTransferred, domain.ItemEventSplitOut)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var out []ItemProvenanceRecord
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			continue
+		}
+		if seen[st.EntityID] {
+			continue
+		}
+		fromType, fromID := extractOwnerRefFromPayload(st.StatePayload, "from_owner")
+		if fromType != domain.OwnerTypeNPC || fromID != npcID {
+			continue
+		}
+		toType, toID := extractOwnerRefFromPayload(st.StatePayload, "to_owner")
+		rec := ItemProvenanceRecord{
+			InventoryID:        st.EntityID,
+			CanonicalName:      payloadString(st.StatePayload, "canonical_name"),
+			TemplateCode:       payloadString(st.StatePayload, "template_code"),
+			GivenAtStarTs:      st.EffectiveStarTimestamp,
+			RecipientOwnerType: toType,
+			RecipientOwnerID:   toID,
+			WasGivenByNPC:      true,
+		}
+		if inv, invErr := r.GetInventoryItemByID(ctx, worldID, st.EntityID); invErr == nil && inv != nil {
+			rec.CanonicalName = inv.CanonicalName
+			rec.OriginalName = inv.OriginalName
+			rec.TemplateCode = inv.TemplateCode
+			rec.CurrentOwnerType = inv.OwnerType
+			rec.CurrentOwnerID = inv.OwnerID
+		}
+		seen[st.EntityID] = true
+		out = append(out, rec)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out, rows.Err()
+}

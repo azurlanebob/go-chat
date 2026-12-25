@@ -23,6 +23,9 @@ const (
 	EntityStatusGoalUpdated = "goal_updated"
 	EntityStatusDead        = "dead"
 	EntityStatusAlive       = "alive"
+	EntityStatusPresent     = "present"
+	EntityStatusTraveling   = "traveling"
+	EntityStatusAbsent      = "absent"
 
 	SecuritySafe      = "safe"
 	SecurityNormal    = "normal"

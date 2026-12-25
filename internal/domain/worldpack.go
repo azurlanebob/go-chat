@@ -113,7 +113,8 @@ type WorldGenreRules struct {
 	RoleAliases                []RoleAliasRule     `json:"role_aliases"`
 	WeatherCatalog             []WeatherPreset     `json:"weather_catalog,omitempty"`
 	DefaultScene               WorldDefaultScene   `json:"default_scene"`
-	DefaultNPCs               []WorldDefaultNPC   `json:"default_npcs"`
+	InitialResidents           []WorldDefaultNPC   `json:"initial_residents,omitempty"`
+	DefaultNPCs                []WorldDefaultNPC   `json:"default_npcs,omitempty"`
 }
 
 // WorldCalendarSeason defines a seasonal month grouping.
@@ -506,11 +507,22 @@ func (w WorldPack) BuildDefaultRoomBaseline(roomID string) RoomBaseline {
 	}
 }
 
-// BuildDefaultNPCs instantiates domain.NPC slices from the WorldPack's default_npcs template.
-func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
-	out := make([]NPC, 0, len(w.GenreRules.DefaultNPCs))
+// EffectiveInitialResidents returns the world's initial resident NPCs, supporting both initial_residents and legacy default_npcs payloads.
+func (w WorldPack) EffectiveInitialResidents() []WorldDefaultNPC {
+	if len(w.GenreRules.InitialResidents) > 0 {
+		return w.GenreRules.InitialResidents
+	}
+	return w.GenreRules.DefaultNPCs
+}
+
+// BuildInitialNPCs instantiates domain.NPC slices from the WorldPack's initial residents template.
+// There is no privileged "shared default NPC" special case: initial residents are regular single-timeline
+// world individuals whose location-time presence is governed by world_entity_states.
+func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
+	residents := w.EffectiveInitialResidents()
+	out := make([]NPC, 0, len(residents))
 	defaultStartTs := w.DefaultStartTime().ToTimestamp()
-	for _, tpl := range w.GenreRules.DefaultNPCs {
+	for _, tpl := range residents {
 		var prof *NPCPersonalityProfile
 		if tpl.PersonalityProfile != nil {
 			cp := *tpl.PersonalityProfile
@@ -574,6 +586,11 @@ func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 		})
 	}
 	return out
+}
+
+// BuildDefaultNPCs is a compatibility alias for BuildInitialNPCs.
+func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
+	return w.BuildInitialNPCs(sceneLocation)
 }
 
 // SeasonForMonth resolves a season label using the WorldPack's calendar_config.seasons.

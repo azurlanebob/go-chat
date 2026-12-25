@@ -663,6 +663,46 @@ func (r *TiDBMessageRepository) ListNPCGoalStatesAt(ctx context.Context, worldID
 		if npcID == "" {
 			continue
 		}
+		var row *sql.Row
+		if asOfStarTs >= 0 {
+			row = r.db.QueryRowContext(ctx, `
+				SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+				       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+				       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+				       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+				FROM world_entity_states
+				WHERE world_id = ? AND entity_type = ? AND entity_id = ? AND status IN (?, ?) AND effective_star_timestamp <= ?
+				ORDER BY effective_star_timestamp DESC, id DESC
+				LIMIT 1
+			`, worldID, domain.EntityTypeNPC, npcID, domain.EntityStatusGoalUpdated, domain.EntityStatusDead, asOfStarTs)
+		} else {
+			row = r.db.QueryRowContext(ctx, `
+				SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+				       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+				       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+				       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+				FROM world_entity_states
+				WHERE world_id = ? AND entity_type = ? AND entity_id = ? AND status IN (?, ?)
+				ORDER BY effective_star_timestamp DESC, id DESC
+				LIMIT 1
+			`, worldID, domain.EntityTypeNPC, npcID, domain.EntityStatusGoalUpdated, domain.EntityStatusDead)
+		}
+		if st, err := scanEntityStateRow(row); err == nil {
+			out[npcID] = st
+		}
+	}
+	return out, nil
+}
+
+func (r *TiDBMessageRepository) ListNPCTimelineStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	out := make(map[string]domain.WorldEntityState, len(npcIDs))
+	for _, npcID := range npcIDs {
+		if npcID == "" {
+			continue
+		}
 		st, err := r.GetEntityStateAt(ctx, worldID, domain.EntityTypeNPC, npcID, asOfStarTs)
 		if err == nil && st != nil {
 			out[npcID] = *st

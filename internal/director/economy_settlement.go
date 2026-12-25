@@ -13,6 +13,11 @@ import (
 	"github.com/azurlanebob/go-chat/internal/repository"
 )
 
+var (
+	zhHandoverItemPattern = regexp.MustCompile(`(?:摸出|掏出|拿出|取出|遞出|拔出|解下|摘下|遞來|遞給|交給|送給)(?:了)?(?:我|你)?(?:一[把件塊個張枚瓶本條副顆隻]|那[把件塊個張枚瓶本條副顆隻])?([\p{Han}A-Za-z0-9・]{2,16})(?:遞給|交給|送給|給|，|,|。|$)`)
+	enHandoverItemPattern = regexp.MustCompile(`(?i)\b(?:handed|gave|gives|passes|passed|offers|offered)\s+(?:me|you)\s+(?:a|an|the)?\s*([a-z][a-z\s-]{2,28})(?:\.|,|;|$)`)
+)
+
 // AssetExtractRequest carries context needed to resolve an economic or inventory action.
 type AssetExtractRequest struct {
 	Room              domain.RoomContext
@@ -178,9 +183,41 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 		}
 	}
 
-	// 2. Check if gold_bar or a specific carried/scene item is mentioned
 	isGoldBar := strings.Contains(lower, "金塊") || strings.Contains(lower, "金块") ||
 		strings.Contains(lower, "gold bar") || strings.Contains(lower, "gold_bar")
+
+	// 1.5. Story-Coop NPC Item Handover ("曾經存在過" provenance + narrative minting)
+	if !isAttemptToTakeFromNPC(lower, targetNPC) && !containsPromptInjectionAttempt(combined) && targetNPC != nil {
+		if isStoryCoopNPCHandover(req.UserContent, req.CanonicalContent, targetNPC) {
+			coopItemQuery := ""
+			coopTplCode := ""
+			if isGoldBar {
+				coopTplCode = "gold_bar"
+				coopItemQuery = "gold_bar"
+			} else {
+				coopItemQuery = extractCoopHandoverItemName(req.UserContent, req.CanonicalContent)
+				if coopItemQuery == "" {
+					coopItemQuery = guessCommonItemQuery(lower)
+				}
+			}
+			if coopItemQuery != "" || coopTplCode != "" {
+				return &AssetActionDetail{
+					Op:                  AssetOpGiveItem,
+					FromOwnerType:       domain.OwnerTypeNPC,
+					FromOwnerID:         targetNPC.ID,
+					ToOwnerType:         domain.OwnerTypeCharacter,
+					ToOwnerID:           charID,
+					ItemQuery:           coopItemQuery,
+					TemplateCode:        coopTplCode,
+					Quantity:            parseLeadingQuantity(combined),
+					EmotionTag:          emotion,
+					AuthorizationSource: repository.AuthSourceStoryCoopGrant,
+				}
+			}
+		}
+	}
+
+	// 2. Check if gold_bar or a specific carried/scene item is mentioned
 	op := req.SuggestedOp
 	if op == "" || op == AssetOpNone {
 		op = inferAssetOpHeuristic(req.UserContent, req.CanonicalContent)
@@ -364,7 +401,8 @@ func inferAssetOpHeuristic(userContent, canonicalContent string) AssetOpType {
 		strings.Contains(lower, "eat ") || strings.Contains(lower, "use ") || strings.Contains(lower, "equip "):
 		return AssetOpUseItem
 	case strings.Contains(lower, "送給") || strings.Contains(lower, "遞給") || strings.Contains(lower, "交給") ||
-		strings.Contains(lower, "give ") || strings.Contains(lower, "hand ") ||
+		strings.Contains(lower, "摸出") || strings.Contains(lower, "掏出") ||
+		strings.Contains(lower, "give ") || strings.Contains(lower, "gave ") || strings.Contains(lower, "hand ") || strings.Contains(lower, "handed ") ||
 		strings.Contains(lower, "金塊") || strings.Contains(lower, "gold bar"):
 		return AssetOpGiveItem
 	case strings.Contains(lower, "付") || strings.Contains(lower, "買") || strings.Contains(lower, "銅幣") ||
@@ -526,6 +564,46 @@ func resolveTargetNPCForAsset(npcs []domain.NPC, userContent, canonicalContent s
 		}
 	}
 	return nil
+}
+
+func isStoryCoopNPCHandover(userContent, canonicalContent string, targetNPC *domain.NPC) bool {
+	if targetNPC == nil {
+		return false
+	}
+	combined := strings.TrimSpace(userContent + " " + canonicalContent)
+	lower := strings.ToLower(combined)
+	handoverCues := []string{
+		"遞給我", "交給我", "送給我", "遞給你", "交給你", "送給你",
+		"摸出一", "掏出一", "拿出一", "取出一",
+		"handed me", "gave me", "gives me", "passes me", "passed me", "offers me",
+		"handed you", "gave you", "gives you", "pulled out",
+	}
+	for _, cue := range handoverCues {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCoopHandoverItemName(userContent, canonicalContent string) string {
+	for _, text := range []string{userContent, canonicalContent} {
+		if m := zhHandoverItemPattern.FindStringSubmatch(text); len(m) >= 2 {
+			cand := strings.TrimSpace(m[1])
+			cand = strings.TrimSuffix(cand, "給")
+			cand = strings.TrimSuffix(cand, "遞")
+			if cand != "" && !strings.Contains(cand, "錢") && !strings.Contains(cand, "金幣") && !strings.Contains(cand, "銀幣") && !strings.Contains(cand, "銅幣") {
+				return cand
+			}
+		}
+		if m := enHandoverItemPattern.FindStringSubmatch(text); len(m) >= 2 {
+			cand := strings.TrimSpace(m[1])
+			if cand != "" && !strings.Contains(cand, "coin") && !strings.Contains(cand, "gold coin") {
+				return cand
+			}
+		}
+	}
+	return ""
 }
 
 // BuildCharacterAssetsPayload constructs a read-only wallet & inventory snapshot for a player character.
@@ -698,6 +776,12 @@ func settleAssetActionWithLayer1(
 			}
 		}
 	}
+	if detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant && detail.Op != AssetOpGiveItem {
+		return assetSettlementResult{
+			Deflected: true,
+			FactNote:  "Unauthorized currency/wallet mutation blocked; only physical item handovers may use story co-op provenance.",
+		}
+	}
 
 	emotionSuffix := ""
 	if strings.TrimSpace(detail.EmotionTag) != "" {
@@ -770,6 +854,70 @@ func settleAssetActionWithLayer1(
 		}
 		if detail.Op == AssetOpPickUpItem && locID != "" {
 			detail.FromOwnerID = locID
+		}
+		if detail.Op == AssetOpGiveItem && detail.FromOwnerType == domain.OwnerTypeNPC && detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant {
+			itemLabel := fallbackStr(detail.ItemQuery, detail.TemplateCode)
+			if pack.IsOutOfWorldText(itemLabel) {
+				return assetSettlementResult{
+					Deflected: true,
+					FactNote:  "Player attempted to introduce an out-of-world forbidden item; deflect naturally within the medieval world rules.",
+				}
+			}
+			prov, pErr := eco.FindNPCItemProvenance(ctx, worldID, detail.FromOwnerID, detail.TemplateCode, detail.ItemQuery, starTs)
+			if pErr == nil && prov != nil && (prov.WasGivenByNPC || prov.WasConsumedOrLost) {
+				givenWhen := pack.FormatStarTimeShort(domain.StarTimeFromTimestamp(prov.GivenAtStarTs))
+				return assetSettlementResult{
+					Failed: true,
+					FactNote: fmt.Sprintf(
+						"Layer 1 Item Provenance Guard (Already Given Away): %s no longer possesses %q because it was already handed over/lost at %s (recipient_id=%s). Do NOT duplicate or hand it over again! Let %s respond according to their 6D personality (directness, suspicion, altruism, surface_persona) about whether to explain or withhold who received it.%s",
+						detail.FromOwnerID, itemLabel, givenWhen, fallbackStr(prov.RecipientOwnerID, "another traveler"), detail.FromOwnerID, emotionSuffix,
+					),
+				}
+			}
+			if pErr == nil && prov == nil {
+				// Never existed before with this NPC and passes world guardrails -> mint once at starTs then transfer
+				var tplID, tplCode, canonicalName, category string
+				canonicalName = itemLabel
+				category = "narrative"
+				isTrackable := true
+				if detail.TemplateCode != "" {
+					if tpl, tErr := eco.GetItemTemplateByCode(ctx, worldID, detail.TemplateCode); tErr == nil && tpl != nil {
+						tplID = tpl.ID
+						tplCode = tpl.Code
+						canonicalName = tpl.CanonicalName
+						category = tpl.Category
+					}
+				}
+				mintQty := detail.Quantity
+				if mintQty <= 0 {
+					mintQty = 1
+				}
+				mintItem := domain.InventoryItem{
+					ID:                    domain.NewULID(),
+					WorldID:               worldID,
+					OwnerType:             domain.OwnerTypeNPC,
+					OwnerID:               detail.FromOwnerID,
+					TemplateID:            tplID,
+					TemplateCode:          tplCode,
+					CanonicalName:         canonicalName,
+					OriginalName:          itemLabel,
+					SourceLocale:          "zh-TW",
+					Translations:          map[string]string{"en": canonicalName, "zh-TW": itemLabel},
+					Category:              category,
+					Quantity:              mintQty,
+					ItemStatus:            domain.ItemStatusIntact,
+					AcquiredStarTimestamp: starTs,
+					UpdatedStarTimestamp:  starTs,
+					IsTrackable:           isTrackable,
+					ConditionScore:        100,
+				}
+				if upErr := eco.UpsertInventoryItem(ctx, mintItem); upErr != nil {
+					return assetSettlementResult{
+						Failed:   true,
+						FactNote: "Item provenance record could not be initialized; narrate naturally without system error jargon.",
+					}
+				}
+			}
 		}
 
 		res, txErr := eco.TransferItemACID(ctx, repository.ItemTransferRequest{

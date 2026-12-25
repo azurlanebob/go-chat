@@ -404,6 +404,43 @@ func (r *MemoryMessageRepository) ListNPCGoalStatesAt(_ context.Context, worldID
 		if id == "" {
 			continue
 		}
+		var best *domain.WorldEntityState
+		for i := range r.entityStates {
+			st := r.entityStates[i]
+			if st.WorldID != worldID || st.EntityType != domain.EntityTypeNPC || st.EntityID != id {
+				continue
+			}
+			if asOfStarTs >= 0 && st.EffectiveStarTimestamp > asOfStarTs {
+				continue
+			}
+			if !strings.EqualFold(st.Status, domain.EntityStatusGoalUpdated) && !strings.EqualFold(st.Status, domain.EntityStatusDead) {
+				continue
+			}
+			if best == nil ||
+				st.EffectiveStarTimestamp > best.EffectiveStarTimestamp ||
+				(st.EffectiveStarTimestamp == best.EffectiveStarTimestamp && st.ID > best.ID) {
+				cp := st
+				best = &cp
+			}
+		}
+		if best != nil {
+			out[id] = *best
+		}
+	}
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) ListNPCTimelineStatesAt(_ context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]domain.WorldEntityState, len(npcIDs))
+	for _, id := range npcIDs {
+		if id == "" {
+			continue
+		}
 		if st := r.getEntityStateAtLocked(worldID, domain.EntityTypeNPC, id, asOfStarTs); st != nil {
 			out[id] = *st
 		}

@@ -40,6 +40,7 @@ type SceneTransitionDelta struct {
 	TimeOfDay              string           `json:"time_of_day"`
 	Atmosphere             string           `json:"atmosphere"`
 	ReactivatedNPCIDs      []string         `json:"reactivated_npc_ids,omitempty"`
+	CompanionNPCIDs        []string         `json:"companion_npc_ids,omitempty"`
 	DepartedNPCIDs         []string         `json:"departed_npc_ids,omitempty"`
 	EngagedNPCNames        []string         `json:"engaged_npc_names"`
 	RespondingNPCNames     []string         `json:"responding_npc_names"`
@@ -856,8 +857,30 @@ func ApplySceneTransitionToRoomWithWorld(
 		}
 	}
 
-	// Process explicit companion dismissal / parting ways BEFORE applying location mobility
-	// so dismissed companions do not follow the player to the new location.
+	// Process explicit companion recruitment (before mobility) and dismissal / parting ways
+	if len(delta.CompanionNPCIDs) > 0 {
+		compSet := make(map[string]bool, len(delta.CompanionNPCIDs))
+		for _, id := range delta.CompanionNPCIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				compSet[trimmed] = true
+			}
+		}
+		for i := range rc.NPCs {
+			npc := &rc.NPCs[i]
+			if !compSet[npc.ID] && !isNPCAliasInList(*npc, delta.CompanionNPCIDs) {
+				continue
+			}
+			if !npc.IsAliveAt(starTs) {
+				continue
+			}
+			npc.Mobility = domain.NPCMobilityCompanion
+			npc.IsActive = true
+			npc.IsEngaged = true
+			npc.Location = rc.Scene.Location
+			npcChanged = true
+		}
+	}
 	if len(delta.DepartedNPCIDs) > 0 {
 		depSet := make(map[string]bool, len(delta.DepartedNPCIDs))
 		for _, id := range delta.DepartedNPCIDs {
@@ -1153,6 +1176,20 @@ func ApplyNPCScheduleAndLocationFilter(
 	rels map[string]*domain.NPCPlayerRelationship,
 	wp *domain.WorldPack,
 ) bool {
+	return ApplyNPCScheduleAndLocationFilterWithTimeline(rc, asOfStarTs, timeOfDay, rels, wp, nil, nil)
+}
+
+// ApplyNPCScheduleAndLocationFilterWithTimeline applies schedule, location, and single-world
+// NPC timeline overrides (e.g. NPCs currently traveling with another character at <= T).
+func ApplyNPCScheduleAndLocationFilterWithTimeline(
+	rc *domain.RoomContext,
+	asOfStarTs int64,
+	timeOfDay string,
+	rels map[string]*domain.NPCPlayerRelationship,
+	wp *domain.WorldPack,
+	travelingElsewhere map[string]bool,
+	locationOverrides map[string]string,
+) bool {
 	if rc == nil || len(rc.NPCs) == 0 {
 		return false
 	}
@@ -1185,6 +1222,15 @@ func ApplyNPCScheduleAndLocationFilter(
 			}
 		}
 
+		if travelingElsewhere[npc.ID] {
+			if npc.IsActive || npc.IsEngaged {
+				npc.IsActive = false
+				npc.IsEngaged = false
+				changed = true
+			}
+			continue
+		}
+
 		if asOfStarTs > 0 && !npc.IsAliveAt(asOfStarTs) {
 			if npc.IsActive || npc.IsEngaged {
 				npc.IsActive = false
@@ -1212,7 +1258,9 @@ func ApplyNPCScheduleAndLocationFilter(
 		}
 
 		targetLoc := fallbackStr(npc.HomeLocation, npc.Location)
-		if mob == domain.NPCMobilityTransient {
+		if overrideLoc := strings.TrimSpace(locationOverrides[npc.ID]); overrideLoc != "" {
+			targetLoc = overrideLoc
+		} else if mob == domain.NPCMobilityTransient {
 			targetLoc = fallbackStr(npc.Location, npc.HomeLocation)
 		}
 		locMatches := curLoc == "" || targetLoc == "" || LocationsMatch(targetLoc, curLoc)

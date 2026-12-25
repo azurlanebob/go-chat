@@ -797,7 +797,7 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 		}
 	}
 
-	npcs := wp.BuildDefaultNPCs(snap.Location)
+	npcs := wp.BuildInitialNPCs(snap.Location)
 	if d.roomNPCRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		loadedNPCs, err := d.roomNPCRepo.ListRoomNPCs(ctx, roomID)
@@ -1142,6 +1142,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		}
 	}
 
+	prevNPCs := append([]domain.NPC(nil), rc.NPCs...)
 	if next.Location != "" && !LocationsMatch(prevLoc, rc.Scene.Location) {
 		rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
 		applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
@@ -1164,6 +1165,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		}
 	}
 	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+	d.persistNPCTimelineTransitions(ctx, &rc, prevNPCs, nil, speaker, wp, "")
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
 	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 	d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
@@ -1226,6 +1228,19 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	sourceLocale string,
 	stagedScene *domain.SceneSnapshot,
 ) ([]domain.Message, error) {
+	return d.HandleUserMessageWithComposite(ctx, roomID, senderID, senderName, characterID, visibility, content, sourceLocale, stagedScene, nil, false)
+}
+
+func (d *SceneDirector) HandleUserMessageWithComposite(
+	ctx context.Context,
+	roomID, senderID, senderName, characterID string,
+	visibility *domain.VisibilityProfile,
+	content string,
+	sourceLocale string,
+	stagedScene *domain.SceneSnapshot,
+	segments []domain.ComposerSegment,
+	silentMode bool,
+) ([]domain.Message, error) {
 	ctx, _, releaseTurn, ok := d.tryAcquireTurn(ctx, roomID, characterID)
 	if !ok {
 		return nil, ErrTurnInProgress
@@ -1281,27 +1296,39 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	}
 	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 
+	parsedComposite := ParseCompositeUserInput(content, segments, silentMode, senderName, rc.ActiveNPCs())
+	if len(parsedComposite.StorySegments) == 0 && stagedScene == nil {
+		// /gm or /silent with no story text: never write /gm to chat_messages or storybook.
+		return nil, nil
+	}
+	effectiveStoryContent := strings.TrimSpace(parsedComposite.CombinedStoryText)
+	if effectiveStoryContent == "" {
+		effectiveStoryContent = content
+	}
+
 	glossary := d.buildRoomGlossary(ctx, rc, speaker, wp)
-	canonicalContent := content
-	var originalPtr *string
-	if srcLocale != domain.DefaultLocale {
-		originalPtr = domain.StrPtr(content)
+	canonicalContent := effectiveStoryContent
+	if srcLocale != domain.DefaultLocale && effectiveStoryContent != "" {
 		// Never block saving & displaying the player's own message on a 60s+ local Ollama call
 		// when all cloud providers are in cooldown; cloud translation still runs normally when healthy.
 		inTransCtx := ctx
 		if d.isLocalOllamaActive() {
 			inTransCtx = WithSkipLocalOllama(ctx)
 		}
-		canonicalContent = d.translateWithFallbackWorldAndGlossary(inTransCtx, content, srcLocale, domain.DefaultLocale, wp, glossary)
+		canonicalContent = d.translateWithFallbackWorldAndGlossary(inTransCtx, effectiveStoryContent, srcLocale, domain.DefaultLocale, wp, glossary)
 	}
 
-	intent := ParseTimeIntent(content)
-	if intent.Kind == TimeIntentNone && canonicalContent != content {
+	intent := ParseTimeIntent(effectiveStoryContent)
+	if intent.Kind == TimeIntentNone && canonicalContent != effectiveStoryContent {
 		intent = ParseTimeIntent(canonicalContent)
 	}
 
 	// Fuzzy time description: save user message, emit confirmation card, and pause narrator/NPC responses!
 	if intent.Kind == TimeIntentFuzzy {
+		var originalPtr *string
+		if srcLocale != domain.DefaultLocale {
+			originalPtr = domain.StrPtr(effectiveStoryContent)
+		}
 		sceneCopy := rc.Scene
 		fuzzyChapter := d.ResolveAndTrackChapter(ctx, rc, speaker, false, wp)
 		fuzzyChapterID := ""
@@ -1330,11 +1357,11 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		}
 		d.recordMessageParticipants(ctx, userMsg, rc, speaker, false)
 		glossary = d.buildRoomGlossary(ctx, rc, speaker, wp)
-	userTransCtx := ctx
-	if d.isLocalOllamaActive() {
-		userTransCtx = WithSkipLocalOllama(ctx)
-	}
-	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
+		userTransCtx := ctx
+		if d.isLocalOllamaActive() {
+			userTransCtx = WithSkipLocalOllama(ctx)
+		}
+		userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, userMsg.ID, canonicalContent, srcLocale, effectiveStoryContent, wp, glossary)
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
@@ -1343,20 +1370,21 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 			RoomID:           roomID,
 			MessageID:        userMsg.ID,
 			SenderType:       userMsg.SenderType,
+			EntryType:        userMsg.EntryType,
 			SenderID:         userMsg.SenderID,
 			SenderName:       senderName,
 			CharacterID:      characterID,
 			SourceLocale:     srcLocale,
 			Content:          canonicalContent,
 			CanonicalContent: canonicalContent,
-			OriginalContent:  content,
+			OriginalContent:  effectiveStoryContent,
 			Translations:     userTranslations,
 			Scene:            &sceneCopy,
 			StarTimestamp:    sceneCopy.StarTimestamp,
 			CreatedAt:        userMsg.CreatedAt,
 		})
 
-		confirm := buildFuzzyTimeConfirmationWithWorld(characterID, senderID, senderName, content, intent.Description, activeStarTime, wp)
+		confirm := buildFuzzyTimeConfirmationWithWorld(characterID, senderID, senderName, effectiveStoryContent, intent.Description, activeStarTime, wp)
 		d.mu.Lock()
 		d.pending[confirm.PendingID] = pendingTimeTurn{
 			RoomID:       roomID,
@@ -1390,6 +1418,7 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		stagedChanged := false
 		prevLoc := rc.Scene.Location
 		prevStagedTs := rc.Scene.StarTimestamp
+		prevStagedNPCs := append([]domain.NPC(nil), rc.NPCs...)
 		var reasons []string
 
 		if stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location) {
@@ -1468,6 +1497,7 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 				}
 			}
 			d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+			d.persistNPCTimelineTransitions(ctx, &rc, prevStagedNPCs, nil, speaker, wp, "")
 			d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
 			d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 			d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
@@ -1516,8 +1546,8 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 			break
 		}
 	}
-	transInput := content
-	if !ShouldEvaluateSceneTransitionWithWorld(transInput, hasPassive, wp) && canonicalContent != content {
+	transInput := effectiveStoryContent
+	if !ShouldEvaluateSceneTransitionWithWorld(transInput, hasPassive, wp) && canonicalContent != effectiveStoryContent {
 		transInput = canonicalContent
 	}
 	hasTransitionClue := ShouldEvaluateSceneTransitionWithWorld(transInput, hasPassive, wp)
@@ -1526,14 +1556,16 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		fastPlan *ChoreographyPlan
 		decision *DecisionResult
 	)
-	if fp, ok := tryRuleFastPath(rc, content, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok {
+	if ShouldAutoSilenceComposite(rc, parsedComposite, wp) && !includeNarrator && !hasTransitionClue {
+		fastPlan = buildNoReplyChoreographyPlan(rc)
+	} else if fp, ok := tryRuleFastPath(rc, effectiveStoryContent, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok && len(parsedComposite.GMDirectives) == 0 {
 		fastPlan = fp
 	} else if dc := d.getDecisionClassifier(); dc != nil {
 		recentHistory := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, characterID, rc.Scene.StarTimestamp, 6)
 		dCtx, dCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := dc.ClassifyRound(dCtx, DecisionRequest{
 			Room:             rc,
-			UserContent:      content,
+			UserContent:      effectiveStoryContent,
 			CanonicalContent: canonicalContent,
 			History:          recentHistory,
 			PresentNPCs:      rc.ActiveNPCs(),
@@ -1550,6 +1582,7 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	}
 
 	beforeEngaged := engagedNPCIDSet(rc)
+	prevNPCsSnapshot := append([]domain.NPC(nil), rc.NPCs...)
 	prevWeather := rc.Scene.Weather
 	var (
 		sceneChanged    bool
@@ -1562,6 +1595,14 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
 		if hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput) {
 			sceneChanged, npcChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
+		}
+	}
+	if sceneChanged || npcChanged || len(newlySpawned) > 0 {
+		if blocked, notes := d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, newlySpawned, speaker, wp, ""); blocked && len(notes) > 0 {
+			includeNarrator = true
+			if transReason == "" {
+				transReason = notes[0]
+			}
 		}
 	}
 	if sceneChanged || len(newlySpawned) > 0 {
@@ -1640,10 +1681,51 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 		})
 	}
 
+	// Spawn any newly introduced co-op NPC speakers before persisting composite messages
+	var coopSpawned []domain.NPC
+	for i := range parsedComposite.StorySegments {
+		seg := &parsedComposite.StorySegments[i]
+		if seg.Kind != SegmentKindNPC {
+			continue
+		}
+		if seg.SpeakerID != "" {
+			continue
+		}
+		if spID, spName := resolveCoopNPCSpeaker("", seg.SpeakerName, rc.ActiveNPCs()); spID != "" {
+			seg.SpeakerID = spID
+			seg.SpeakerName = spName
+			continue
+		}
+		if seg.SpeakerName != "" && !isOutOfWorldTextWithWorld(seg.SpeakerName, wp) && !isNarrativeClauseNotNPCName(seg.SpeakerName) {
+			newNPC := buildCoopNPCFromSegment(seg.SpeakerName, rc, wp)
+			rc.NPCs = append(rc.NPCs, newNPC)
+			coopSpawned = append(coopSpawned, newNPC)
+			seg.SpeakerID = newNPC.ID
+			seg.SpeakerName = newNPC.Name
+		}
+	}
+	if len(coopSpawned) > 0 {
+		d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, coopSpawned, speaker, wp, "")
+		d.persistRoomContext(ctx, rc.Clone(), coopSpawned)
+		if speaker != nil && speaker.ID != "" {
+			d.scheduleAnomalyBackstoryGeneration(ctx, rc, coopSpawned, wp)
+		}
+		updatedScene := rc.Scene
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:            "scene.updated",
+			RoomID:          roomID,
+			CharacterID:     characterID,
+			Scene:           &updatedScene,
+			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), updatedScene.StarTimestamp),
+			LocationHistory: append([]string(nil), rc.LocationHistory...),
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
 	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
 	if d.completer == nil {
-		recorded := d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, content, activeStarTime, wp)
-		if !recorded && canonicalContent != content {
+		recorded := d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, effectiveStoryContent, activeStarTime, wp)
+		if !recorded && canonicalContent != effectiveStoryContent {
 			d.recordSelfDisclosuresWithWorld(ctx, rc, speaker, senderName, canonicalContent, activeStarTime, wp)
 		}
 	}
@@ -1654,29 +1736,6 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	if activeChapter != nil {
 		activeChapterID = activeChapter.ID
 	}
-	userMsg := domain.Message{
-		ID:              domain.NewULID(),
-		WorldID:         wp.ID,
-		RoomID:          roomID,
-		ChapterID:       activeChapterID,
-		SenderType:      domain.SenderUser,
-		EntryType:       domain.EntryTypeDialogue,
-		SenderID:        senderID,
-		SenderName:      domain.StrPtr(senderName),
-		CharacterID:     characterID,
-		SourceLocale:    srcLocale,
-		Content:         canonicalContent,
-		OriginalContent: originalPtr,
-		SceneSnapshot:   &sceneCopy,
-		StarTimestamp:   sceneCopy.StarTimestamp,
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
-	}
-
-	if err := d.repo.SaveMessage(ctx, userMsg); err != nil {
-		return nil, err
-	}
-	var ticked bool
-	speaker, ticked = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
 
 	var speakerAvatarURL string
 	if characterID != "" && d.avatarRepo != nil {
@@ -1690,30 +1749,137 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	if d.isLocalOllamaActive() {
 		userTransCtx = WithSkipLocalOllama(ctx)
 	}
-	userTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, userMsg.ID, canonicalContent, srcLocale, content, wp, glossary)
-	if d.cache != nil {
-		_ = d.cache.InvalidateRoom(ctx, roomID)
-	}
-	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
-		Type:             "message.created",
-		RoomID:           roomID,
-		MessageID:        userMsg.ID,
-		SenderType:       userMsg.SenderType,
-		SenderID:         userMsg.SenderID,
-		SenderName:       senderName,
-		SenderAvatarURL:  speakerAvatarURL,
-		CharacterID:      characterID,
-		SourceLocale:     srcLocale,
-		Content:          canonicalContent,
-		CanonicalContent: canonicalContent,
-		OriginalContent:  content,
-		Translations:     userTranslations,
-		Scene:            &sceneCopy,
-		StarTimestamp:    sceneCopy.StarTimestamp,
-		CreatedAt:        userMsg.CreatedAt,
-	})
 
-	d.scheduleBackgroundExtraction(ctx, rc, userMsg, speaker)
+	var (
+		savedMsgs      []domain.Message
+		lastUserMsg    *domain.Message
+		ticked         bool
+		coopCoWritten  []string
+	)
+	segsToSave := parsedComposite.StorySegments
+	if len(segsToSave) == 0 && strings.TrimSpace(effectiveStoryContent) != "" {
+		segsToSave = []domain.ComposerSegment{{Kind: SegmentKindMe, Content: effectiveStoryContent}}
+	}
+
+	for _, seg := range segsToSave {
+		segOrig := strings.TrimSpace(seg.Content)
+		if segOrig == "" {
+			continue
+		}
+		segCanon := segOrig
+		var segOrigPtr *string
+		if srcLocale != domain.DefaultLocale {
+			segOrigPtr = domain.StrPtr(segOrig)
+			if len(segsToSave) == 1 && canonicalContent != "" && segOrig == effectiveStoryContent {
+				segCanon = canonicalContent
+			} else {
+				segCanon = d.translateWithFallbackWorldAndGlossary(userTransCtx, segOrig, srcLocale, domain.DefaultLocale, wp, glossary)
+			}
+		}
+
+		msgSenderType := domain.SenderUser
+		msgEntryType := domain.EntryTypeDialogue
+		msgBeatType := ""
+		msgSenderID := senderID
+		msgSenderName := senderName
+		var msgAvatarPtr *string
+		msgAvatarURL := speakerAvatarURL
+
+		switch seg.Kind {
+		case SegmentKindNarrator:
+			msgSenderType = domain.SenderNarrator
+			msgEntryType = domain.EntryTypeNarration
+			msgBeatType = domain.BeatNarrator
+			msgSenderID = "narrator"
+			msgSenderName = "場景旁白"
+			msgAvatarURL = ""
+		case SegmentKindAction:
+			msgSenderType = domain.SenderUser
+			msgEntryType = domain.EntryTypeAction
+			msgBeatType = domain.BeatActionOnly
+		case SegmentKindNPC:
+			msgSenderType = domain.SenderNPC
+			msgEntryType = domain.EntryTypeDialogue
+			msgBeatType = domain.BeatDialogue
+			if isWrappedActionLine(segOrig) {
+				msgEntryType = domain.EntryTypeAction
+				msgBeatType = domain.BeatActionOnly
+			}
+			msgSenderID = fallbackStr(seg.SpeakerID, "npc-coop-"+strings.ToLower(domain.NewULID()))
+			msgSenderName = fallbackStr(seg.SpeakerName, "旅人")
+			msgAvatarURL = d.resolveNPCAvatarAt(ctx, msgSenderID, sceneCopy.StarTimestamp)
+			coopCoWritten = append(coopCoWritten, msgSenderName)
+		default:
+			msgSenderType = domain.SenderUser
+			msgEntryType = domain.EntryTypeDialogue
+		}
+		if msgAvatarURL != "" {
+			msgAvatarPtr = domain.StrPtr(msgAvatarURL)
+		}
+
+		msg := domain.Message{
+			ID:              domain.NewULID(),
+			WorldID:         wp.ID,
+			RoomID:          roomID,
+			ChapterID:       activeChapterID,
+			SenderType:      msgSenderType,
+			EntryType:       msgEntryType,
+			BeatType:        msgBeatType,
+			SenderID:        msgSenderID,
+			SenderName:      domain.StrPtr(msgSenderName),
+			CharacterID:     characterID,
+			SourceLocale:    srcLocale,
+			Content:         segCanon,
+			OriginalContent: segOrigPtr,
+			SenderAvatarURL: msgAvatarPtr,
+			SceneSnapshot:   &sceneCopy,
+			StarTimestamp:   sceneCopy.StarTimestamp,
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+		}
+		if err := d.repo.SaveMessage(ctx, msg); err != nil {
+			return nil, err
+		}
+		savedMsgs = append(savedMsgs, msg)
+		if msgSenderType == domain.SenderUser {
+			cp := msg
+			lastUserMsg = &cp
+		}
+		d.recordMessageParticipants(ctx, msg, rc, speaker, false)
+		msgTranslations := d.translateAndPersistForActiveLocalesWithWorldAndGlossary(userTransCtx, roomID, msg.ID, segCanon, srcLocale, segOrig, wp, glossary)
+		if d.cache != nil {
+			_ = d.cache.InvalidateRoom(ctx, roomID)
+		}
+		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+			Type:             "message.created",
+			RoomID:           roomID,
+			MessageID:        msg.ID,
+			SenderType:       msg.SenderType,
+			EntryType:        msg.EntryType,
+			BeatType:         msg.BeatType,
+			SenderID:         msg.SenderID,
+			SenderName:       msgSenderName,
+			SenderAvatarURL:  msgAvatarURL,
+			CharacterID:      characterID,
+			SourceLocale:     srcLocale,
+			Content:          segCanon,
+			CanonicalContent: segCanon,
+			OriginalContent:  segOrig,
+			Translations:     msgTranslations,
+			Scene:            &sceneCopy,
+			StarTimestamp:    sceneCopy.StarTimestamp,
+			CreatedAt:        msg.CreatedAt,
+		})
+	}
+
+	if len(savedMsgs) > 0 {
+		speaker, ticked = d.incrementConversationTickWithWorld(ctx, &rc, speaker, cal, timeUpdated, wp)
+		targetForExtract := savedMsgs[len(savedMsgs)-1]
+		if lastUserMsg != nil {
+			targetForExtract = *lastUserMsg
+		}
+		targetForExtract.Content = canonicalContent
+		d.scheduleBackgroundExtraction(ctx, rc, targetForExtract, speaker)
+	}
 
 	if characterID != "" && (timeUpdated || ticked) && rc.Scene.StarTime != nil {
 		d.syncCircleStarTime(ctx, roomID, characterID, *rc.Scene.StarTime, wp, triggerReason)
@@ -1723,16 +1889,37 @@ func (d *SceneDirector) HandleUserMessageWithScene(
 	}
 
 	_, circleMembers := d.getCircleMembers(roomID, characterID)
-	if len(circleMembers) >= 2 {
-		d.mirrorCircleUserMessageToPeers(ctx, roomID, characterID, userMsg, canonicalContent, content, srcLocale, userTranslations, circleMembers, wp)
-		if !isExplicitlyAddressingNPC(rc, content, canonicalContent) && !sceneChanged && !includeNarrator {
+	if len(circleMembers) >= 2 && len(savedMsgs) > 0 {
+		for _, sm := range savedMsgs {
+			origText := sm.Content
+			if sm.OriginalContent != nil && *sm.OriginalContent != "" {
+				origText = *sm.OriginalContent
+			}
+			d.mirrorCircleUserMessageToPeers(ctx, roomID, characterID, sm, sm.Content, origText, srcLocale, nil, circleMembers, wp)
+		}
+		if !isExplicitlyAddressingNPC(rc, effectiveStoryContent, canonicalContent) && !sceneChanged && !includeNarrator {
 			// In a multi-player circle, NPCs default to silent_observe unless directly addressed or scene changes.
-			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, content, canonicalContent, nil, wp)
-			return []domain.Message{userMsg}, nil
+			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, effectiveStoryContent, canonicalContent, nil, wp)
+			return savedMsgs, nil
 		}
 	}
 
-	generated, runErr := d.runRoundWithChoreography(ctx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, content, canonicalContent, respondingNames, fastPlan, decision, decisionElapsedApplied || timeUpdated)
+	var extraNotes []string
+	if len(coopCoWritten) > 0 {
+		extraNotes = append(extraNotes, fmt.Sprintf(
+			"Player co-wrote lines/actions in this turn for: %s. Treat those as established scene events and do NOT repeat or contradict them.",
+			strings.Join(coopCoWritten, ", "),
+		))
+	}
+	roundCtx := ctx
+	if len(parsedComposite.GMDirectives) > 0 || len(extraNotes) > 0 {
+		roundCtx = WithTurnGuidance(ctx, TurnGuidance{
+			GMDirectives: parsedComposite.GMDirectives,
+			ExtraNotes:   extraNotes,
+		})
+	}
+
+	generated, runErr := d.runRoundWithChoreography(roundCtx, rc, includeNarrator, triggerReason, speaker, newlyEngaged, effectiveStoryContent, canonicalContent, respondingNames, fastPlan, decision, decisionElapsedApplied || timeUpdated)
 	if runErr == nil && len(circleMembers) >= 2 && len(generated) > 0 {
 		d.mirrorGeneratedMessagesToCirclePeers(ctx, roomID, characterID, generated, circleMembers, wp)
 	}
@@ -1750,12 +1937,16 @@ func (d *SceneDirector) scheduleBackgroundExtraction(
 	}
 	extractCtx := context.WithoutCancel(ctx)
 	speakerCopy := speaker.Clone()
+	rcCopy := rc
+	if len(rc.NPCs) > 0 {
+		rcCopy.NPCs = append([]domain.NPC(nil), rc.NPCs...)
+	}
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
 		timeoutCtx, cancel := context.WithTimeout(extractCtx, d.effectiveLLMTimeout(20*time.Second))
 		defer cancel()
-		d.runBackgroundExtraction(timeoutCtx, rc, userMsg, speakerCopy)
+		d.runBackgroundExtraction(timeoutCtx, rcCopy, userMsg, speakerCopy)
 	}()
 }
 
@@ -2377,6 +2568,13 @@ func (d *SceneDirector) runRoundWithChoreography(
 	if len(timelineNotes) > 0 {
 		layer1.FactNotes = append(timelineNotes, layer1.FactNotes...)
 	}
+	guidance := turnGuidanceFromContext(ctx)
+	for _, g := range guidance.GMDirectives {
+		layer1.FactNotes = append(layer1.FactNotes, fmt.Sprintf("Private /gm Director Note (do NOT quote verbatim; honor only within Layer 1 world & causality rules): %s", g))
+	}
+	if len(guidance.ExtraNotes) > 0 {
+		layer1.FactNotes = append(layer1.FactNotes, guidance.ExtraNotes...)
+	}
 	if len(layer1.SpawnedNPCs) > 0 {
 		for _, sp := range layer1.SpawnedNPCs {
 			exists := false
@@ -2481,6 +2679,19 @@ func (d *SceneDirector) runRoundWithChoreography(
 			}
 			if mem != nil {
 				npcMems[beat.SpeakerID] = mem
+			}
+			if d.economyRepo != nil {
+				if givenList, pErr := d.economyRepo.ListNPCGivenItemProvenance(ctx, wp.ID, beat.SpeakerID, asOfStarTs); pErr == nil && len(givenList) > 0 {
+					for _, prov := range givenList {
+						itemName := fallbackStr(prov.CanonicalName, prov.TemplateCode)
+						whenStr := wp.FormatStarTimeShort(domain.StarTimeFromTimestamp(prov.GivenAtStarTs))
+						recipLabel := d.resolveRecipientLabelForNPC(ctx, wp.ID, beat.SpeakerID, prov.RecipientOwnerID, asOfStarTs, wp)
+						layer1.FactNotes = append(layer1.FactNotes, fmt.Sprintf(
+							"Item Provenance Memory for %s: you previously gave %q away at %s to %s. If asked about it, answer strictly according to your 6D personality (directness, suspicion, altruism, surface_persona) and do NOT duplicate it.",
+							beat.SpeakerID, itemName, whenStr, recipLabel,
+						))
+					}
+				}
 			}
 		}
 	}
@@ -3032,6 +3243,9 @@ func (d *SceneDirector) executeSequentialTurns(
 			}
 		}
 
+		if d.streamer == nil {
+			continue
+		}
 		firstChunk := true
 		turnStarted := time.Now()
 		fullContent, err := d.streamer.StreamTurn(turnCtx, *rc, history, turn, reason, func(chunk string) error {
@@ -4264,7 +4478,7 @@ func (d *SceneDirector) applyCharacterScheduleAndLocationFilter(ctx context.Cont
 	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
 		asOfTs = speaker.CurrentStarTimestamp
 	}
-	return ApplyNPCScheduleAndLocationFilter(rc, asOfTs, rc.Scene.TimeOfDay, rels, wp)
+	return d.applyNPCTimelineAndSchedule(ctx, rc, worldID, asOfTs, rels, wp)
 }
 
 func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomContext, newlySpawned []domain.NPC) {

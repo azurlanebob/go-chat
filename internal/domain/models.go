@@ -1143,13 +1143,23 @@ type CircleKnockInvite struct {
 	CreatedAt       string          `json:"created_at"`
 }
 
+type ComposerSegment struct {
+	Kind        string `json:"kind"` // "me" | "action" | "narrator" | "npc" | "gm"
+	SpeakerID   string `json:"speaker_id,omitempty"`
+	SpeakerName string `json:"speaker_name,omitempty"`
+	Content     string `json:"content"`
+}
+
 type WSEvent struct {
 	Type                   string                   `json:"type"`
 	RoomID                 string                   `json:"room_id,omitempty"`
 	MessageID              string                   `json:"message_id,omitempty"`
 	MessageIDs             []string                 `json:"message_ids,omitempty"`
 	SenderType             SenderType               `json:"sender_type,omitempty"`
+	EntryType              string                   `json:"entry_type,omitempty"`
 	BeatType               string                   `json:"beat_type,omitempty"`
+	Segments               []ComposerSegment        `json:"segments,omitempty"`
+	SilentMode             bool                     `json:"silent_mode,omitempty"`
 	SenderID               string                   `json:"sender_id,omitempty"`
 	SenderName             string                   `json:"sender_name,omitempty"`
 	SenderAvatarURL        string                   `json:"sender_avatar_url,omitempty"`

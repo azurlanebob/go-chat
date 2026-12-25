@@ -156,6 +156,8 @@ type EconomyRepository interface {
 	TransferItemACID(ctx context.Context, req ItemTransferRequest) (*ItemTransferResult, error)
 	ConsumeOrUseItemACID(ctx context.Context, req ItemUseRequest) (*ItemUseResult, error)
 	ApplyItemFateUpdateACID(ctx context.Context, req ItemFateUpdateRequest) (*ItemFateUpdateResult, error)
+	FindNPCItemProvenance(ctx context.Context, worldID, npcID, templateCode, itemQuery string, asOfStarTs int64) (*ItemProvenanceRecord, error)
+	ListNPCGivenItemProvenance(ctx context.Context, worldID, npcID string, asOfStarTs int64) ([]ItemProvenanceRecord, error)
 }
 
 // WorldTimelineRepository persists locations, append-only world_entity_states with bidirectional
@@ -174,6 +176,7 @@ type WorldTimelineRepository interface {
 	ListLocationVisuals(ctx context.Context, worldID, locationID string, maxStarTs int64) ([]domain.LocationVisual, error)
 	AppendLocationVisual(ctx context.Context, vis domain.LocationVisual) error
 	ListNPCGoalStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error)
+	ListNPCTimelineStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error)
 }
 
 // LLMLogRepository persists 7-day retention LLM debug traces for prompt/raw JSON replay and latency diagnosis.
