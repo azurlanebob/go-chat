@@ -26,6 +26,21 @@ func isTerminalItemStatus(status string) bool {
 	}
 }
 
+func payloadStrFromMap(payload map[string]any, key string) string {
+	if payload == nil {
+		return ""
+	}
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
 func payloadInt64(payload map[string]any, key string) int64 {
 	if payload == nil {
 		return 0
@@ -63,7 +78,8 @@ func IsValidEntityStateTransition(entityType, current, target string) bool {
 		if cur == domain.EntityStatusDead {
 			return false
 		}
-		if tgt == domain.EntityStatusGoalUpdated || tgt == domain.EntityStatusDead || tgt == domain.EntityStatusAlive {
+		if tgt == domain.EntityStatusGoalUpdated || tgt == domain.EntityStatusDead || tgt == domain.EntityStatusAlive ||
+			tgt == domain.EntityStatusPresent || tgt == domain.EntityStatusTraveling || tgt == domain.EntityStatusAbsent {
 			return true
 		}
 		return cur != tgt
@@ -113,7 +129,8 @@ func statusesCompatible(actual, required string) bool {
 	if a == domain.EntityStatusIntact && r == domain.EntityStatusRebuilt {
 		return true
 	}
-	if (a == domain.EntityStatusAlive || a == domain.EntityStatusGoalUpdated || a == domain.EntityStatusIntact) && r == domain.EntityStatusAlive {
+	if (a == domain.EntityStatusAlive || a == domain.EntityStatusGoalUpdated || a == domain.EntityStatusIntact ||
+		a == domain.EntityStatusPresent || a == domain.EntityStatusTraveling) && r == domain.EntityStatusAlive {
 		return true
 	}
 	return false
@@ -240,6 +257,52 @@ func EvaluateBidirectionalTransition(
 				CausalityIntervention:  true,
 				CurrentStatusAtT:       currentStatus,
 				ConflictingFutureState: &conflict,
+			}
+		}
+		if targetStatus == domain.EntityStatusTraveling {
+			reqComp := strings.TrimSpace(payloadStrFromMap(req.StatePayload, "companion_character_id"))
+			if pastState != nil && strings.EqualFold(pastState.Status, domain.EntityStatusTraveling) {
+				pastComp := strings.TrimSpace(payloadStrFromMap(pastState.StatePayload, "companion_character_id"))
+				if pastComp != "" && reqComp != "" && pastComp != reqComp {
+					return EntityStateTransitionResult{
+						Approved:          false,
+						PastContradiction: true,
+						CurrentStatusAtT:  currentStatus,
+						ConflictingState:  pastState,
+					}
+				}
+			}
+			for i := range futureStates {
+				fs := futureStates[i]
+				fsStatus := strings.ToLower(strings.TrimSpace(fs.Status))
+				if fsStatus == domain.EntityStatusDead {
+					conflict := fs
+					return EntityStateTransitionResult{
+						Approved:               false,
+						CausalityIntervention:  true,
+						CurrentStatusAtT:       currentStatus,
+						ConflictingFutureState: &conflict,
+					}
+				}
+				fsComp := strings.TrimSpace(payloadStrFromMap(fs.StatePayload, "companion_character_id"))
+				if fsStatus == domain.EntityStatusTraveling && fsComp != "" && reqComp != "" && fsComp != reqComp {
+					conflict := fs
+					return EntityStateTransitionResult{
+						Approved:               false,
+						CausalityIntervention:  true,
+						CurrentStatusAtT:       currentStatus,
+						ConflictingFutureState: &conflict,
+					}
+				}
+				if fsStatus == domain.EntityStatusPresent && reqComp != "" {
+					conflict := fs
+					return EntityStateTransitionResult{
+						Approved:               false,
+						CausalityIntervention:  true,
+						CurrentStatusAtT:       currentStatus,
+						ConflictingFutureState: &conflict,
+					}
+				}
 			}
 		}
 		return EntityStateTransitionResult{

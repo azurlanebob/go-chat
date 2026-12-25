@@ -47,7 +47,7 @@ func main() {
 	)
 
 	wp := domain.DefaultMedievalWorldPack()
-	for _, npc := range wp.GenreRules.DefaultNPCs {
+	for _, npc := range wp.EffectiveInitialResidents() {
 		if npcFilter != "" && npc.ID != npcFilter {
 			continue
 		}

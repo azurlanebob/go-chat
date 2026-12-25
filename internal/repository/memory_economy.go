@@ -895,3 +895,168 @@ func fallbackItemLabel(q, code string) string {
 	}
 	return strings.TrimSpace(code)
 }
+
+func (r *MemoryMessageRepository) FindNPCItemProvenance(_ context.Context, worldID, npcID, templateCode, itemQuery string, asOfStarTs int64) (*ItemProvenanceRecord, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if npcID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, item := range r.inventories {
+		if item.WorldID != worldID || item.OwnerType != domain.OwnerTypeNPC || item.OwnerID != npcID {
+			continue
+		}
+		if item.TerminatedStarTimestamp != nil || item.Quantity <= 0 {
+			continue
+		}
+		if inventoryMatchesQuery(item, "", templateCode, itemQuery) {
+			return &ItemProvenanceRecord{
+				InventoryID:      item.ID,
+				CanonicalName:    item.CanonicalName,
+				OriginalName:     item.OriginalName,
+				TemplateCode:     item.TemplateCode,
+				CurrentOwnerType: item.OwnerType,
+				CurrentOwnerID:   item.OwnerID,
+			}, nil
+		}
+	}
+
+	var best *ItemProvenanceRecord
+	for _, st := range r.entityStates {
+		if st.WorldID != worldID || st.EntityType != domain.EntityTypeItem {
+			continue
+		}
+		if asOfStarTs > 0 && st.EffectiveStarTimestamp > asOfStarTs {
+			continue
+		}
+		fromType, fromID := extractOwnerRefFromPayload(st.StatePayload, "from_owner")
+		toType, toID := extractOwnerRefFromPayload(st.StatePayload, "to_owner")
+		inv, hasInv := r.inventories[st.EntityID]
+		matched := false
+		if hasInv {
+			matched = inventoryMatchesQuery(inv, "", templateCode, itemQuery)
+		} else {
+			cand := domain.InventoryItem{
+				ID:            st.EntityID,
+				TemplateCode:  payloadString(st.StatePayload, "template_code"),
+				CanonicalName: payloadString(st.StatePayload, "canonical_name"),
+			}
+			matched = inventoryMatchesQuery(cand, "", templateCode, itemQuery)
+		}
+		if !matched {
+			continue
+		}
+
+		isFromNPC := fromType == domain.OwnerTypeNPC && fromID == npcID
+		isLostOrConsumedByNPC := (toType == domain.OwnerTypeNPC && toID == npcID &&
+			(st.Status == domain.ItemEventConsumed || st.Status == domain.ItemEventMelted || st.Status == domain.ItemStatusDestroyed))
+		if !isFromNPC && !isLostOrConsumedByNPC {
+			continue
+		}
+		rec := ItemProvenanceRecord{
+			InventoryID:        st.EntityID,
+			CanonicalName:      payloadString(st.StatePayload, "canonical_name"),
+			TemplateCode:       payloadString(st.StatePayload, "template_code"),
+			GivenAtStarTs:      st.EffectiveStarTimestamp,
+			RecipientOwnerType: toType,
+			RecipientOwnerID:   toID,
+			WasGivenByNPC:      isFromNPC && (st.Status == domain.ItemEventTransferred || st.Status == domain.ItemEventSplitOut || st.Status == domain.ItemEventDropped || st.Status == domain.ItemEventPlaced),
+			WasConsumedOrLost:  isLostOrConsumedByNPC || st.Status == domain.ItemEventConsumed || st.Status == domain.ItemEventMelted || st.Status == domain.ItemStatusDestroyed,
+		}
+		if hasInv {
+			rec.CanonicalName = inv.CanonicalName
+			rec.OriginalName = inv.OriginalName
+			rec.TemplateCode = inv.TemplateCode
+			rec.CurrentOwnerType = inv.OwnerType
+			rec.CurrentOwnerID = inv.OwnerID
+		}
+		if best == nil || rec.GivenAtStarTs >= best.GivenAtStarTs {
+			cp := rec
+			best = &cp
+		}
+	}
+	return best, nil
+}
+
+func (r *MemoryMessageRepository) ListNPCGivenItemProvenance(_ context.Context, worldID, npcID string, asOfStarTs int64) ([]ItemProvenanceRecord, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if npcID == "" {
+		return nil, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	byInv := make(map[string]ItemProvenanceRecord)
+	for _, st := range r.entityStates {
+		if st.WorldID != worldID || st.EntityType != domain.EntityTypeItem {
+			continue
+		}
+		if asOfStarTs > 0 && st.EffectiveStarTimestamp > asOfStarTs {
+			continue
+		}
+		fromType, fromID := extractOwnerRefFromPayload(st.StatePayload, "from_owner")
+		if fromType != domain.OwnerTypeNPC || fromID != npcID {
+			continue
+		}
+		if st.Status != domain.ItemEventTransferred && st.Status != domain.ItemEventSplitOut {
+			continue
+		}
+		toType, toID := extractOwnerRefFromPayload(st.StatePayload, "to_owner")
+		rec := ItemProvenanceRecord{
+			InventoryID:        st.EntityID,
+			CanonicalName:      payloadString(st.StatePayload, "canonical_name"),
+			TemplateCode:       payloadString(st.StatePayload, "template_code"),
+			GivenAtStarTs:      st.EffectiveStarTimestamp,
+			RecipientOwnerType: toType,
+			RecipientOwnerID:   toID,
+			WasGivenByNPC:      true,
+		}
+		if inv, ok := r.inventories[st.EntityID]; ok {
+			rec.CanonicalName = inv.CanonicalName
+			rec.OriginalName = inv.OriginalName
+			rec.TemplateCode = inv.TemplateCode
+			rec.CurrentOwnerType = inv.OwnerType
+			rec.CurrentOwnerID = inv.OwnerID
+		}
+		if prev, exists := byInv[st.EntityID]; !exists || rec.GivenAtStarTs > prev.GivenAtStarTs {
+			byInv[st.EntityID] = rec
+		}
+	}
+	out := make([]ItemProvenanceRecord, 0, len(byInv))
+	for _, rec := range byInv {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].GivenAtStarTs != out[j].GivenAtStarTs {
+			return out[i].GivenAtStarTs > out[j].GivenAtStarTs
+		}
+		return out[i].InventoryID > out[j].InventoryID
+	})
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out, nil
+}
+
+func extractOwnerRefFromPayload(payload map[string]any, key string) (string, string) {
+	if payload == nil {
+		return "", ""
+	}
+	raw, ok := payload[key]
+	if !ok || raw == nil {
+		return "", ""
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return "", ""
+	}
+	ot, _ := m["owner_type"].(string)
+	oid, _ := m["owner_id"].(string)
+	return strings.TrimSpace(ot), strings.TrimSpace(oid)
+}

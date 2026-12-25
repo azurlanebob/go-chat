@@ -25,7 +25,9 @@ func DefaultMedievalWorldPack() WorldPack {
 			ForbiddenConcepts: []string{
 				"機器人", "機械人", "賽博", "手機", "電腦", "駭客", "外星人", "太空船", "宇宙飛船",
 				"雷射槍", "衝鋒槍", "手槍", "汽車", "飛機", "電視", "網路", "程式",
+				"坦克", "虎式坦克", "戰車", "重火砲", "榴彈砲", "核武", "核彈", "核武器",
 				"robot", "cyborg", "smartphone", "computer", "spaceship", "laser gun", "alien",
+				"tank", "tiger tank", "panzer", "artillery", "nuclear weapon", "machine gun", "assault rifle", "handgun", "rifle",
 			},
 			NonLocationNouns: []string{
 				"櫃台", "櫃檯", "吧台", "吧檯", "座位", "桌子", "餐桌", "窗", "門", "角落", "壁爐", "樓梯", "二樓",
@@ -107,7 +109,7 @@ func DefaultMedievalWorldPack() WorldPack {
 				RegionName: "港邊王領",
 				CalendarID: "orion",
 			},
-			DefaultNPCs: []WorldDefaultNPC{
+			InitialResidents: []WorldDefaultNPC{
 				{
 					ID:                   "npc-innkeeper",
 					CanonicalName:        "Innkeeper · Irene",

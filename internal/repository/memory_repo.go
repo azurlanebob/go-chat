@@ -105,7 +105,45 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 	}
 	repo.seedDefaultMedievalEconomy()
 	repo.seedDefaultMedievalLocations()
+	repo.seedInitialResidentNPCTimeline()
 	return repo
+}
+
+func (r *MemoryMessageRepository) seedInitialResidentNPCTimeline() {
+	zeroST := domain.StarTime{Year: 0, Month: 1, Day: 1, Hour: 0, Minute: 0}
+	now := time.Now().UTC().Format(time.RFC3339)
+	wp := domain.DefaultMedievalWorldPack()
+	for _, res := range wp.EffectiveInitialResidents() {
+		home := strings.TrimSpace(res.HomeLocation)
+		if home == "" {
+			home = wp.GenreRules.DefaultScene.Location
+		}
+		locID := ""
+		for _, loc := range r.locations {
+			if loc.WorldID == wp.ID && (strings.EqualFold(loc.Name, home) || strings.EqualFold(loc.CanonicalName, home)) {
+				locID = loc.ID
+				break
+			}
+		}
+		r.entityStates = append(r.entityStates, domain.WorldEntityState{
+			ID:                 domain.NewULID(),
+			WorldID:            wp.ID,
+			EntityType:         domain.EntityTypeNPC,
+			EntityID:           res.ID,
+			Status:             domain.EntityStatusPresent,
+			PrerequisiteStatus: domain.EntityStatusAlive,
+			StatePayload: map[string]any{
+				"location_id":            locID,
+				"location":               home,
+				"presence_status":        domain.NPCMobilityAnchored,
+				"companion_character_id": "",
+			},
+			EffectiveStarTime:      &zeroST,
+			EffectiveStarTimestamp: 0,
+			SourceLocale:           domain.DefaultLocale,
+			CreatedAt:              now,
+		})
+	}
 }
 
 func (r *MemoryMessageRepository) GetWorldPack(_ context.Context, worldID string) (*domain.WorldPack, error) {

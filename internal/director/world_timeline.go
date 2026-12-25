@@ -620,40 +620,10 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		}
 	}
 
-	// Overlay <= T NPC lazy-evaluated goals/locations and dead/lifespan causality without mutating npcs master rows
+	// Overlay <= T NPC location-time presence, companion bindings, lazy-evaluated goals,
+	// and dead/lifespan causality without mutating npcs master rows.
 	if len(rc.NPCs) > 0 {
-		npcIDs := make([]string, 0, len(rc.NPCs))
-		for _, n := range rc.NPCs {
-			npcIDs = append(npcIDs, n.ID)
-		}
-		if goalStates, gErr := d.timelineRepo.ListNPCGoalStatesAt(ctx, worldID, npcIDs, asOfStarTs); gErr == nil && len(goalStates) > 0 {
-			for i := range rc.NPCs {
-				if gst, ok := goalStates[rc.NPCs[i].ID]; ok {
-					if strings.EqualFold(gst.Status, domain.EntityStatusDead) {
-						rc.NPCs[i].DeathStarTimestamp = gst.EffectiveStarTimestamp
-						rc.NPCs[i].IsActive = false
-						rc.NPCs[i].IsEngaged = false
-						continue
-					}
-					if g, okG := gst.StatePayload["short_term_goal"].(string); okG && strings.TrimSpace(g) != "" {
-						rc.NPCs[i].ShortTermGoal = strings.TrimSpace(g)
-					}
-					if tmpLoc, okL := gst.StatePayload["location"].(string); okL && strings.TrimSpace(tmpLoc) != "" {
-						rc.NPCs[i].Location = strings.TrimSpace(tmpLoc)
-					}
-				}
-			}
-		}
-		var rels map[string]*domain.NPCPlayerRelationship
-		if rc.CharacterID != "" && d.relRepo != nil {
-			rels = make(map[string]*domain.NPCPlayerRelationship, len(rc.NPCs))
-			for _, n := range rc.NPCs {
-				if rel, rErr := d.relRepo.GetRelationship(ctx, worldID, n.ID, rc.CharacterID); rErr == nil && rel != nil {
-					rels[n.ID] = rel
-				}
-			}
-		}
-		ApplyNPCScheduleAndLocationFilter(rc, asOfStarTs, rc.Scene.TimeOfDay, rels, wp)
+		d.applyNPCTimelineAndSchedule(ctx, rc, worldID, asOfStarTs, nil, wp)
 	}
 
 	if rc.Scene.LocationStatus != "" && rc.Scene.LocationStatus != domain.EntityStatusIntact {
@@ -670,6 +640,113 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 		notes = append(notes, fmt.Sprintf("Visible objects currently left at %s: %s.", rc.Scene.Location, strings.Join(names, ", ")))
 	}
 	return notes
+}
+
+func (d *SceneDirector) applyNPCTimelineAndSchedule(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	worldID string,
+	asOfStarTs int64,
+	rels map[string]*domain.NPCPlayerRelationship,
+	wp *domain.WorldPack,
+) bool {
+	if rc == nil || len(rc.NPCs) == 0 {
+		return false
+	}
+	if worldID == "" {
+		worldID = fallbackStr(rc.WorldID, domain.DefaultWorldID)
+		if wp != nil && wp.ID != "" {
+			worldID = wp.ID
+		}
+	}
+	var (
+		travelingElsewhere map[string]bool
+		locationOverrides  map[string]string
+	)
+	if d.timelineRepo != nil {
+		npcIDs := make([]string, 0, len(rc.NPCs))
+		for _, n := range rc.NPCs {
+			npcIDs = append(npcIDs, n.ID)
+		}
+		if timelineStates, gErr := d.timelineRepo.ListNPCTimelineStatesAt(ctx, worldID, npcIDs, asOfStarTs); gErr == nil && len(timelineStates) > 0 {
+			goalStates, _ := d.timelineRepo.ListNPCGoalStatesAt(ctx, worldID, npcIDs, asOfStarTs)
+			travelingElsewhere = make(map[string]bool)
+			locationOverrides = make(map[string]string)
+			viewerCharID := strings.TrimSpace(rc.CharacterID)
+			for i := range rc.NPCs {
+				if goalSt, hasGoal := goalStates[rc.NPCs[i].ID]; hasGoal {
+					if g, okG := goalSt.StatePayload["short_term_goal"].(string); okG && strings.TrimSpace(g) != "" {
+						rc.NPCs[i].ShortTermGoal = strings.TrimSpace(g)
+					}
+				}
+				if gst, ok := timelineStates[rc.NPCs[i].ID]; ok {
+					if strings.EqualFold(gst.Status, domain.EntityStatusDead) {
+						rc.NPCs[i].DeathStarTimestamp = gst.EffectiveStarTimestamp
+						rc.NPCs[i].IsActive = false
+						rc.NPCs[i].IsEngaged = false
+						continue
+					}
+					if g, okG := gst.StatePayload["short_term_goal"].(string); okG && strings.TrimSpace(g) != "" {
+						rc.NPCs[i].ShortTermGoal = strings.TrimSpace(g)
+					}
+					compCharID := ""
+					if c, okC := gst.StatePayload["companion_character_id"].(string); okC {
+						compCharID = strings.TrimSpace(c)
+					}
+					presenceStatus := ""
+					if ps, okPS := gst.StatePayload["presence_status"].(string); okPS {
+						presenceStatus = strings.TrimSpace(ps)
+					}
+					tmpLoc := ""
+					if l, okL := gst.StatePayload["location"].(string); okL {
+						tmpLoc = strings.TrimSpace(l)
+					}
+
+					if compCharID != "" {
+						if viewerCharID != "" && compCharID == viewerCharID {
+							rc.NPCs[i].Mobility = domain.NPCMobilityCompanion
+							if rc.Scene.Location != "" {
+								rc.NPCs[i].Location = rc.Scene.Location
+							} else if tmpLoc != "" {
+								rc.NPCs[i].Location = tmpLoc
+							}
+						} else if viewerCharID != "" {
+							travelingElsewhere[rc.NPCs[i].ID] = true
+							rc.NPCs[i].Mobility = domain.NPCMobilityAnchored
+							if tmpLoc != "" {
+								rc.NPCs[i].Location = tmpLoc
+								locationOverrides[rc.NPCs[i].ID] = tmpLoc
+							}
+						}
+						continue
+					}
+
+					if strings.EqualFold(gst.Status, domain.EntityStatusAbsent) || strings.EqualFold(presenceStatus, domain.EntityStatusAbsent) {
+						travelingElsewhere[rc.NPCs[i].ID] = true
+						continue
+					}
+					if tmpLoc != "" {
+						rc.NPCs[i].Location = tmpLoc
+						locationOverrides[rc.NPCs[i].ID] = tmpLoc
+					}
+					if strings.EqualFold(presenceStatus, domain.NPCMobilityAnchored) || strings.EqualFold(presenceStatus, domain.NPCMobilityAnchoredResident) {
+						if rc.NPCs[i].EffectiveMobility() == domain.NPCMobilityCompanion {
+							rc.NPCs[i].Mobility = domain.NPCMobilityAnchored
+						}
+					}
+				}
+			}
+		}
+	}
+	if rels == nil && rc.CharacterID != "" && d.relRepo != nil {
+		rels = make(map[string]*domain.NPCPlayerRelationship, len(rc.NPCs))
+		for _, n := range rc.NPCs {
+			if rel, rErr := d.relRepo.GetRelationship(ctx, worldID, n.ID, rc.CharacterID); rErr == nil && rel != nil {
+				rels[n.ID] = rel
+			}
+		}
+	}
+	return ApplyNPCScheduleAndLocationFilterWithTimeline(rc, asOfStarTs, rc.Scene.TimeOfDay, rels, wp, travelingElsewhere, locationOverrides)
 }
 
 // WeatherCommitOutcome describes the result of validating/committing a location_weather event.
@@ -1133,4 +1210,131 @@ func speakerIDOrEmpty(speaker *domain.PlayerCharacterContext) string {
 		return ""
 	}
 	return speaker.ID
+}
+
+// persistNPCTimelineTransitions appends location-time presence and companion bindings for NPCs
+// into world_entity_states (entity_type = 'npc') with bidirectional causality enforcement.
+func (d *SceneDirector) persistNPCTimelineTransitions(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	prevNPCs []domain.NPC,
+	newlySpawned []domain.NPC,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+	sourceMsgID string,
+) (causalityBlocked bool, blockNotes []string) {
+	if d.timelineRepo == nil || rc == nil {
+		return false, nil
+	}
+	worldID := fallbackStr(rc.WorldID, domain.DefaultWorldID)
+	if wp != nil && wp.ID != "" {
+		worldID = wp.ID
+	}
+	charID := strings.TrimSpace(rc.CharacterID)
+	if charID == "" && speaker != nil {
+		charID = strings.TrimSpace(speaker.ID)
+	}
+	starTs := rc.Scene.StarTimestamp
+	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
+		starTs = speaker.CurrentStarTimestamp
+	}
+	var starTimePtr *domain.StarTime
+	if rc.Scene.StarTime != nil {
+		cp := rc.Scene.StarTime.Normalize()
+		starTimePtr = &cp
+	} else if starTs > 0 {
+		st := domain.StarTimeFromTimestamp(starTs)
+		starTimePtr = &st
+	}
+
+	locName := strings.TrimSpace(rc.Scene.Location)
+	locID := strings.TrimSpace(rc.Scene.LocationID)
+	if locID == "" && locName != "" {
+		if loc, err := d.timelineRepo.ResolveOrCreateLocation(ctx, worldID, locName, rc.Scene.RegionID, starTs, wp); err == nil && loc != nil {
+			locID = loc.ID
+			rc.Scene.LocationID = loc.ID
+		}
+	}
+
+	prevByID := make(map[string]domain.NPC, len(prevNPCs))
+	for _, p := range prevNPCs {
+		prevByID[p.ID] = p
+	}
+	spawnedSet := make(map[string]bool, len(newlySpawned))
+	for _, sp := range newlySpawned {
+		spawnedSet[sp.ID] = true
+	}
+
+	for i := range rc.NPCs {
+		npc := &rc.NPCs[i]
+		prev, hadPrev := prevByID[npc.ID]
+		isNew := spawnedSet[npc.ID]
+		curMob := npc.EffectiveMobility()
+		prevMob := ""
+		if hadPrev {
+			prevMob = prev.EffectiveMobility()
+		}
+
+		shouldWrite := false
+		targetStatus := domain.EntityStatusPresent
+		compCharID := ""
+		npcLoc := fallbackStr(npc.Location, locName)
+
+		if isNew {
+			shouldWrite = true
+			if curMob == domain.NPCMobilityCompanion && charID != "" {
+				targetStatus = domain.EntityStatusTraveling
+				compCharID = charID
+			}
+		} else if curMob == domain.NPCMobilityCompanion && charID != "" {
+			if prevMob != domain.NPCMobilityCompanion || !LocationsMatch(prev.Location, npcLoc) {
+				shouldWrite = true
+				targetStatus = domain.EntityStatusTraveling
+				compCharID = charID
+			}
+		} else if hadPrev && prevMob == domain.NPCMobilityCompanion && curMob != domain.NPCMobilityCompanion {
+			shouldWrite = true
+			targetStatus = domain.EntityStatusPresent
+			compCharID = ""
+		}
+
+		if !shouldWrite {
+			continue
+		}
+
+		res, err := d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+			WorldID:            worldID,
+			EntityType:         domain.EntityTypeNPC,
+			EntityID:           npc.ID,
+			TargetStatus:       targetStatus,
+			PrerequisiteStatus: domain.EntityStatusAlive,
+			StatePayload: map[string]any{
+				"location_id":            locID,
+				"location":               npcLoc,
+				"presence_status":        curMob,
+				"companion_character_id": compCharID,
+			},
+			SummaryEN:              fmt.Sprintf("%s is %s at %s.", npc.DisplayCanonicalName(), targetStatus, npcLoc),
+			SummaryOriginal:        fmt.Sprintf("%s於%s呈現「%s」狀態。", npc.Name, npcLoc, curMob),
+			SourceLocale:           "zh-TW",
+			IsMajorEvent:           false,
+			EffectiveStarTime:      starTimePtr,
+			EffectiveStarTimestamp: starTs,
+			CausalCharacterID:      charID,
+			SourceMessageID:        sourceMsgID,
+		})
+		if err == nil && res != nil && !res.Approved {
+			causalityBlocked = true
+			if curMob == domain.NPCMobilityCompanion {
+				npc.Mobility = domain.NPCMobilityAnchored
+				npc.IsActive = false
+				npc.IsEngaged = false
+				blockNotes = append(blockNotes, fmt.Sprintf(
+					"World Timeline Causality: %s is already bound to another path or commitment in the shared timeline and cannot join %s as a companion right now; narrate their polite refusal or urgent prior duty in-world.",
+					npc.DisplayCanonicalName(), fallbackStr(locName, "this place"),
+				))
+			}
+		}
+	}
+	return causalityBlocked, blockNotes
 }

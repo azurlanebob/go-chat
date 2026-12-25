@@ -67,7 +67,23 @@ const (
 	AuthSourcePlayerSelf     = "player_self"
 	AuthSourceSameTurnChange = "same_turn_change"
 	AuthSourceNPCIntent      = "npc_intent"
+	AuthSourceStoryCoopGrant = "story_coop_grant"
 )
+
+// ItemProvenanceRecord summarizes whether an NPC currently holds or previously held & transferred/lost an item.
+type ItemProvenanceRecord struct {
+	InventoryID        string
+	CanonicalName      string
+	OriginalName       string
+	TemplateCode       string
+	CurrentOwnerType   string
+	CurrentOwnerID     string
+	GivenAtStarTs      int64
+	RecipientOwnerType string
+	RecipientOwnerID   string
+	WasGivenByNPC      bool
+	WasConsumedOrLost  bool
+}
 
 // CurrencyTransferRequest specifies an atomic currency transfer between two actors in the same world.
 type CurrencyTransferRequest struct {
