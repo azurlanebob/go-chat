@@ -781,3 +781,157 @@ func DetectAvatarChangeHeuristicWithWorld(rc domain.RoomContext, roundText strin
 		AppearanceDelta: strings.Join(deltas, ", "),
 	}
 }
+
+var medievalGenderTags = map[string]string{
+	"女性":  "female",
+	"女":   "female",
+	"男性":  "male",
+	"男":   "male",
+	"中性":  "androgynous",
+	"非二元": "androgynous",
+}
+
+var medievalBodyTypeTags = map[string]string{
+	"纖細":   "slender build",
+	"勻稱":   "well-proportioned build",
+	"高大結實": "tall muscular athletic build",
+	"嬌小靈巧": "petite nimble build",
+	"壯碩":   "broad-shouldered sturdy build",
+	"修長":   "tall slender build",
+}
+
+var medievalAppearanceTemplateAttire = map[string]string{
+	"ordinary":          "simple practical medieval traveler attire",
+	"travel_worn":       "dusty travel-worn medieval cloak and weathered boots",
+	"traveler":          "dusty travel-worn medieval cloak and weathered boots",
+	"noble_refined":     "refined tailored medieval tunic, embroidered collar, fine wool mantle",
+	"elegant":           "clean tailored medieval garments, poised bearing",
+	"mysterious_hooded": "dark hooded medieval cloak casting subtle shadow",
+	"rugged_mercenary":  "weathered leather brigandine over rugged linen shirt",
+	"rugged":            "weathered traveler coat and sturdy leather straps",
+}
+
+var medievalEquipmentTagTable = []domain.VisualKeywordPair{
+	{Keyword: "木製旅杖", English: "holding a carved wooden traveler staff"},
+	{Keyword: "麻布行囊", English: "carrying a coarse linen travel pack"},
+	{Keyword: "防風銅提燈", English: "carrying a brass storm lantern"},
+	{Keyword: "略微生鏽的鐵錘", English: "carrying a slightly rusted iron hammer"},
+	{Keyword: "刻有聖徽的舊斗篷", English: "wearing a worn cloak marked with a sacred emblem"},
+	{Keyword: "舊草藥皮囊", English: "wearing a worn leather herb satchel"},
+	{Keyword: "符文劍", English: "wielding a rune-etched longsword"},
+	{Keyword: "長劍", English: "wielding a steel longsword"},
+	{Keyword: "鐵盾", English: "carrying a battered iron shield"},
+	{Keyword: "弓", English: "carrying a wooden recurve bow"},
+	{Keyword: "法杖", English: "holding a carved wooden arcane staff"},
+}
+
+// BuildCharacterAppearanceSeedPromptWithWorld builds the immutable, visible-only physical core prompt
+// for a player character (gender, race, build, innate facial/hair traits; never age, hidden name, or mutable gear).
+func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterContext, wp *domain.WorldPack) string {
+	if existing := strings.TrimSpace(char.AppearanceSeedPrompt); existing != "" {
+		return SanitizeVisualPositivePrompt(existing)
+	}
+
+	raceDesc := "human"
+	prefix := "realistic portrait of a"
+	if wp != nil {
+		if r := strings.TrimSpace(char.VisibilityProfile.Race); r != "" {
+			raceDesc = wp.RaceVisualPromptEN(r)
+		}
+		if p := strings.TrimSpace(wp.VisualPipeline.PortraitPrefixEN); p != "" {
+			prefix = p
+		}
+	}
+
+	var parts []string
+	genderCue := medievalGenderTags[strings.TrimSpace(char.VisibilityProfile.Gender)]
+	if genderCue == "" {
+		lowerG := strings.ToLower(strings.TrimSpace(char.VisibilityProfile.Gender))
+		if lowerG == "female" || lowerG == "male" || lowerG == "androgynous" {
+			genderCue = lowerG
+		}
+	}
+	if genderCue != "" {
+		parts = append(parts, genderCue+" "+raceDesc)
+	} else {
+		parts = append(parts, raceDesc)
+	}
+
+	if bodyDesc := medievalBodyTypeTags[strings.TrimSpace(char.VisibilityProfile.BodyType)]; bodyDesc != "" {
+		parts = append(parts, bodyDesc)
+	}
+
+	// Include innate visible traits from English appearance notes (filtered of age/camera words)
+	if notesEN := SanitizeVisualPositivePrompt(char.VisibilityProfile.AppearanceNotesEN); notesEN != "" {
+		lowerNotes := strings.ToLower(notesEN)
+		if lowerNotes != "ordinary medieval traveler appearance" && !containsNonASCII(notesEN) {
+			parts = append(parts, notesEN)
+		}
+	} else if wp != nil {
+		for _, pair := range wp.VisualPipeline.AppearanceTraitKeywords {
+			if pair.Keyword != "" && strings.Contains(char.VisibilityProfile.AppearanceNotes, pair.Keyword) {
+				parts = append(parts, pair.English)
+			}
+		}
+	}
+
+	return SanitizeVisualPositivePrompt(prefix + " " + strings.Join(parts, ", "))
+}
+
+// BuildCharacterAppearanceDelta returns the current mutable clothing/equipment/visible-condition summary
+// for a player character (with optional non-ASCII terms preserved for translator resolution).
+func BuildCharacterAppearanceDelta(char domain.PlayerCharacterContext, wp *domain.WorldPack) string {
+	var parts []string
+	seen := make(map[string]bool)
+	addPart := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		parts = append(parts, trimmed)
+	}
+
+	tpl := strings.TrimSpace(char.VisibilityProfile.AppearanceTemplate)
+	if tpl == "" {
+		tpl = strings.TrimSpace(char.AppearanceTemplate)
+	}
+	if attire, ok := medievalAppearanceTemplateAttire[tpl]; ok {
+		addPart(attire)
+	} else if notesEN := SanitizeVisualPositivePrompt(char.VisibilityProfile.AppearanceNotesEN); notesEN != "" {
+		addPart(notesEN)
+	} else if notes := strings.TrimSpace(char.VisibilityProfile.AppearanceNotes); notes != "" && notes != "一般長相" {
+		addPart(notes)
+	} else {
+		addPart("simple practical medieval traveler attire")
+	}
+
+	for _, eq := range char.VisibilityProfile.VisibleEquipment.ActiveValues() {
+		mapped := ""
+		for _, pair := range medievalEquipmentTagTable {
+			if strings.Contains(eq, pair.Keyword) {
+				mapped = pair.English
+				break
+			}
+		}
+		if mapped == "" && wp != nil {
+			for _, pair := range wp.VisualPipeline.AvatarChangeDeltas {
+				if pair.Keyword != "" && strings.Contains(eq, pair.Keyword) {
+					mapped = pair.English
+					break
+				}
+			}
+		}
+		if mapped != "" {
+			addPart(mapped)
+		} else {
+			addPart(eq)
+		}
+	}
+
+	return strings.Join(parts, ", ")
+}

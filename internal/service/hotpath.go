@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
@@ -167,19 +168,36 @@ func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roo
 			}
 		}
 
-		var avatarsByNPC map[string][]domain.NPCAvatar
+		var avatarsByNPC map[string][]domain.ActorAvatar
+		var avatarsByChar map[string][]domain.ActorAvatar
 		if s.avatarRepo != nil && len(rows) > 0 {
 			seenNPC := make(map[string]bool)
+			seenChar := make(map[string]bool)
 			var npcIDs []string
+			var charIDs []string
 			for _, r := range rows {
 				if r.SenderType == domain.SenderNPC && r.SenderID != "" && !seenNPC[r.SenderID] {
 					seenNPC[r.SenderID] = true
 					npcIDs = append(npcIDs, r.SenderID)
+				} else if r.SenderType == domain.SenderUser {
+					charKey := r.CharacterID
+					if strings.HasPrefix(r.SenderID, "char:") {
+						charKey = strings.TrimPrefix(r.SenderID, "char:")
+					}
+					if charKey != "" && !seenChar[charKey] {
+						seenChar[charKey] = true
+						charIDs = append(charIDs, charKey)
+					}
 				}
 			}
 			if len(npcIDs) > 0 {
-				if loaded, aErr := s.avatarRepo.ListNPCAvatarsBatch(ctx, npcIDs, -1); aErr == nil {
+				if loaded, aErr := s.avatarRepo.ListActorAvatarsBatch(ctx, domain.ActorTypeNPC, npcIDs, -1); aErr == nil {
 					avatarsByNPC = loaded
+				}
+			}
+			if len(charIDs) > 0 {
+				if loaded, aErr := s.avatarRepo.ListActorAvatarsBatch(ctx, domain.ActorTypeCharacter, charIDs, -1); aErr == nil {
+					avatarsByChar = loaded
 				}
 			}
 		}
@@ -190,19 +208,29 @@ func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roo
 			if rows[i].StarTimestamp == 0 && rows[i].SceneSnapshot != nil && rows[i].SceneSnapshot.StarTimestamp > 0 {
 				rows[i].StarTimestamp = rows[i].SceneSnapshot.StarTimestamp
 			}
-			if rows[i].SenderType == domain.SenderNPC && len(avatarsByNPC[rows[i].SenderID]) > 0 {
-				msgTs := rows[i].StarTimestamp
-				capTs := msgTs
-				switch {
-				case msgTs > 0 && viewerStarTimestamp > 0:
-					if viewerStarTimestamp < msgTs {
-						capTs = viewerStarTimestamp
-					}
-				case msgTs == 0 && viewerStarTimestamp > 0:
+			msgTs := rows[i].StarTimestamp
+			capTs := msgTs
+			switch {
+			case msgTs > 0 && viewerStarTimestamp > 0:
+				if viewerStarTimestamp < msgTs {
 					capTs = viewerStarTimestamp
 				}
-				if avURL, _ := domain.ResolveNPCAvatarAt(avatarsByNPC[rows[i].SenderID], capTs); avURL != "" {
+			case msgTs == 0 && viewerStarTimestamp > 0:
+				capTs = viewerStarTimestamp
+			}
+			if rows[i].SenderType == domain.SenderNPC && len(avatarsByNPC[rows[i].SenderID]) > 0 {
+				if avURL, _ := domain.ResolveAvatarAt(avatarsByNPC[rows[i].SenderID], capTs); avURL != "" {
 					rows[i].SenderAvatarURL = domain.StrPtr(avURL)
+				}
+			} else if rows[i].SenderType == domain.SenderUser {
+				charKey := rows[i].CharacterID
+				if strings.HasPrefix(rows[i].SenderID, "char:") {
+					charKey = strings.TrimPrefix(rows[i].SenderID, "char:")
+				}
+				if charKey != "" && len(avatarsByChar[charKey]) > 0 {
+					if avURL, _ := domain.ResolveAvatarAt(avatarsByChar[charKey], capTs); avURL != "" {
+						rows[i].SenderAvatarURL = domain.StrPtr(avURL)
+					}
 				}
 			}
 			if rows[i].TranslationPending {
@@ -259,20 +287,24 @@ func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roo
 	}, nil
 }
 
-func (s *HotPathService) ListNPCAvatars(ctx context.Context, npcID string, asOfStarTimestamp int64) ([]domain.NPCAvatar, error) {
-	if s.avatarRepo == nil || npcID == "" {
+func (s *HotPathService) ListActorAvatars(ctx context.Context, actorType, actorID string, asOfStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	if s.avatarRepo == nil || actorID == "" {
 		return nil, nil
 	}
-	list, err := s.avatarRepo.ListNPCAvatars(ctx, npcID, asOfStarTimestamp)
+	list, err := s.avatarRepo.ListActorAvatars(ctx, actorType, actorID, asOfStarTimestamp)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]domain.NPCAvatar, len(list))
+	out := make([]domain.ActorAvatar, len(list))
 	for i, av := range list {
 		av.VisualPrompt = ""
 		out[i] = av
 	}
 	return out, nil
+}
+
+func (s *HotPathService) ListNPCAvatars(ctx context.Context, npcID string, asOfStarTimestamp int64) ([]domain.ActorAvatar, error) {
+	return s.ListActorAvatars(ctx, domain.ActorTypeNPC, npcID, asOfStarTimestamp)
 }
 
 func (s *HotPathService) ListLocationVisuals(ctx context.Context, worldID, locationID string, asOfStarTimestamp int64) ([]domain.LocationVisual, error) {

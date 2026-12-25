@@ -63,6 +63,7 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /v1/rooms/{roomId}/messages", h.handleListMessages)
+	mux.HandleFunc("GET /v1/actors/{actorType}/{actorId}/avatars", h.handleListActorAvatars)
 	mux.HandleFunc("GET /v1/npcs/{npcId}/avatars", h.handleListNPCAvatars)
 	mux.HandleFunc("POST /v1/internal/characters/parse-creation", h.handleInternalParseCreation)
 	mux.HandleFunc("GET /v1/locations/{locationId}/visuals", h.handleListLocationVisuals)
@@ -205,8 +206,24 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (h *Handler) handleListActorAvatars(w http.ResponseWriter, r *http.Request) {
+	actorType := strings.TrimSpace(r.PathValue("actorType"))
+	actorID := strings.TrimSpace(r.PathValue("actorId"))
+	if actorType != domain.ActorTypeNPC && actorType != domain.ActorTypeCharacter {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"message": "The actorType must be npc or character.",
+		})
+		return
+	}
+	h.serveActorAvatars(w, r, actorType, actorID)
+}
+
 func (h *Handler) handleListNPCAvatars(w http.ResponseWriter, r *http.Request) {
 	npcID := r.PathValue("npcId")
+	h.serveActorAvatars(w, r, domain.ActorTypeNPC, npcID)
+}
+
+func (h *Handler) serveActorAvatars(w http.ResponseWriter, r *http.Request, actorType, actorID string) {
 	var asOfTs int64
 	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
 		parsed, err := strconv.ParseInt(rawTs, 10, 64)
@@ -219,26 +236,31 @@ func (h *Handler) handleListNPCAvatars(w http.ResponseWriter, r *http.Request) {
 		asOfTs = parsed
 	}
 
-	avatars, err := h.hotPath.ListNPCAvatars(r.Context(), npcID, asOfTs)
+	avatars, err := h.hotPath.ListActorAvatars(r.Context(), actorType, actorID, asOfTs)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
 		return
 	}
 	if avatars == nil {
-		avatars = []domain.NPCAvatar{}
+		avatars = []domain.ActorAvatar{}
 	}
 	var activeURL *string
 	if len(avatars) > 0 {
 		u := avatars[len(avatars)-1].ImageURL
 		activeURL = &u
 	}
+	meta := map[string]any{
+		"actor_type":           actorType,
+		"actor_id":             actorID,
+		"as_of_star_timestamp": asOfTs,
+		"active_avatar_url":    activeURL,
+	}
+	if actorType == domain.ActorTypeNPC {
+		meta["npc_id"] = actorID
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": avatars,
-		"meta": map[string]any{
-			"npc_id":               npcID,
-			"as_of_star_timestamp": asOfTs,
-			"active_avatar_url":    activeURL,
-		},
+		"meta": meta,
 	})
 }
 
@@ -499,6 +521,26 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	resolveViewerForEvent := func(evt domain.WSEvent) (int64, bool) {
 		localeMu.RLock()
 		defer localeMu.RUnlock()
+		if evt.Type == "character.avatar.updated" && evt.CharacterID != "" {
+			if len(subscribedChars) > 0 {
+				if ts, ok := subscribedChars[evt.CharacterID]; ok {
+					return ts, true
+				}
+				var bestCoLocatedTs int64 = -1
+				for subCharID, ts := range subscribedChars {
+					if h.director != nil && h.director.AreCharactersCoLocated(roomID, subCharID, evt.CharacterID) {
+						if ts > bestCoLocatedTs {
+							bestCoLocatedTs = ts
+						}
+					}
+				}
+				if bestCoLocatedTs >= 0 {
+					return bestCoLocatedTs, true
+				}
+				return 0, false
+			}
+			return connStarTs, true
+		}
 		if evt.CharacterID != "" {
 			if len(subscribedChars) > 0 {
 				ts, ok := subscribedChars[evt.CharacterID]
@@ -541,6 +583,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	connID := domain.NewULID()
 	h.director.RegisterConnectionLocale(ctx, roomID, connID, initialLocale)
 	defer h.director.UnregisterConnectionLocale(context.Background(), roomID, connID)
+	defer h.director.UnregisterPresenceConnection(context.Background(), roomID, connID)
 
 	events, cleanup, err := h.broker.Subscribe(ctx, roomID)
 	if err != nil {
@@ -570,6 +613,10 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		LLM:             h.director.LLMStatus(),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
+	if connCharID != "" {
+		h.director.RegisterPresence(ctx, roomID, connID, connCharID)
+		h.director.EnsureCharacterAvatarAsync(ctx, roomID, connCharID)
+	}
 
 	// Writer goroutine forwarding Pub/Sub room events customized for this connection's subscribed characters, locale & timeline causality
 	writerDone := make(chan struct{})
@@ -624,9 +671,38 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				subscribeConnCharacter(evt.CharacterID, evt.StarTimestamp, false)
+				h.director.RegisterPresence(ctx, roomID, connID, evt.CharacterID)
 				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
 			case "character.unsubscribe":
 				unsubscribeConnCharacter(evt.CharacterID)
+				h.director.UnregisterPresenceCharacter(ctx, roomID, connID, evt.CharacterID)
+			case "circle.invite":
+				if evt.CharacterID == "" || evt.TargetCharacterID == "" {
+					return
+				}
+				msgLoc := evt.Locale
+				if msgLoc == "" {
+					msgLoc = getConnLocale()
+				}
+				if _, err := h.director.SendCircleInvite(ctx, roomID, evt.CharacterID, evt.TargetCharacterID, evt.KnockMessage, msgLoc); err != nil {
+					_ = h.broker.Publish(ctx, roomID, domain.WSEvent{
+						Type:        "circle.notice",
+						RoomID:      roomID,
+						CharacterID: evt.CharacterID,
+						Notice:      "對方此刻尚未到場或時辰相距過遠，暫時無法搭話。",
+						CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+					})
+				}
+			case "circle.invite.note":
+				h.director.AttachKnockMessage(ctx, roomID, evt.CharacterID, evt.InviteID, evt.KnockMessage, evt.Locale)
+			case "circle.invite.accept":
+				_, _ = h.director.AcceptCircleInvite(ctx, roomID, evt.CharacterID, evt.InviteID)
+			case "circle.invite.decline":
+				h.director.DeclineCircleInvite(ctx, roomID, evt.CharacterID, evt.InviteID)
+			case "circle.invite.cancel":
+				h.director.CancelCircleInvite(ctx, roomID, evt.CharacterID, evt.InviteID)
+			case "circle.leave":
+				h.director.LeaveCircle(ctx, roomID, evt.CharacterID)
 			case "user.message":
 				if evt.Content == "" {
 					return
@@ -694,7 +770,7 @@ func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt 
 	}
 	out := evt
 	switch evt.Type {
-	case "npc.avatar.updated":
+	case "npc.avatar.updated", "character.avatar.updated":
 		if viewerStarTs > 0 && evt.EffectiveStarTimestamp > viewerStarTs {
 			return out, false
 		}
