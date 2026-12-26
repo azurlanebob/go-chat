@@ -1147,25 +1147,29 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		rc.WorldID = wp.ID
 		rc.Scene.WorldID = wp.ID
 	}
+	originRC := rc.Clone()
 	prevLoc := rc.Scene.Location
 	prevTimeOfDay := rc.Scene.TimeOfDay
+	prevLocationID := rc.Scene.LocationID
 	prevStarTs := rc.Scene.StarTimestamp
 	if next.TravelMode != "" {
 		rc.Scene.TravelMode = next.TravelMode
 	}
-	if next.Location != "" {
-		if !LocationsMatch(prevLoc, next.Location) {
-			rc.Scene.LocationID = ""
-			rc.Scene.LocationSubtitle = ""
-			rc.Scene.LocationSubtitleTranslations = nil
-			rc.Scene.LocationTranslations = nil
-			rc.Scene.LocationVisualURL = ""
-			rc.Scene.LocationStatus = ""
-			rc.Scene.LocationStatusLabel = ""
-			rc.Scene.LocationSummary = ""
-			rc.Scene.MapIcon = ""
+	locationChanged := (strings.TrimSpace(next.LocationID) != "" && next.LocationID != prevLocationID) ||
+		(next.Location != "" && !LocationsMatch(prevLoc, next.Location))
+	if locationChanged {
+		rc.Scene.LocationID = ""
+		rc.Scene.LocationSubtitle = ""
+		rc.Scene.LocationSubtitleTranslations = nil
+		rc.Scene.LocationTranslations = nil
+		rc.Scene.LocationVisualURL = ""
+		rc.Scene.LocationStatus = ""
+		rc.Scene.LocationStatusLabel = ""
+		rc.Scene.LocationSummary = ""
+		rc.Scene.MapIcon = ""
+		if next.Location != "" {
+			rc.Scene.Location = next.Location
 		}
-		rc.Scene.Location = next.Location
 		if strings.TrimSpace(next.LocationDescription) != "" && d.timelineRepo != nil {
 			if entryLoc, _, err := d.CreateMultiZoneFromDescription(ctx, wp.ID, next.Location, next.LocationDescription, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); err == nil && entryLoc != nil {
 				rc.Scene.Location = entryLoc.Name
@@ -1179,7 +1183,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 				rc.Scene.PosZ = entryLoc.CenterZ
 			}
 		} else if d.timelineRepo != nil {
-			if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, next.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+			if destLoc, lErr := d.resolveDestinationLocationWithID(ctx, wp.ID, next.LocationID, next.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
 				rc.Scene.Location = destLoc.Name
 				rc.Scene.LocationID = destLoc.ID
 				rc.Scene.PosX = destLoc.CenterX
@@ -1206,16 +1210,28 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		currentST = *rc.Scene.StarTime
 	}
 
-	if next.StarTime != nil {
+	roundReason := "場景環境變化"
+	explicitStarTimeOverride := next.StarTime != nil && next.StarTime.Normalize().ToTimestamp() != prevStarTs
+	if explicitStarTimeOverride {
 		currentST = next.StarTime.Normalize()
 	} else if next.TimeOfDay != "" && next.TimeOfDay != rc.Scene.TimeOfDay {
 		h, m := domain.TimeOfDayToHourMinute(next.TimeOfDay)
 		currentST = currentST.AdvanceToTimeOfDay(h, m, false)
+	} else if locationChanged {
+		travelMins, camps, heading := d.applyDestinationTravelTime(ctx, originRC, &rc, characterID, next.TravelMode, false, &currentST, wp)
+		if travelMins > 0 {
+			dirLabel := domain.HeadingDisplayLabel(heading, "zh-TW")
+			if camps > 0 {
+				roundReason = fmt.Sprintf("順著%s長途跋涉、途中歇腳並於夜幕低垂時紮營過夜，抵達%s", dirLabel, rc.Scene.Location)
+			} else {
+				roundReason = fmt.Sprintf("順著%s動身前往並抵達%s", dirLabel, rc.Scene.Location)
+			}
+		} else {
+			roundReason = "抵達" + rc.Scene.Location
+		}
 	}
 
 	domain.SyncSceneCalendar(&rc.Scene, currentST, cal)
-
-	roundReason := "場景環境變化"
 	if next.Weather != "" {
 		if d.timelineRepo != nil {
 			loc, _ := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp)
@@ -1539,12 +1555,17 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		prevStagedTs := rc.Scene.StarTimestamp
 		prevStagedNPCs := append([]domain.NPC(nil), rc.NPCs...)
 		var reasons []string
+		stagedOriginRC := rc.Clone()
+		stagedLocationChanged := (strings.TrimSpace(stagedScene.LocationID) != "" && stagedScene.LocationID != rc.Scene.LocationID) ||
+			(stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location))
 
-		if stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location) {
+		if stagedLocationChanged {
 			if characterID != "" {
 				d.LeaveCircle(ctx, roomID, characterID)
 			}
-			rc.Scene.Location = stagedScene.Location
+			if stagedScene.Location != "" {
+				rc.Scene.Location = stagedScene.Location
+			}
 			rc.Scene.LocationID = ""
 			rc.Scene.LocationSubtitle = ""
 			rc.Scene.LocationSubtitleTranslations = nil
@@ -1570,7 +1591,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 					rc.Scene.PosZ = entryLoc.CenterZ
 				}
 			} else if d.timelineRepo != nil {
-				if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+				if destLoc, lErr := d.resolveDestinationLocationWithID(ctx, wp.ID, stagedScene.LocationID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
 					rc.Scene.Location = destLoc.Name
 					rc.Scene.LocationID = destLoc.ID
 					rc.Scene.PosX = destLoc.CenterX
@@ -1580,6 +1601,14 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 					rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
 					rc.Scene.LocationTranslations = destLoc.Translations
 					rc.Scene.MapIcon = destLoc.MapIcon
+				}
+			}
+			stagedStarOverride := stagedScene.StarTime != nil && stagedScene.StarTime.Normalize().ToTimestamp() != activeStarTime.ToTimestamp()
+			if !stagedStarOverride && (stagedScene.TimeOfDay == "" || stagedScene.TimeOfDay == rc.Scene.TimeOfDay) {
+				travelMins, _, _ := d.applyDestinationTravelTime(ctx, stagedOriginRC, &rc, characterID, stagedScene.TravelMode, false, &activeStarTime, wp)
+				if travelMins > 0 {
+					domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+					timeUpdated = true
 				}
 			}
 			if characterID != "" && d.knowledgeRepo != nil {

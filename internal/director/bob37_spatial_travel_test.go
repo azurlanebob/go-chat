@@ -306,6 +306,43 @@ func TestBOB37_BuildingLifecycleTenancyMapAPIAndCircleMeetingTime(t *testing.T) 
 	}
 }
 
+func TestBOB37_UpdateSceneDirectMoveCalculatesTravelTime(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	broker := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, broker, broker, nil, 3, nil)
+	wp := domain.DefaultMedievalWorldPack()
+
+	startST := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 8, Minute: 0}
+	startTs := startST.ToTimestamp()
+	charID := "01JCHARBOB37DIRECTMOVE001"
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID: charID, WorldID: wp.ID, StartingLocation: "港邊酒館",
+		PosX: 0, PosY: 0, PosZ: 0, TravelMode: domain.TravelModeWalk,
+		StartingStarTime: &startST, CurrentStarTime: &startST, CurrentStarTimestamp: startTs,
+	})
+
+	// Direct map move to Royal Magic Tower (~48.4 km away), even if client echoes old StarTime -> must compute walk travel time & advance StarTimestamp
+	_, err := d.UpdateScene(ctx, "tavern-1", domain.SceneSnapshot{
+		WorldID:    wp.ID,
+		LocationID: "loc-royal-magic-tower",
+		Location:   "王都魔法塔",
+		StarTime:   &startST,
+	}, charID)
+	if err != nil {
+		t.Fatalf("UpdateScene direct move failed: %v", err)
+	}
+
+	updatedScene := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", wp.ID, charID).Scene
+	if updatedScene.LocationID != "loc-royal-magic-tower" || updatedScene.PosX != 45000 || updatedScene.PosY != 18000 {
+		t.Fatalf("expected arrival at Royal Magic Tower (45000,18000), got id=%q (%d,%d)", updatedScene.LocationID, updatedScene.PosX, updatedScene.PosY)
+	}
+	elapsed := updatedScene.StarTimestamp - startTs
+	if elapsed < 1000 {
+		t.Fatalf("expected > 1000 minutes (walk + rest + overnight camp) for 48km direct move, got %d", elapsed)
+	}
+}
+
 func itoa64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
