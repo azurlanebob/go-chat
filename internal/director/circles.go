@@ -792,12 +792,20 @@ func (d *SceneDirector) AcceptCircleInvite(ctx context.Context, roomID, approver
 		d.LeaveCircle(ctx, roomID, invCopy.InitiatorID)
 	}
 
-	// Compute T_sync = max(T_members) — strictly forward-only alignment
+	// Compute T_sync = max(T_members) + travel_minutes (distance / initiator speed) — strictly forward-only alignment
 	var syncTs int64
 	var syncST domain.StarTime
+	var targetPosX, targetPosY, targetPosZ int64
+	var hasTargetPos bool
 	wp := d.resolveWorldPack(ctx, invCopy.WorldID)
 	for _, mid := range members {
 		rcM := d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", mid)
+		if mid == invCopy.TargetID {
+			targetPosX = rcM.Scene.PosX
+			targetPosY = rcM.Scene.PosY
+			targetPosZ = rcM.Scene.PosZ
+			hasTargetPos = true
+		}
 		if rcM.Scene.StarTimestamp > syncTs || syncTs == 0 {
 			syncTs = rcM.Scene.StarTimestamp
 			if rcM.Scene.StarTime != nil {
@@ -810,6 +818,41 @@ func (d *SceneDirector) AcceptCircleInvite(ctx context.Context, roomID, approver
 	if syncTs == 0 {
 		syncST = wp.DefaultStartTime()
 		syncTs = syncST.ToTimestamp()
+	}
+
+	var travelMinutes int64
+	if hasTargetPos {
+		dist := domain.Distance3DMeters(rcInit.Scene.PosX, rcInit.Scene.PosY, rcInit.Scene.PosZ, targetPosX, targetPosY, targetPosZ)
+		if dist > 10 {
+			mode, mountNPC, vehicleItem := d.ResolveEffectiveTravelMode(ctx, rcInit, invCopy.InitiatorID, "", wp)
+			baseSpeed := 0
+			if mountNPC != nil && mountNPC.MobilityProfile != nil {
+				baseSpeed = mountNPC.MobilityProfile.BaseSpeedMPerMin
+			}
+			vehicleMax := 0
+			if vehicleItem != nil {
+				if v, ok := vehicleItem.BaseStats["max_safe_speed_m_per_min"]; ok {
+					vehicleMax = int(payloadInt64FromAny(v))
+				}
+			}
+			plan := domain.CalculateTravelPlan(domain.TravelCalculationRequest{
+				DistanceMeters:        dist,
+				TravelMode:            mode,
+				BaseSpeedMPerMin:      baseSpeed,
+				VehicleMaxSafeMPerMin: vehicleMax,
+				TerrainType:           domain.EnvOutdoorMild,
+				HasVehicle:            vehicleItem != nil,
+				WorldPack:             wp,
+			})
+			travelMinutes = plan.TotalMinutes
+			if travelMinutes < 1 {
+				travelMinutes = 1
+			}
+			syncTs += travelMinutes
+			syncST = domain.StarTimeFromTimestamp(syncTs)
+		}
+		// Move initiator beside target in shared location
+		d.moveCharacterPositionInRoom(ctx, roomID, invCopy.InitiatorID, targetPosX, targetPosY, targetPosZ)
 	}
 
 	// Persist circle membership
@@ -871,6 +914,24 @@ func (d *SceneDirector) AcceptCircleInvite(ctx context.Context, roomID, approver
 
 	d.BroadcastRoomPresence(ctx, roomID)
 	return &circleCopy, nil
+}
+
+func (d *SceneDirector) moveCharacterPositionInRoom(ctx context.Context, roomID, charID string, posX, posY, posZ int64) {
+	if roomID == "" || charID == "" {
+		return
+	}
+	key := roomSessionKey(roomID, charID)
+	d.mu.Lock()
+	if rc, ok := d.rooms[key]; ok {
+		rc.Scene.PosX = posX
+		rc.Scene.PosY = posY
+		rc.Scene.PosZ = posZ
+		d.rooms[key] = rc
+	}
+	d.mu.Unlock()
+	if d.knowledgeRepo != nil {
+		_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, charID, posX, posY, posZ, "", "")
+	}
 }
 
 // DeclineCircleInvite cancels an invitation when any target declines.

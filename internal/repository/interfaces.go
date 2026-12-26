@@ -34,6 +34,7 @@ type CharacterKnowledgeRepository interface {
 	ListNPCKnowledgeInWorld(ctx context.Context, worldID, npcID, targetCharacterID string, asOfStarTimestamp int64) ([]domain.NPCKnowledgeFact, error)
 	SaveNPCKnowledge(ctx context.Context, fact domain.NPCKnowledgeFact) error
 	AdvanceCharacterStarTime(ctx context.Context, characterID string, nextTime domain.StarTime) (*domain.PlayerCharacterContext, error)
+	UpdateCharacterPosition(ctx context.Context, characterID string, posX, posY, posZ int64, heading, travelMode string) error
 	AppendCharacterStoryFact(ctx context.Context, characterID, field, value string, starTime domain.StarTime, suspected bool) error
 	GetRoomScene(ctx context.Context, roomID string) (*domain.SceneSnapshot, error)
 	SaveRoomScene(ctx context.Context, roomID string, scene domain.SceneSnapshot) error
@@ -165,6 +166,10 @@ type EconomyRepository interface {
 type WorldTimelineRepository interface {
 	ResolveOrCreateLocation(ctx context.Context, worldID, locationName, regionID string, starTs int64, wp *domain.WorldPack) (*domain.Location, error)
 	GetLocationByID(ctx context.Context, worldID, locationID string) (*domain.Location, error)
+	FindLocationAtPoint(ctx context.Context, worldID string, x, y, z, asOfStarTs int64) (*domain.Location, error)
+	ListLocationsInChunkRadius(ctx context.Context, worldID string, cx, cy, radiusChunks int, asOfStarTs int64) ([]domain.Location, error)
+	CreateSpatialLocation(ctx context.Context, loc domain.Location) (*domain.Location, error)
+	ListWorldMapLocations(ctx context.Context, worldID string, asOfStarTs int64, chunkX, chunkY *int, radiusChunks int) ([]domain.Location, map[string]*domain.WorldEntityState, map[string]*domain.WorldEntityState, error)
 	UpdateLocationVisualSeed(ctx context.Context, worldID, locationID, seedPrompt string, visualSeed int64) error
 	GetEntityStateAt(ctx context.Context, worldID, entityType, entityID string, asOfStarTs int64) (*domain.WorldEntityState, error)
 	ListEntityStatesAfter(ctx context.Context, worldID, entityType, entityID string, afterStarTs int64) ([]domain.WorldEntityState, error)

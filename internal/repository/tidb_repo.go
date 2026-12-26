@@ -445,9 +445,15 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		birthYear            int
 		birthTs              int64
 		age                  int
+		posX, posY, posZ     int64
+		lastHeading          string
+		travelMode           string
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
+		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
+		       COALESCE(pos_x, 0), COALESCE(pos_y, 0), COALESCE(pos_z, 0),
+		       COALESCE(last_heading, 'north'), COALESCE(travel_mode, 'walk'),
+		       name, COALESCE(appearance_template, 'ordinary'),
 		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
 		       visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
@@ -455,7 +461,19 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "pos_x") || strings.Contains(strings.ToLower(err.Error()), "travel_mode")) {
+		err = r.db.QueryRowContext(ctx, `
+			SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
+			       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
+			       visibility_profile, identity_card,
+			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
+			       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
+			FROM player_characters
+			WHERE id = ?
+			LIMIT 1
+		`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	}
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "starting_location") || strings.Contains(strings.ToLower(err.Error()), "appearance_seed_prompt")) {
 		err = r.db.QueryRowContext(ctx, `
 			SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
@@ -499,6 +517,11 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		ID:                   id,
 		WorldID:              worldID,
 		StartingLocation:     strings.TrimSpace(startingLocation),
+		PosX:                 posX,
+		PosY:                 posY,
+		PosZ:                 posZ,
+		LastHeading:          fallbackStrRepo(strings.TrimSpace(lastHeading), "north"),
+		TravelMode:           fallbackStrRepo(strings.TrimSpace(travelMode), domain.TravelModeWalk),
 		Name:                 name,
 		AppearanceTemplate:   appearanceTemplate,
 		AppearanceSeedPrompt: appearanceSeedPrompt,
@@ -568,6 +591,23 @@ func (r *TiDBMessageRepository) AdvanceCharacterStarTime(ctx context.Context, ch
 	charCtx.CurrentStarTimestamp = ts
 	charCtx.Age = newAge
 	return charCtx, nil
+}
+
+func (r *TiDBMessageRepository) UpdateCharacterPosition(ctx context.Context, characterID string, posX, posY, posZ int64, heading, travelMode string) error {
+	if characterID == "" {
+		return nil
+	}
+	h := fallbackStrRepo(strings.TrimSpace(heading), "north")
+	tm := fallbackStrRepo(strings.TrimSpace(travelMode), domain.TravelModeWalk)
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE player_characters
+		SET pos_x = ?, pos_y = ?, pos_z = ?, last_heading = ?, travel_mode = ?, updated_at = ?
+		WHERE id = ?
+	`, posX, posY, posZ, h, tm, time.Now().UTC(), characterID)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column") {
+		return nil
+	}
+	return err
 }
 
 func (r *TiDBMessageRepository) AppendCharacterStoryFact(ctx context.Context, characterID, field, value string, starTime domain.StarTime, suspected bool) error {
@@ -983,7 +1023,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		       COALESCE(n.outward_demeanor, ''), COALESCE(n.inner_motivation, ''),
 		       COALESCE(n.life_goal, ''), COALESCE(n.short_term_goal, ''), n.personality_profile,
 		       COALESCE(n.surface_persona, ''), n.anomalies,
-		       COALESCE(n.mobility, 'anchored'), n.active_time_slots, COALESCE(n.active_until_star_timestamp, 0),
+		       COALESCE(n.mobility, 'anchored'), n.mobility_profile, n.active_time_slots, COALESCE(n.active_until_star_timestamp, 0),
 		       COALESCE(n.home_location, ''),
 		       COALESCE(n.appearance_summary, ''), COALESCE(n.appearance_seed_prompt, ''),
 		       COALESCE(n.visual_seed, 0), COALESCE(n.is_dynamic, 0),
@@ -1007,6 +1047,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			npc             domain.NPC
 			translationsRaw []byte
 			canSpeakFlag    bool
+			mobilityProfRaw []byte
 			timeSlotsRaw    []byte
 			profileRaw      []byte
 			anomaliesRaw    []byte
@@ -1046,6 +1087,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.SurfacePersona,
 			&anomaliesRaw,
 			&npc.Mobility,
+			&mobilityProfRaw,
 			&timeSlotsRaw,
 			&npc.ActiveUntilStarTimestamp,
 			&npc.HomeLocation,
@@ -1077,6 +1119,12 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			var trMap map[string]string
 			if json.Unmarshal(translationsRaw, &trMap) == nil && len(trMap) > 0 {
 				npc.Translations = trMap
+			}
+		}
+		if len(mobilityProfRaw) > 0 {
+			var mp domain.MobilityProfile
+			if json.Unmarshal(mobilityProfRaw, &mp) == nil && mp.BaseSpeedMPerMin > 0 {
+				npc.MobilityProfile = &mp
 			}
 		}
 		if len(timeSlotsRaw) > 0 {
@@ -1216,15 +1264,19 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	if sizeTier != "" {
 		sizeTier = domain.NormalizeSizeTier(sizeTier)
 	}
+	var mobilityProfBytes []byte
+	if npc.MobilityProfile != nil {
+		mobilityProfBytes, _ = json.Marshal(npc.MobilityProfile)
+	}
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
 			id, world_id, canonical_name, name, translations, race, gender, body_type, size_tier, base_allure, base_presence, base_threat, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
 			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, short_term_goal,
-			personality_profile, surface_persona, anomalies, mobility, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
+			personality_profile, surface_persona, anomalies, mobility, mobility_profile, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			canonical_name = COALESCE(NULLIF(VALUES(canonical_name), ''), canonical_name),
@@ -1255,6 +1307,7 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			surface_persona = COALESCE(NULLIF(VALUES(surface_persona), ''), surface_persona),
 			anomalies = COALESCE(VALUES(anomalies), anomalies),
 			mobility = VALUES(mobility),
+			mobility_profile = COALESCE(VALUES(mobility_profile), mobility_profile),
 			active_time_slots = COALESCE(VALUES(active_time_slots), active_time_slots),
 			active_until_star_timestamp = COALESCE(VALUES(active_until_star_timestamp), active_until_star_timestamp),
 			home_location = VALUES(home_location),
@@ -1266,7 +1319,7 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 		nullableStr(npc.Gender), nullableStr(npc.BodyType), nullableStr(sizeTier), baseAllure, basePresence, baseThreat,
 		entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
 		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
-		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
+		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(mobilityProfBytes), nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
 	if err != nil {

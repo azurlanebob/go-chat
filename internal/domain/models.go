@@ -39,15 +39,24 @@ const (
 )
 
 type SceneSnapshot struct {
-	WorldID              string                  `json:"world_id,omitempty"`
-	LocationID           string                  `json:"location_id,omitempty"`
-	Location             string                  `json:"location,omitempty"`
-	LocationTranslations map[string]string       `json:"location_translations,omitempty"`
-	LocationStatus       string                  `json:"location_status,omitempty"`
-	LocationStatusLabel  string                  `json:"location_status_label,omitempty"`
-	LocationSummary      string                  `json:"location_summary,omitempty"`
-	LocationVisualURL    string                  `json:"location_visual_url,omitempty"`
-	VisibleObjects             []VisibleLocationObject `json:"visible_objects,omitempty"`
+	WorldID                      string                  `json:"world_id,omitempty"`
+	LocationID                   string                  `json:"location_id,omitempty"`
+	Location                     string                  `json:"location,omitempty"`
+	LocationSubtitle             string                  `json:"location_subtitle,omitempty"`
+	LocationSubtitleTranslations map[string]string       `json:"location_subtitle_translations,omitempty"`
+	LocationTranslations         map[string]string       `json:"location_translations,omitempty"`
+	LocationStatus               string                  `json:"location_status,omitempty"`
+	LocationStatusLabel          string                  `json:"location_status_label,omitempty"`
+	LocationSummary              string                  `json:"location_summary,omitempty"`
+	LocationVisualURL            string                  `json:"location_visual_url,omitempty"`
+	MapIcon                      string                  `json:"map_icon,omitempty"`
+	PosX                         int64                   `json:"pos_x"`
+	PosY                         int64                   `json:"pos_y"`
+	PosZ                         int64                   `json:"pos_z"`
+	LastHeading                  string                  `json:"last_heading,omitempty"`
+	TravelMode                   string                  `json:"travel_mode,omitempty"`
+	LocationDescription          string                  `json:"location_description,omitempty"`
+	VisibleObjects               []VisibleLocationObject `json:"visible_objects,omitempty"`
 	Weather                    string                  `json:"weather,omitempty"`
 	WeatherTranslations        map[string]string       `json:"weather_translations,omitempty"`
 	WeatherEndsAtStarTimestamp int64                   `json:"weather_ends_at_star_timestamp,omitempty"`
@@ -388,6 +397,7 @@ type NPC struct {
 	PersonalityProfile         *NPCPersonalityProfile `json:"personality_profile,omitempty"`
 	CharmProfile               *NPCCharmProfile       `json:"charm_profile,omitempty"`
 	Mobility                   string                 `json:"mobility,omitempty"` // "anchored" | "companion" | "transient"
+	MobilityProfile            *MobilityProfile       `json:"mobility_profile,omitempty"`
 	ActiveTimeSlots            []string               `json:"active_time_slots,omitempty"`
 	ActiveUntilStarTimestamp   int64                  `json:"active_until_star_timestamp,omitempty"`
 	HomeLocation               string                 `json:"home_location,omitempty"`
@@ -463,6 +473,7 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.Anomalies = nil
 	out.PersonalityProfile = nil
 	out.CharmProfile = nil
+	out.MobilityProfile = nil
 	out.InitialAcquaintanceStatus = ""
 	out.InitialAffinity = nil
 	out.InitialRelationshipFact = ""
@@ -977,6 +988,11 @@ type PlayerCharacterContext struct {
 	ID                   string            `json:"id,omitempty"`
 	WorldID              string            `json:"world_id,omitempty"`
 	StartingLocation     string            `json:"starting_location,omitempty"`
+	PosX                 int64             `json:"pos_x"`
+	PosY                 int64             `json:"pos_y"`
+	PosZ                 int64             `json:"pos_z"`
+	LastHeading          string            `json:"last_heading,omitempty"`
+	TravelMode           string            `json:"travel_mode,omitempty"`
 	Name                 string            `json:"name,omitempty"`
 	AppearanceTemplate   string            `json:"appearance_template,omitempty"`
 	AppearanceSeedPrompt string            `json:"-"`
@@ -1014,6 +1030,11 @@ func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 		ID:                   p.ID,
 		WorldID:              p.WorldID,
 		StartingLocation:     p.StartingLocation,
+		PosX:                 p.PosX,
+		PosY:                 p.PosY,
+		PosZ:                 p.PosZ,
+		LastHeading:          p.LastHeading,
+		TravelMode:           p.TravelMode,
 		Name:                 p.Name,
 		AppearanceTemplate:   p.AppearanceTemplate,
 		AppearanceSeedPrompt: p.AppearanceSeedPrompt,
@@ -1104,6 +1125,13 @@ func (rc RoomContext) Clone() RoomContext {
 		}
 		out.Scene.LocationTranslations = locTr
 	}
+	if rc.Scene.LocationSubtitleTranslations != nil {
+		subTr := make(map[string]string, len(rc.Scene.LocationSubtitleTranslations))
+		for k, v := range rc.Scene.LocationSubtitleTranslations {
+			subTr[k] = v
+		}
+		out.Scene.LocationSubtitleTranslations = subTr
+	}
 	if len(rc.Scene.VisibleObjects) > 0 {
 		objs := make([]VisibleLocationObject, len(rc.Scene.VisibleObjects))
 		copy(objs, rc.Scene.VisibleObjects)
@@ -1135,6 +1163,10 @@ func (rc RoomContext) Clone() RoomContext {
 		if npc.CharmProfile != nil {
 			charmCopy := *npc.CharmProfile
 			copied.CharmProfile = &charmCopy
+		}
+		if npc.MobilityProfile != nil {
+			mobCopy := *npc.MobilityProfile
+			copied.MobilityProfile = &mobCopy
 		}
 		if npc.InitialAffinity != nil {
 			affCopy := *npc.InitialAffinity

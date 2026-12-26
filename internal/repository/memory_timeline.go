@@ -38,6 +38,7 @@ func (r *MemoryMessageRepository) ResolveOrCreateLocation(_ context.Context, wor
 	// Dynamic location creation for newly explored narrative locations
 	id := "loc-" + strings.ToLower(domain.NewULID())
 	sec, traf, env := inferLocationDefaults(cleanName, regionID)
+	cx, cy, cz, minX, maxX, minY, maxY, minZ, maxZ, chX, chY := r.allocateSpatialBoundsLocked(worldID, cleanName, 0, 0, 0)
 	loc := domain.Location{
 		ID:                   id,
 		WorldID:              worldID,
@@ -49,6 +50,19 @@ func (r *MemoryMessageRepository) ResolveOrCreateLocation(_ context.Context, wor
 		SecurityLevel:        sec,
 		TrafficLevel:         traf,
 		EnvironmentType:      env,
+		LocationKind:         inferLocationKindFromName(cleanName),
+		MapIcon:              inferMapIconFromName(cleanName),
+		CenterX:              cx,
+		CenterY:              cy,
+		CenterZ:              cz,
+		MinX:                 minX,
+		MaxX:                 maxX,
+		MinY:                 minY,
+		MaxY:                 maxY,
+		MinZ:                 minZ,
+		MaxZ:                 maxZ,
+		ChunkX:               chX,
+		ChunkY:               chY,
 		DefaultStatus:        domain.EntityStatusIntact,
 		VisualSeed:           domain.DeriveLocationVisualSeed(id),
 		IsDynamic:            true,
@@ -57,6 +71,187 @@ func (r *MemoryMessageRepository) ResolveOrCreateLocation(_ context.Context, wor
 	r.locations[worldID+"|"+loc.ID] = loc
 	cp := loc
 	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) FindLocationAtPoint(_ context.Context, worldID string, x, y, z, asOfStarTs int64) (*domain.Location, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var best *domain.Location
+	var bestVolume int64
+	for _, loc := range r.locations {
+		if loc.WorldID != worldID {
+			continue
+		}
+		if asOfStarTs >= 0 && loc.CreatedStarTimestamp > asOfStarTs {
+			continue
+		}
+		if loc.ConstructionStartStarTimestamp > 0 && asOfStarTs >= 0 && asOfStarTs < loc.ConstructionStartStarTimestamp {
+			continue
+		}
+		if !loc.ContainsPoint(x, y, z) {
+			continue
+		}
+		vol := (loc.MaxX - loc.MinX) * (loc.MaxY - loc.MinY) * maxInt64(1, loc.MaxZ-loc.MinZ)
+		if best == nil || vol < bestVolume {
+			cp := loc
+			best = &cp
+			bestVolume = vol
+		}
+	}
+	return best, nil
+}
+
+func (r *MemoryMessageRepository) ListLocationsInChunkRadius(_ context.Context, worldID string, cx, cy, radiusChunks int, asOfStarTs int64) ([]domain.Location, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if radiusChunks < 0 {
+		radiusChunks = 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.Location
+	for _, loc := range r.locations {
+		if loc.WorldID != worldID {
+			continue
+		}
+		if asOfStarTs >= 0 && loc.CreatedStarTimestamp > asOfStarTs {
+			continue
+		}
+		if loc.ChunkX < cx-radiusChunks || loc.ChunkX > cx+radiusChunks || loc.ChunkY < cy-radiusChunks || loc.ChunkY > cy+radiusChunks {
+			continue
+		}
+		out = append(out, loc)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (r *MemoryMessageRepository) CreateSpatialLocation(_ context.Context, loc domain.Location) (*domain.Location, error) {
+	if loc.WorldID == "" {
+		loc.WorldID = domain.DefaultWorldID
+	}
+	if loc.ID == "" {
+		loc.ID = "loc-" + strings.ToLower(domain.NewULID())
+	}
+	if loc.VisualSeed <= 0 {
+		loc.VisualSeed = domain.DeriveLocationVisualSeed(loc.ID)
+	}
+	if loc.DefaultStatus == "" {
+		loc.DefaultStatus = domain.EntityStatusIntact
+	}
+	loc.ChunkX, loc.ChunkY = domain.ChunkForCoord(loc.CenterX, loc.CenterY, domain.DefaultChunkSizeMeters)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.locations[loc.WorldID+"|"+loc.ID] = loc
+	cp := loc
+	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) ListWorldMapLocations(_ context.Context, worldID string, asOfStarTs int64, chunkX, chunkY *int, radiusChunks int) ([]domain.Location, map[string]*domain.WorldEntityState, map[string]*domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var locs []domain.Location
+	statusMap := make(map[string]*domain.WorldEntityState)
+	tenancyMap := make(map[string]*domain.WorldEntityState)
+	for _, loc := range r.locations {
+		if loc.WorldID != worldID {
+			continue
+		}
+		if asOfStarTs >= 0 && loc.CreatedStarTimestamp > asOfStarTs {
+			continue
+		}
+		if chunkX != nil && chunkY != nil {
+			rad := radiusChunks
+			if rad < 0 {
+				rad = 0
+			}
+			if loc.ChunkX < *chunkX-rad || loc.ChunkX > *chunkX+rad || loc.ChunkY < *chunkY-rad || loc.ChunkY > *chunkY+rad {
+				continue
+			}
+		}
+		locs = append(locs, loc)
+		if st := r.getEntityStateAtLocked(worldID, domain.EntityTypeLocation, loc.ID, asOfStarTs); st != nil {
+			statusMap[loc.ID] = st
+		}
+		if tn := r.getEntityStateAtLocked(worldID, domain.EntityTypeLocationTenancy, loc.ID, asOfStarTs); tn != nil {
+			tenancyMap[loc.ID] = tn
+		}
+	}
+	sort.Slice(locs, func(i, j int) bool {
+		if locs[i].IsDynamic != locs[j].IsDynamic {
+			return !locs[i].IsDynamic
+		}
+		return locs[i].ID < locs[j].ID
+	})
+	return locs, statusMap, tenancyMap, nil
+}
+
+func (r *MemoryMessageRepository) allocateSpatialBoundsLocked(worldID, name string, hintX, hintY, hintZ int64) (cx, cy, cz, minX, maxX, minY, maxY, minZ, maxZ int64, chX, chY int) {
+	halfX, halfY, halfZ := defaultBoundsForName(name)
+	candX, candY := hintX, hintY
+	if candX == 0 && candY == 0 {
+		candX = 500
+		candY = 500
+	}
+	for step := 0; step < 64; step++ {
+		x0 := candX - halfX
+		x1 := candX + halfX
+		y0 := candY - halfY
+		y1 := candY + halfY
+		z0 := hintZ
+		z1 := hintZ + halfZ
+		collides := false
+		for _, loc := range r.locations {
+			if loc.WorldID != worldID {
+				continue
+			}
+			if aabbOverlaps3D(x0, x1, y0, y1, z0, z1, loc.MinX, loc.MaxX, loc.MinY, loc.MaxY, loc.MinZ, loc.MaxZ) {
+				collides = true
+				break
+			}
+		}
+		if !collides {
+			cx, cy, cz = candX, candY, hintZ
+			minX, maxX, minY, maxY, minZ, maxZ = x0, x1, y0, y1, z0, z1
+			chX, chY = domain.ChunkForCoord(cx, cy, domain.DefaultChunkSizeMeters)
+			return
+		}
+		candX += halfX*2 + 200
+		if step%4 == 3 {
+			candY += halfY*2 + 200
+		}
+	}
+	cx, cy, cz = candX, candY, hintZ
+	minX, maxX, minY, maxY, minZ, maxZ = candX-halfX, candX+halfX, candY-halfY, candY+halfY, hintZ, hintZ+halfZ
+	chX, chY = domain.ChunkForCoord(cx, cy, domain.DefaultChunkSizeMeters)
+	return
+}
+
+func aabbOverlaps3D(ax0, ax1, ay0, ay1, az0, az1, bx0, bx1, by0, by1, bz0, bz1 int64) bool {
+	if ax1 <= bx0 || ax0 >= bx1 {
+		return false
+	}
+	if ay1 <= by0 || ay0 >= by1 {
+		return false
+	}
+	if az1 <= bz0 || az0 >= bz1 {
+		return false
+	}
+	return true
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (r *MemoryMessageRepository) findLocationLocked(worldID, needle string) *domain.Location {

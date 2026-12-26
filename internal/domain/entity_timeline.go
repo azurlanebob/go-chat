@@ -8,17 +8,21 @@ import (
 const (
 	EntityTypeLocation        = "location"
 	EntityTypeLocationWeather = "location_weather"
+	EntityTypeLocationTenancy = "location_tenancy"
+	EntityTypeMountCooldown   = "mount_cooldown"
 	EntityTypeObject          = "object"
 	EntityTypeItem            = "item"
 	EntityTypeNPC             = "npc"
 	EntityTypeFaction         = "faction"
 
-	EntityStatusIntact      = "intact"
-	EntityStatusBurning     = "burning"
-	EntityStatusRuins       = "ruins"
-	EntityStatusRebuilding  = "rebuilding"
-	EntityStatusRebuilt     = "rebuilt"
-	EntityStatusDestroyed   = "destroyed"
+	EntityStatusIntact            = "intact"
+	EntityStatusUnderConstruction = "under_construction"
+	EntityStatusNotBuilt          = "not_built"
+	EntityStatusBurning           = "burning"
+	EntityStatusRuins             = "ruins"
+	EntityStatusRebuilding        = "rebuilding"
+	EntityStatusRebuilt           = "rebuilt"
+	EntityStatusDestroyed         = "destroyed"
 	EntityStatusActive      = "active"
 	EntityStatusGoalUpdated = "goal_updated"
 	EntityStatusDead        = "dead"
@@ -257,21 +261,39 @@ func DefaultMedievalWeatherCatalog() []WeatherPreset {
 
 // Location represents a canonical or dynamically discovered place in a WorldPack.
 type Location struct {
-	ID                   string            `json:"id"`
-	WorldID              string            `json:"world_id"`
-	RegionID             string            `json:"region_id,omitempty"`
-	CanonicalName        string            `json:"canonical_name"`
-	Name                 string            `json:"name"`
-	Translations         map[string]string `json:"translations,omitempty"`
-	Aliases              []string          `json:"aliases,omitempty"`
-	SecurityLevel        string            `json:"security_level"`
-	TrafficLevel         string            `json:"traffic_level"`
-	EnvironmentType      string            `json:"environment_type"`
-	DefaultStatus        string            `json:"default_status"`
-	VisualSeed           int64             `json:"visual_seed,omitempty"`
-	VisualSeedPrompt     string            `json:"visual_seed_prompt,omitempty"`
-	IsDynamic            bool              `json:"is_dynamic,omitempty"`
-	CreatedStarTimestamp int64             `json:"created_star_timestamp,omitempty"`
+	ID                             string            `json:"id"`
+	WorldID                        string            `json:"world_id"`
+	RegionID                       string            `json:"region_id,omitempty"`
+	CanonicalName                  string            `json:"canonical_name"`
+	Name                           string            `json:"name"`
+	Subtitle                       string            `json:"subtitle,omitempty"`
+	SubtitleTranslations           map[string]string `json:"subtitle_translations,omitempty"`
+	Translations                   map[string]string `json:"translations,omitempty"`
+	Aliases                        []string          `json:"aliases,omitempty"`
+	SecurityLevel                  string            `json:"security_level"`
+	TrafficLevel                   string            `json:"traffic_level"`
+	EnvironmentType                string            `json:"environment_type"`
+	LocationKind                   string            `json:"location_kind,omitempty"`
+	BuildingSize                   string            `json:"building_size,omitempty"`
+	ConstructionStartStarTimestamp int64             `json:"construction_start_star_timestamp,omitempty"`
+	BuiltAtStarTimestamp           int64             `json:"built_at_star_timestamp,omitempty"`
+	MapIcon                        string            `json:"map_icon,omitempty"`
+	CenterX                        int64             `json:"center_x"`
+	CenterY                        int64             `json:"center_y"`
+	CenterZ                        int64             `json:"center_z"`
+	MinX                           int64             `json:"min_x"`
+	MaxX                           int64             `json:"max_x"`
+	MinY                           int64             `json:"min_y"`
+	MaxY                           int64             `json:"max_y"`
+	MinZ                           int64             `json:"min_z"`
+	MaxZ                           int64             `json:"max_z"`
+	ChunkX                         int               `json:"chunk_x"`
+	ChunkY                         int               `json:"chunk_y"`
+	DefaultStatus                  string            `json:"default_status"`
+	VisualSeed                     int64             `json:"visual_seed,omitempty"`
+	VisualSeedPrompt               string            `json:"visual_seed_prompt,omitempty"`
+	IsDynamic                      bool              `json:"is_dynamic,omitempty"`
+	CreatedStarTimestamp           int64             `json:"created_star_timestamp,omitempty"`
 }
 
 // WorldEntityState represents an append-only Star Calendar state transition for a shared world entity.
@@ -380,20 +402,35 @@ func DeriveLocationVisualSeed(locationID string) int64 {
 
 // DefaultMedievalLocations returns the canonical seeded locations matching LocationTimelineSeeder.php.
 func DefaultMedievalLocations() []Location {
+	tsBuiltTower := StarTime{Year: 1005, Month: 1, Day: 1, Hour: 0, Minute: 0}.ToTimestamp()
+	tsBuiltTavern := StarTime{Year: 1050, Month: 1, Day: 1, Hour: 0, Minute: 0}.ToTimestamp()
+	tsBuiltForge := StarTime{Year: 1062, Month: 1, Day: 1, Hour: 0, Minute: 0}.ToTimestamp()
+	tsBuiltFarm := StarTime{Year: 1085, Month: 1, Day: 1, Hour: 0, Minute: 0}.ToTimestamp()
+
 	return []Location{
 		{
 			ID: "loc-harbor-tavern", WorldID: DefaultWorldID, RegionID: "region-port",
 			CanonicalName: "Harbor Tavern", Name: "港邊酒館",
+			Subtitle: "1F 大廳",
+			SubtitleTranslations: map[string]string{"en": "1F Main Hall", "zh-TW": "1F 大廳", "zh-CN": "1F 大厅", "ja": "1F ホール"},
 			Translations: map[string]string{
 				"en": "Harbor Tavern", "zh-TW": "港邊酒館", "zh-CN": "港边酒馆",
 				"ja": "港の酒場", "ko": "항구 선술집", "es": "Taberna del Puerto",
 				"pt-BR": "Taverna do Porto", "fr": "Taverne du Port", "de": "Hafentaverne",
 				"ru": "Портовая таверна", "id": "Kedai Pelabuhan",
 			},
-			Aliases:          []string{"港邊酒館", "酒館", "星錨酒館", "Harbor Tavern", "Tavern", "Star Anchor Tavern"},
-			SecurityLevel:    SecuritySafe,
-			TrafficLevel:     TrafficHigh,
-			EnvironmentType:  EnvIndoor,
+			Aliases:                        []string{"港邊酒館", "酒館", "星錨酒館", "Harbor Tavern", "Tavern", "Star Anchor Tavern"},
+			SecurityLevel:                  SecuritySafe,
+			TrafficLevel:                   TrafficHigh,
+			EnvironmentType:                EnvIndoor,
+			LocationKind:                   LocationKindIndoorFloor,
+			BuildingSize:                   "medium",
+			ConstructionStartStarTimestamp: tsBuiltTavern - 2*SeasonMinutes,
+			BuiltAtStarTimestamp:           tsBuiltTavern,
+			MapIcon:                        "🍺",
+			CenterX:                        0, CenterY: 0, CenterZ: 0,
+			MinX: -10, MaxX: 10, MinY: -10, MaxY: 10, MinZ: 0, MaxZ: 4,
+			ChunkX: 0, ChunkY: 0,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       301101,
 			VisualSeedPrompt: "wide establishing architectural photograph of a medieval coastal timber and stone tavern by a cobblestone harbor, weathered oak beams, arched doorway, lantern brackets",
@@ -401,16 +438,23 @@ func DefaultMedievalLocations() []Location {
 		{
 			ID: "loc-misty-forest", WorldID: DefaultWorldID, RegionID: "region-frontier",
 			CanonicalName: "Misty Forest", Name: "迷霧森林",
+			Subtitle: "外圍 1 區",
+			SubtitleTranslations: map[string]string{"en": "Outskirts Sector 1", "zh-TW": "外圍 1 區", "zh-CN": "外围 1 区", "ja": "外縁 1 区"},
 			Translations: map[string]string{
 				"en": "Misty Forest", "zh-TW": "迷霧森林", "zh-CN": "迷雾森林",
 				"ja": "霧の森", "ko": "안개 숲", "es": "Bosque Brumoso",
 				"pt-BR": "Floresta Nebulosa", "fr": "Forêt Brumeuse", "de": "Nebelwald",
 				"ru": "Туманный лес", "id": "Hutan Berkabut",
 			},
-			Aliases:          []string{"迷霧森林", "森林", "Misty Forest"},
-			SecurityLevel:    SecurityDangerous,
-			TrafficLevel:     TrafficLow,
-			EnvironmentType:  EnvHarsh,
+			Aliases:         []string{"迷霧森林", "森林", "Misty Forest"},
+			SecurityLevel:   SecurityDangerous,
+			TrafficLevel:    TrafficLow,
+			EnvironmentType: EnvHarsh,
+			LocationKind:    LocationKindOutskirts,
+			MapIcon:         "🌲",
+			CenterX:         1800, CenterY: 2400, CenterZ: 20,
+			MinX: 1300, MaxX: 2300, MinY: 1900, MaxY: 2900, MinZ: 0, MaxZ: 100,
+			ChunkX: 1, ChunkY: 2,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       302202,
 			VisualSeedPrompt: "wide establishing photograph of an ancient misty medieval woodland trail, towering mossy oak trees, gnarled roots, creeping ground fog",
@@ -418,16 +462,23 @@ func DefaultMedievalLocations() []Location {
 		{
 			ID: "loc-misty-elven-woods", WorldID: DefaultWorldID, RegionID: "region-elven",
 			CanonicalName: "Misty Elven Woods", Name: "迷霧精靈林",
+			Subtitle: "古林深處",
+			SubtitleTranslations: map[string]string{"en": "Deep Ancient Grove", "zh-TW": "古林深處", "zh-CN": "古林深处", "ja": "古林の奥地"},
 			Translations: map[string]string{
 				"en": "Misty Elven Woods", "zh-TW": "迷霧精靈林", "zh-CN": "迷雾精灵林",
 				"ja": "霧のエルフの森", "ko": "안개 엘프 숲", "es": "Bosque Élfico Brumoso",
 				"pt-BR": "Bosque Élfico Nebuloso", "fr": "Bois Elfique Brumeux", "de": "Nebeliger Elfenwald",
 				"ru": "Туманный эльфийский лес", "id": "Hutan Peri Berkabut",
 			},
-			Aliases:          []string{"迷霧精靈林", "精靈林", "Misty Elven Woods", "Elven Woods"},
-			SecurityLevel:    SecurityNormal,
-			TrafficLevel:     TrafficLow,
-			EnvironmentType:  EnvOutdoorMild,
+			Aliases:         []string{"迷霧精靈林", "精靈林", "Misty Elven Woods", "Elven Woods"},
+			SecurityLevel:   SecurityNormal,
+			TrafficLevel:    TrafficLow,
+			EnvironmentType: EnvOutdoorMild,
+			LocationKind:    LocationKindSector,
+			MapIcon:         "🌿",
+			CenterX:         3800, CenterY: 4800, CenterZ: 60,
+			MinX: 2800, MaxX: 4800, MinY: 3800, MaxY: 5800, MinZ: 10, MaxZ: 180,
+			ChunkX: 3, ChunkY: 4,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       303303,
 			VisualSeedPrompt: "wide establishing photograph of an ancient silver-barked elven grove, moss-covered carved boundary stones, soft drifting forest mist",
@@ -435,16 +486,26 @@ func DefaultMedievalLocations() []Location {
 		{
 			ID: "loc-royal-magic-tower", WorldID: DefaultWorldID, RegionID: "region-capital",
 			CanonicalName: "Royal Magic Tower", Name: "王都魔法塔",
+			Subtitle: "高塔廣場",
+			SubtitleTranslations: map[string]string{"en": "Spire Courtyard", "zh-TW": "高塔廣場", "zh-CN": "高塔广场", "ja": "尖塔の中庭"},
 			Translations: map[string]string{
 				"en": "Royal Magic Tower", "zh-TW": "王都魔法塔", "zh-CN": "王都魔法塔",
 				"ja": "王都の魔法塔", "ko": "왕도 마법탑", "es": "Torre Mágica Real",
 				"pt-BR": "Torre Mágica Real", "fr": "Tour de Magie Royale", "de": "Königlicher Magieturm",
 				"ru": "Королевская башня магии", "id": "Menara Sihir Kerajaan",
 			},
-			Aliases:          []string{"王都魔法塔", "魔法塔", "Royal Magic Tower", "Magic Tower"},
-			SecurityLevel:    SecuritySafe,
-			TrafficLevel:     TrafficMedium,
-			EnvironmentType:  EnvIndoor,
+			Aliases:                        []string{"王都魔法塔", "魔法塔", "Royal Magic Tower", "Magic Tower"},
+			SecurityLevel:                  SecuritySafe,
+			TrafficLevel:                   TrafficMedium,
+			EnvironmentType:                EnvIndoor,
+			LocationKind:                   LocationKindLandmark,
+			BuildingSize:                   "monumental",
+			ConstructionStartStarTimestamp: tsBuiltTower - 8*SeasonMinutes,
+			BuiltAtStarTimestamp:           tsBuiltTower,
+			MapIcon:                        "🗼",
+			CenterX:                        45000, CenterY: 18000, CenterZ: 0,
+			MinX: 44900, MaxX: 45100, MinY: 17900, MaxY: 18100, MinZ: 0, MaxZ: 80,
+			ChunkX: 45, ChunkY: 18,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       304404,
 			VisualSeedPrompt: "wide establishing photograph of a tall weathered medieval limestone spire tower, carved stone archways, cobblestone courtyard",
@@ -452,16 +513,26 @@ func DefaultMedievalLocations() []Location {
 		{
 			ID: "loc-new-farmstead", WorldID: DefaultWorldID, RegionID: "region-port",
 			CanonicalName: "New Farmstead", Name: "新農場",
+			Subtitle: "麥田農舍",
+			SubtitleTranslations: map[string]string{"en": "Wheatfield Barn", "zh-TW": "麥田農舍", "zh-CN": "麦田农舍", "ja": "麦畑の農舎"},
 			Translations: map[string]string{
 				"en": "New Farmstead", "zh-TW": "新農場", "zh-CN": "新农场",
 				"ja": "新しい農場", "ko": "새 농장", "es": "Granja Nueva",
 				"pt-BR": "Fazenda Nova", "fr": "Nouvelle Ferme", "de": "Neuer Bauernhof",
 				"ru": "Новая ферма", "id": "Ladang Baru",
 			},
-			Aliases:          []string{"新農場", "農場", "New Farmstead", "Farmstead"},
-			SecurityLevel:    SecurityNormal,
-			TrafficLevel:     TrafficLow,
-			EnvironmentType:  EnvOutdoorMild,
+			Aliases:                        []string{"新農場", "農場", "New Farmstead", "Farmstead"},
+			SecurityLevel:                  SecurityNormal,
+			TrafficLevel:                   TrafficLow,
+			EnvironmentType:                EnvOutdoorMild,
+			LocationKind:                   LocationKindLandmark,
+			BuildingSize:                   "medium",
+			ConstructionStartStarTimestamp: tsBuiltFarm - 2*SeasonMinutes,
+			BuiltAtStarTimestamp:           tsBuiltFarm,
+			MapIcon:                        "🌾",
+			CenterX:                        -1400, CenterY: 600, CenterZ: 0,
+			MinX: -1550, MaxX: -1250, MinY: 450, MaxY: 750, MinZ: 0, MaxZ: 15,
+			ChunkX: -2, ChunkY: 0,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       305505,
 			VisualSeedPrompt: "wide establishing photograph of a rustic medieval countryside farmstead, weathered timber barn, dry-stone fence, golden wheat fields",
@@ -469,16 +540,26 @@ func DefaultMedievalLocations() []Location {
 		{
 			ID: "loc-blacksmith-forge", WorldID: DefaultWorldID, RegionID: "region-port",
 			CanonicalName: "Blacksmith Forge", Name: "鐵匠鋪",
+			Subtitle: "港邊街區",
+			SubtitleTranslations: map[string]string{"en": "Harbor Street", "zh-TW": "港邊街區", "zh-CN": "港边街区", "ja": "港通り"},
 			Translations: map[string]string{
 				"en": "Blacksmith Forge", "zh-TW": "鐵匠鋪", "zh-CN": "铁匠铺",
 				"ja": "鍛冶屋", "ko": "대장간", "es": "Herrería",
 				"pt-BR": "Forja do Ferreiro", "fr": "Forge du Forgeron", "de": "Schmiede",
 				"ru": "Кузница", "id": "Pandai Besi",
 			},
-			Aliases:          []string{"鐵匠鋪", "鐵匠舖", "打鐵鋪", "Blacksmith Forge", "Forge"},
-			SecurityLevel:    SecuritySafe,
-			TrafficLevel:     TrafficMedium,
-			EnvironmentType:  EnvIndoor,
+			Aliases:                        []string{"鐵匠鋪", "鐵匠舖", "打鐵鋪", "Blacksmith Forge", "Forge"},
+			SecurityLevel:                  SecuritySafe,
+			TrafficLevel:                   TrafficMedium,
+			EnvironmentType:                EnvIndoor,
+			LocationKind:                   LocationKindIndoorFloor,
+			BuildingSize:                   "small",
+			ConstructionStartStarTimestamp: tsBuiltForge - SeasonMinutes,
+			BuiltAtStarTimestamp:           tsBuiltForge,
+			MapIcon:                        "⚒️",
+			CenterX:                        120, CenterY: -40, CenterZ: 0,
+			MinX: 110, MaxX: 130, MinY: -50, MaxY: -30, MinZ: 0, MaxZ: 5,
+			ChunkX: 0, ChunkY: -1,
 			DefaultStatus:    EntityStatusIntact,
 			VisualSeed:       306606,
 			VisualSeedPrompt: "wide establishing photograph of a medieval stone blacksmith forge, glowing charcoal hearth, heavy iron anvil, hanging tongs and hammers",

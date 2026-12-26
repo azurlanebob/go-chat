@@ -1093,6 +1093,10 @@ func ApplySceneTransitionToRoomWithWorld(
 
 			resolvedGender, resolvedBodyType, resolvedSizeTier, charmProf := ResolveSpawnedNPCPhysicalAndCharm(spec, resolvedRace, entityKind, rpgClass, personalitySeed, wp)
 			initAcq, initAff, initRelFact := ResolveSpawnedNPCInitialRelationship(spec)
+			var mobProfile *domain.MobilityProfile
+			if entityKind == domain.NPCEntityKindCreature {
+				mobProfile = domain.RollCreatureMobilityProfile(resolvedRace, name+" "+spec.AppearanceSummary, npcID, wp)
+			}
 
 			newNPC := domain.NPC{
 				ID:                        npcID,
@@ -1115,6 +1119,7 @@ func ApplySceneTransitionToRoomWithWorld(
 				SurfacePersona:            surfacePersona,
 				Anomalies:                 anomalies,
 				Mobility:                  mobility,
+				MobilityProfile:           mobProfile,
 				ActiveTimeSlots:           activeSlots,
 				ActiveUntilStarTimestamp:  activeUntilTs,
 				HomeLocation:              targetLoc,
@@ -1668,8 +1673,12 @@ func findCoreferentNPCIndex(npcs []domain.NPC, name string, spec SpawnedNPCSpec,
 			specRace = inferred
 		}
 	}
+	isCreature := (wp != nil && wp.IsCreatureRace(specRace)) || strings.EqualFold(spec.EntityKind, domain.NPCEntityKindCreature)
 	for i, n := range npcs {
 		if npcGenderMismatch(n.Name, normName) {
+			continue
+		}
+		if hasConflictingVisualDescriptor(n.Name+" "+n.AppearanceSummary, normName+" "+spec.AppearanceSummary) {
 			continue
 		}
 		for _, alias := range n.AllNames() {
@@ -1678,17 +1687,73 @@ func findCoreferentNPCIndex(npcs []domain.NPC, name string, spec SpawnedNPCSpec,
 			}
 			short := shortNPCAlias(alias)
 			if short != "" && (strings.Contains(strings.ToLower(normName), strings.ToLower(short)) || strings.Contains(strings.ToLower(alias), strings.ToLower(normName))) {
+				// Prevent distinct animals (e.g. "棕馬" vs "黑馬" / "馬2") from colliding on short suffix "馬"
+				if isCreature && hasDistinctAnimalQualifier(n.Name, normName) {
+					continue
+				}
 				return i
 			}
 		}
 		// Generic race/species coreference (e.g. "精靈" -> "美麗的精靈", "白狗" -> "小白狗")
+		// For creatures/mounts (e.g. two horses), do NOT merge if the new mention has distinct qualifiers or distinct descriptors.
 		if n.Race != "" && n.Race != defaultRace && (strings.EqualFold(n.Race, specRace) || strings.Contains(normName, n.Race)) {
+			if isCreature && hasDistinctAnimalQualifier(n.Name, normName) {
+				continue
+			}
 			if n.IsPresentInScene() || LocationsMatch(n.Location, targetLoc) || LocationsMatch(n.HomeLocation, targetLoc) || n.IsDynamic {
 				return i
 			}
 		}
 	}
 	return -1
+}
+
+func hasConflictingVisualDescriptor(a, b string) bool {
+	la := strings.ToLower(a)
+	lb := strings.ToLower(b)
+	colorGroups := [][]string{
+		{"黑", "black", "dark", "ebony"},
+		{"白", "white", "snow", "ivory"},
+		{"棕", "褐", "栗", "brown", "chestnut", "bay"},
+		{"紅", "赤", "red", "crimson"},
+		{"灰", "銀", "grey", "gray", "silver"},
+		{"金", "黃", "gold", "golden", "blonde"},
+	}
+	groupOf := func(s string) int {
+		for idx, g := range colorGroups {
+			for _, kw := range g {
+				if strings.Contains(s, kw) {
+					return idx
+				}
+			}
+		}
+		return -1
+	}
+	ga := groupOf(la)
+	gb := groupOf(lb)
+	return ga >= 0 && gb >= 0 && ga != gb
+}
+
+func hasDistinctAnimalQualifier(existingName, newName string) bool {
+	ea := strings.ToLower(strings.TrimSpace(existingName))
+	eb := strings.ToLower(strings.TrimSpace(newName))
+	if ea == "" || eb == "" || ea == eb {
+		return false
+	}
+	if hasConflictingVisualDescriptor(ea, eb) {
+		return true
+	}
+	// If newName contains "另一" / "second" / "another" / "戰馬" vs "挽馬", it explicitly denotes a separate animal
+	for _, marker := range []string{"另一", "第二", "another", "second", "other", "戰馬", "挽馬", "小馬", "老馬"} {
+		if strings.Contains(eb, marker) && !strings.Contains(ea, marker) {
+			return true
+		}
+	}
+	// If both have explicit non-generic prefixes (e.g. "棕馬" vs "棗馬")
+	if len([]rune(ea)) >= 2 && len([]rune(eb)) >= 2 && !strings.Contains(ea, eb) && !strings.Contains(eb, ea) {
+		return true
+	}
+	return false
 }
 
 func npcGenderMismatch(a, b string) bool {
@@ -1704,8 +1769,12 @@ func hasMatchingRoleInNPCsWithWorld(npcs []domain.NPC, spec SpawnedNPCSpec, wp *
 	if wp != nil {
 		defaultRace = wp.DefaultRaceLabel()
 	}
+	isCreature := (wp != nil && wp.IsCreatureRace(spec.Race)) || strings.EqualFold(spec.EntityKind, domain.NPCEntityKindCreature)
 	for _, n := range npcs {
 		if npcGenderMismatch(n.Name, spec.Name) {
+			continue
+		}
+		if hasConflictingVisualDescriptor(n.Name+" "+n.AppearanceSummary, spec.Name+" "+spec.AppearanceSummary) {
 			continue
 		}
 		matchedName := false
@@ -1713,6 +1782,9 @@ func hasMatchingRoleInNPCsWithWorld(npcs []domain.NPC, spec SpawnedNPCSpec, wp *
 			short := shortNPCAlias(alias)
 			if strings.Contains(strings.ToLower(alias), strings.ToLower(spec.Name)) ||
 				(short != "" && strings.Contains(strings.ToLower(spec.Name), strings.ToLower(short))) {
+				if isCreature && hasDistinctAnimalQualifier(n.Name, spec.Name) {
+					continue
+				}
 				matchedName = true
 				break
 			}
@@ -1721,6 +1793,9 @@ func hasMatchingRoleInNPCsWithWorld(npcs []domain.NPC, spec SpawnedNPCSpec, wp *
 			return true
 		}
 		if spec.Race != "" && spec.Race != defaultRace && strings.EqualFold(n.Race, spec.Race) {
+			if isCreature && hasDistinctAnimalQualifier(n.Name, spec.Name) {
+				continue
+			}
 			if n.IsPresentInScene() || n.IsDynamic {
 				return true
 			}

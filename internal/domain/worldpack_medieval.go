@@ -109,6 +109,10 @@ func DefaultMedievalWorldPack() WorldPack {
 				RegionName: "港邊王領",
 				CalendarID: "orion",
 			},
+			SpatialConfig: func() *SpatialConfig {
+				sc := DefaultMedievalSpatialConfig()
+				return &sc
+			}(),
 			InitialResidents: []WorldDefaultNPC{
 				{
 					ID:                   "npc-innkeeper",
@@ -333,6 +337,7 @@ func DefaultMedievalWorldPack() WorldPack {
 				VisualPromptEN:       "realistic medieval wild animal",
 				NaturalLifespanYears: 20,
 				LifespanVariancePct:  25,
+				MobilityDefaults:     &MobilityProfile{IsMountable: false, CanFly: false, BaseSpeedMPerMin: 220, SprintMultiplier: 1.5, SprintMaxDurationMinutes: 20, SprintCooldownMinutes: 1440, SpeedVariancePct: 10},
 			},
 			{
 				Key: "dog", Label: "狗",
@@ -347,6 +352,7 @@ func DefaultMedievalWorldPack() WorldPack {
 				VisualPromptEN:       "realistic medieval village dog",
 				NaturalLifespanYears: 15,
 				LifespanVariancePct:  20,
+				MobilityDefaults:     &MobilityProfile{IsMountable: false, CanFly: false, BaseSpeedMPerMin: 180, SprintMultiplier: 1.5, SprintMaxDurationMinutes: 15, SprintCooldownMinutes: 1440, SpeedVariancePct: 10},
 			},
 			{
 				Key: "horse", Label: "馬",
@@ -361,6 +367,7 @@ func DefaultMedievalWorldPack() WorldPack {
 				VisualPromptEN:       "realistic medieval horse",
 				NaturalLifespanYears: 25,
 				LifespanVariancePct:  20,
+				MobilityDefaults:     &MobilityProfile{IsMountable: true, CanFly: false, BaseSpeedMPerMin: 300, SprintMultiplier: 1.5, SprintMaxDurationMinutes: 30, SprintCooldownMinutes: 1440, SpeedVariancePct: 10},
 			},
 		},
 		OccupationBaselines: map[string]OccupationBaseline{

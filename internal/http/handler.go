@@ -68,6 +68,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/internal/characters/parse-creation", h.handleInternalParseCreation)
 	mux.HandleFunc("GET /v1/locations/{locationId}/visuals", h.handleListLocationVisuals)
 	mux.HandleFunc("GET /v1/locations/{locationId}/state", h.handleGetLocationState)
+	mux.HandleFunc("GET /v1/worlds/{worldId}/map", h.handleGetWorldMap)
+	mux.HandleFunc("POST /v1/worlds/{worldId}/travel-estimate", h.handleEstimateTravel)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
 	return corsMiddleware(otelHTTPMiddleware(mux))
 }
@@ -891,6 +893,95 @@ func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, boo
 	default:
 		return out, true
 	}
+}
+
+func (h *Handler) handleGetWorldMap(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	locale := domain.DefaultLocale
+	if rawLocale := r.URL.Query().Get("locale"); rawLocale != "" {
+		locale = domain.NormalizeLocale(rawLocale)
+	}
+	asOfTs := domain.DefaultStarTime().ToTimestamp()
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		parsed, err := strconv.ParseInt(rawTs, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": "The as_of_star_timestamp field must be a non-negative integer.",
+			})
+			return
+		}
+		asOfTs = parsed
+	}
+
+	var chunkXPtr, chunkYPtr *int
+	radius := 5
+	if rawCX := r.URL.Query().Get("chunk_x"); rawCX != "" {
+		if rawCY := r.URL.Query().Get("chunk_y"); rawCY != "" {
+			cx, errX := strconv.Atoi(rawCX)
+			cy, errY := strconv.Atoi(rawCY)
+			if errX == nil && errY == nil {
+				chunkXPtr = &cx
+				chunkYPtr = &cy
+			}
+		}
+	}
+	if rawRad := r.URL.Query().Get("radius_chunks"); rawRad != "" {
+		if parsedRad, err := strconv.Atoi(rawRad); err == nil && parsedRad >= 0 && parsedRad <= 100 {
+			radius = parsedRad
+		}
+	}
+
+	locations, err := h.director.GetWorldMap(r.Context(), worldID, asOfTs, locale, chunkXPtr, chunkYPtr, radius)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if locations == nil {
+		locations = []director.WorldMapLocationEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"locations": locations,
+		},
+		"meta": map[string]any{
+			"world_id":             worldID,
+			"as_of_star_timestamp": asOfTs,
+			"locale":               locale,
+			"total_locations":      len(locations),
+		},
+	})
+}
+
+func (h *Handler) handleEstimateTravel(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var req director.TravelEstimateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	if strings.TrimSpace(req.Locale) == "" {
+		req.Locale = domain.DefaultLocale
+	}
+	res, err := h.director.EstimateRemoteTravel(r.Context(), worldID, req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

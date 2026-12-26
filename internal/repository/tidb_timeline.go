@@ -12,6 +12,21 @@ import (
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
 
+const locationSelectCols = `
+		id, world_id, COALESCE(region_id, ''), canonical_name, name,
+		COALESCE(subtitle, ''), subtitle_translations, translations, aliases,
+		security_level, traffic_level, environment_type,
+		COALESCE(location_kind, 'landmark'), COALESCE(building_size, ''),
+		COALESCE(construction_start_star_timestamp, 0), COALESCE(built_at_star_timestamp, 0),
+		COALESCE(map_icon, ''),
+		COALESCE(center_x, 0), COALESCE(center_y, 0), COALESCE(center_z, 0),
+		COALESCE(min_x, -500), COALESCE(max_x, 500),
+		COALESCE(min_y, -500), COALESCE(max_y, 500),
+		COALESCE(min_z, -10), COALESCE(max_z, 30),
+		COALESCE(chunk_x, 0), COALESCE(chunk_y, 0),
+		default_status, COALESCE(visual_seed, 0), COALESCE(visual_seed_prompt, ''),
+		is_dynamic, created_star_timestamp`
+
 func (r *TiDBMessageRepository) ResolveOrCreateLocation(ctx context.Context, worldID, locationName, regionID string, starTs int64, wp *domain.WorldPack) (*domain.Location, error) {
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
@@ -24,24 +39,20 @@ func (r *TiDBMessageRepository) ResolveOrCreateLocation(ctx context.Context, wor
 		cleanName = "港邊酒館"
 	}
 
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, world_id, COALESCE(region_id, ''), canonical_name, name, translations, aliases,
-		       security_level, traffic_level, environment_type, default_status,
-		       COALESCE(visual_seed, 0), COALESCE(visual_seed_prompt, ''), is_dynamic, created_star_timestamp
-		FROM locations
-		WHERE world_id = ?
-	`, worldID)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+locationSelectCols+` FROM locations WHERE world_id = ?`, worldID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	needle := strings.ToLower(cleanName)
+	var existing []domain.Location
 	for rows.Next() {
 		loc, scanErr := scanLocationRow(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		existing = append(existing, loc)
 		if locationMatchesNeedle(loc, needle) {
 			return &loc, nil
 		}
@@ -56,48 +67,34 @@ func (r *TiDBMessageRepository) ResolveOrCreateLocation(ctx context.Context, wor
 	seed := domain.DeriveLocationVisualSeed(id)
 	trJSON, _ := json.Marshal(map[string]string{"en": cleanName, "zh-TW": cleanName})
 	aliasJSON, _ := json.Marshal([]string{cleanName})
+	kind := inferLocationKindFromName(cleanName)
+	icon := inferMapIconFromName(cleanName)
+	cx, cy, cz, minX, maxX, minY, maxY, minZ, maxZ, chX, chY := allocateSpatialBoundsFromList(existing, cleanName, 0, 0, 0)
 	now := time.Now().UTC()
 
 	_, err = r.db.ExecContext(ctx, `
-		INSERT IGNORE INTO locations (
-			id, world_id, region_id, canonical_name, name, translations, aliases,
-			security_level, traffic_level, environment_type, default_status,
-			visual_seed, is_dynamic, created_star_timestamp, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO locations (
+			id, world_id, region_id, canonical_name, name, subtitle, translations, aliases,
+			security_level, traffic_level, environment_type, location_kind, map_icon,
+			center_x, center_y, center_z, min_x, max_x, min_y, max_y, min_z, max_z, chunk_x, chunk_y,
+			default_status, visual_seed, is_dynamic, created_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, worldID, nullableStr(regionID), cleanName, cleanName, trJSON, aliasJSON,
-		sec, traf, env, domain.EntityStatusIntact, seed, true, starTs, now, now)
+		sec, traf, env, kind, icon,
+		cx, cy, cz, minX, maxX, minY, maxY, minZ, maxZ, chX, chY,
+		domain.EntityStatusIntact, seed, true, starTs, now, now)
 	if err != nil {
 		return nil, err
 	}
 
-	// Re-query by name in case concurrent insert won
-	row := r.db.QueryRowContext(ctx, `
-		SELECT id, world_id, COALESCE(region_id, ''), canonical_name, name, translations, aliases,
-		       security_level, traffic_level, environment_type, default_status,
-		       COALESCE(visual_seed, 0), COALESCE(visual_seed_prompt, ''), is_dynamic, created_star_timestamp
-		FROM locations
-		WHERE world_id = ? AND name = ?
-		LIMIT 1
-	`, worldID, cleanName)
-	loc, err := scanLocationRow(row)
-	if err != nil {
-		return nil, err
-	}
-	return &loc, nil
+	return r.GetLocationByID(ctx, worldID, id)
 }
 
 func (r *TiDBMessageRepository) GetLocationByID(ctx context.Context, worldID, locationID string) (*domain.Location, error) {
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
-	row := r.db.QueryRowContext(ctx, `
-		SELECT id, world_id, COALESCE(region_id, ''), canonical_name, name, translations, aliases,
-		       security_level, traffic_level, environment_type, default_status,
-		       COALESCE(visual_seed, 0), COALESCE(visual_seed_prompt, ''), is_dynamic, created_star_timestamp
-		FROM locations
-		WHERE world_id = ? AND id = ?
-		LIMIT 1
-	`, worldID, locationID)
+	row := r.db.QueryRowContext(ctx, `SELECT `+locationSelectCols+` FROM locations WHERE world_id = ? AND id = ? LIMIT 1`, worldID, locationID)
 	loc, err := scanLocationRow(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -106,6 +103,198 @@ func (r *TiDBMessageRepository) GetLocationByID(ctx context.Context, worldID, lo
 		return nil, err
 	}
 	return &loc, nil
+}
+
+func (r *TiDBMessageRepository) FindLocationAtPoint(ctx context.Context, worldID string, x, y, z, asOfStarTs int64) (*domain.Location, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	chX, chY := domain.ChunkForCoord(x, y, domain.DefaultChunkSizeMeters)
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT `+locationSelectCols+`
+		FROM locations
+		WHERE world_id = ? AND chunk_x BETWEEN ? AND ? AND chunk_y BETWEEN ? AND ?
+		  AND created_star_timestamp <= ?
+		  AND min_x <= ? AND max_x >= ? AND min_y <= ? AND max_y >= ? AND min_z <= ? AND max_z >= ?
+		ORDER BY ((max_x - min_x) * (max_y - min_y)) ASC, id ASC
+		LIMIT 5
+	`, worldID, chX-2, chX+2, chY-2, chY+2, asOfStarTs, x, x, y, y, z, z)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		loc, scanErr := scanLocationRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if loc.ConstructionStartStarTimestamp > 0 && asOfStarTs >= 0 && asOfStarTs < loc.ConstructionStartStarTimestamp {
+			continue
+		}
+		return &loc, nil
+	}
+	return nil, rows.Err()
+}
+
+func (r *TiDBMessageRepository) ListLocationsInChunkRadius(ctx context.Context, worldID string, cx, cy, radiusChunks int, asOfStarTs int64) ([]domain.Location, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	if radiusChunks < 0 {
+		radiusChunks = 0
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT `+locationSelectCols+`
+		FROM locations
+		WHERE world_id = ? AND chunk_x BETWEEN ? AND ? AND chunk_y BETWEEN ? AND ?
+		  AND created_star_timestamp <= ?
+		ORDER BY id ASC
+	`, worldID, cx-radiusChunks, cx+radiusChunks, cy-radiusChunks, cy+radiusChunks, asOfStarTs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Location
+	for rows.Next() {
+		loc, scanErr := scanLocationRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, loc)
+	}
+	return out, rows.Err()
+}
+
+func (r *TiDBMessageRepository) CreateSpatialLocation(ctx context.Context, loc domain.Location) (*domain.Location, error) {
+	if loc.WorldID == "" {
+		loc.WorldID = domain.DefaultWorldID
+	}
+	if loc.ID == "" {
+		loc.ID = "loc-" + strings.ToLower(domain.NewULID())
+	}
+	if loc.VisualSeed <= 0 {
+		loc.VisualSeed = domain.DeriveLocationVisualSeed(loc.ID)
+	}
+	if loc.DefaultStatus == "" {
+		loc.DefaultStatus = domain.EntityStatusIntact
+	}
+	loc.ChunkX, loc.ChunkY = domain.ChunkForCoord(loc.CenterX, loc.CenterY, domain.DefaultChunkSizeMeters)
+	if len(loc.Translations) == 0 {
+		loc.Translations = map[string]string{"en": fallbackStrRepo(loc.CanonicalName, loc.Name), "zh-TW": loc.Name}
+	}
+	if len(loc.Aliases) == 0 {
+		loc.Aliases = []string{loc.Name}
+	}
+	trJSON, _ := json.Marshal(loc.Translations)
+	subTrJSON, _ := json.Marshal(loc.SubtitleTranslations)
+	aliasJSON, _ := json.Marshal(loc.Aliases)
+	now := time.Now().UTC()
+
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO locations (
+			id, world_id, region_id, canonical_name, name, subtitle, subtitle_translations, translations, aliases,
+			security_level, traffic_level, environment_type, location_kind, building_size,
+			construction_start_star_timestamp, built_at_star_timestamp, map_icon,
+			center_x, center_y, center_z, min_x, max_x, min_y, max_y, min_z, max_z, chunk_x, chunk_y,
+			default_status, visual_seed, visual_seed_prompt, is_dynamic, created_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, loc.ID, loc.WorldID, nullableStr(loc.RegionID), fallbackStrRepo(loc.CanonicalName, loc.Name), loc.Name,
+		nullableStr(loc.Subtitle), nullableBytes(subTrJSON), trJSON, aliasJSON,
+		fallbackStrRepo(loc.SecurityLevel, domain.SecurityNormal), fallbackStrRepo(loc.TrafficLevel, domain.TrafficMedium),
+		fallbackStrRepo(loc.EnvironmentType, domain.EnvOutdoorMild), fallbackStrRepo(loc.LocationKind, domain.LocationKindLandmark),
+		nullableStr(loc.BuildingSize), loc.ConstructionStartStarTimestamp, loc.BuiltAtStarTimestamp, nullableStr(loc.MapIcon),
+		loc.CenterX, loc.CenterY, loc.CenterZ, loc.MinX, loc.MaxX, loc.MinY, loc.MaxY, loc.MinZ, loc.MaxZ, loc.ChunkX, loc.ChunkY,
+		loc.DefaultStatus, loc.VisualSeed, nullableStr(loc.VisualSeedPrompt), loc.IsDynamic, loc.CreatedStarTimestamp, now, now)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetLocationByID(ctx, loc.WorldID, loc.ID)
+}
+
+func (r *TiDBMessageRepository) ListWorldMapLocations(ctx context.Context, worldID string, asOfStarTs int64, chunkX, chunkY *int, radiusChunks int) ([]domain.Location, map[string]*domain.WorldEntityState, map[string]*domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if chunkX != nil && chunkY != nil {
+		rad := radiusChunks
+		if rad < 0 {
+			rad = 0
+		}
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT `+locationSelectCols+`
+			FROM locations
+			WHERE world_id = ? AND created_star_timestamp <= ?
+			  AND chunk_x BETWEEN ? AND ? AND chunk_y BETWEEN ? AND ?
+			ORDER BY is_dynamic ASC, id ASC
+		`, worldID, asOfStarTs, *chunkX-rad, *chunkX+rad, *chunkY-rad, *chunkY+rad)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT `+locationSelectCols+`
+			FROM locations
+			WHERE world_id = ? AND created_star_timestamp <= ?
+			ORDER BY is_dynamic ASC, id ASC
+		`, worldID, asOfStarTs)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rows.Close()
+
+	var locs []domain.Location
+	var ids []string
+	for rows.Next() {
+		loc, scanErr := scanLocationRow(rows)
+		if scanErr != nil {
+			return nil, nil, nil, scanErr
+		}
+		locs = append(locs, loc)
+		ids = append(ids, loc.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	statusMap := make(map[string]*domain.WorldEntityState)
+	tenancyMap := make(map[string]*domain.WorldEntityState)
+	if len(ids) > 0 {
+		placeholders := strings.Repeat("?,", len(ids)-1) + "?"
+		args := make([]any, 0, len(ids)+4)
+		args = append(args, worldID, domain.EntityTypeLocation, domain.EntityTypeLocationTenancy, asOfStarTs)
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		stRows, stErr := r.db.QueryContext(ctx, fmt.Sprintf(`
+			SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+			       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+			       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+			       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+			FROM world_entity_states
+			WHERE world_id = ? AND entity_type IN (?, ?) AND effective_star_timestamp <= ? AND entity_id IN (%s)
+			ORDER BY effective_star_timestamp ASC, id ASC
+		`, placeholders), args...)
+		if stErr == nil {
+			defer stRows.Close()
+			for stRows.Next() {
+				st, sErr := scanEntityStateRow(stRows)
+				if sErr != nil {
+					continue
+				}
+				cp := st
+				if st.EntityType == domain.EntityTypeLocation {
+					statusMap[st.EntityID] = &cp
+				} else if st.EntityType == domain.EntityTypeLocationTenancy {
+					tenancyMap[st.EntityID] = &cp
+				}
+			}
+		}
+	}
+
+	return locs, statusMap, tenancyMap, nil
 }
 
 func (r *TiDBMessageRepository) UpdateLocationVisualSeed(ctx context.Context, worldID, locationID, seedPrompt string, visualSeed int64) error {
@@ -732,15 +921,26 @@ func (r *TiDBMessageRepository) ListNPCTimelineStatesAt(ctx context.Context, wor
 func scanLocationRow(scanner interface{ Scan(dest ...any) error }) (domain.Location, error) {
 	var (
 		loc      domain.Location
+		subTrRaw []byte
 		trRaw    []byte
 		aliasRaw []byte
 	)
 	if err := scanner.Scan(
 		&loc.ID, &loc.WorldID, &loc.RegionID, &loc.CanonicalName, &loc.Name,
-		&trRaw, &aliasRaw, &loc.SecurityLevel, &loc.TrafficLevel, &loc.EnvironmentType,
+		&loc.Subtitle, &subTrRaw, &trRaw, &aliasRaw,
+		&loc.SecurityLevel, &loc.TrafficLevel, &loc.EnvironmentType,
+		&loc.LocationKind, &loc.BuildingSize,
+		&loc.ConstructionStartStarTimestamp, &loc.BuiltAtStarTimestamp,
+		&loc.MapIcon,
+		&loc.CenterX, &loc.CenterY, &loc.CenterZ,
+		&loc.MinX, &loc.MaxX, &loc.MinY, &loc.MaxY, &loc.MinZ, &loc.MaxZ,
+		&loc.ChunkX, &loc.ChunkY,
 		&loc.DefaultStatus, &loc.VisualSeed, &loc.VisualSeedPrompt, &loc.IsDynamic, &loc.CreatedStarTimestamp,
 	); err != nil {
 		return domain.Location{}, err
+	}
+	if len(subTrRaw) > 0 {
+		_ = json.Unmarshal(subTrRaw, &loc.SubtitleTranslations)
 	}
 	if len(trRaw) > 0 {
 		_ = json.Unmarshal(trRaw, &loc.Translations)
@@ -749,6 +949,104 @@ func scanLocationRow(scanner interface{ Scan(dest ...any) error }) (domain.Locat
 		_ = json.Unmarshal(aliasRaw, &loc.Aliases)
 	}
 	return loc, nil
+}
+
+func allocateSpatialBoundsFromList(existing []domain.Location, name string, hintX, hintY, hintZ int64) (cx, cy, cz, minX, maxX, minY, maxY, minZ, maxZ int64, chX, chY int) {
+	halfX, halfY, halfZ := defaultBoundsForName(name)
+	candX, candY := hintX, hintY
+	if candX == 0 && candY == 0 {
+		candX = 500
+		candY = 500
+	}
+	for step := 0; step < 64; step++ {
+		x0 := candX - halfX
+		x1 := candX + halfX
+		y0 := candY - halfY
+		y1 := candY + halfY
+		z0 := hintZ
+		z1 := hintZ + halfZ
+		collides := false
+		for _, loc := range existing {
+			if aabbOverlaps3D(x0, x1, y0, y1, z0, z1, loc.MinX, loc.MaxX, loc.MinY, loc.MaxY, loc.MinZ, loc.MaxZ) {
+				collides = true
+				break
+			}
+		}
+		if !collides {
+			cx, cy, cz = candX, candY, hintZ
+			minX, maxX, minY, maxY, minZ, maxZ = x0, x1, y0, y1, z0, z1
+			chX, chY = domain.ChunkForCoord(cx, cy, domain.DefaultChunkSizeMeters)
+			return
+		}
+		candX += halfX*2 + 200
+		if step%4 == 3 {
+			candY += halfY*2 + 200
+		}
+	}
+	cx, cy, cz = candX, candY, hintZ
+	minX, maxX, minY, maxY, minZ, maxZ = candX-halfX, candX+halfX, candY-halfY, candY+halfY, hintZ, hintZ+halfZ
+	chX, chY = domain.ChunkForCoord(cx, cy, domain.DefaultChunkSizeMeters)
+	return
+}
+
+func defaultBoundsForName(name string) (halfX, halfY, halfZ int64) {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "二樓") || strings.Contains(low, "1f") || strings.Contains(low, "2f") || strings.Contains(low, "酒館") || strings.Contains(low, "鐵匠") || strings.Contains(low, "屋"):
+		return 10, 10, 4
+	case strings.Contains(low, "遺跡") || strings.Contains(low, "碼頭") || strings.Contains(low, "農場") || strings.Contains(low, "廣場"):
+		return 120, 120, 25
+	case strings.Contains(low, "湖") || strings.Contains(low, "村") || strings.Contains(low, "鎮"):
+		return 300, 300, 40
+	case strings.Contains(low, "深處") || strings.Contains(low, "核心"):
+		return 1000, 1000, 180
+	default:
+		return 500, 500, 100
+	}
+}
+
+func inferLocationKindFromName(name string) string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "一般道路") || strings.Contains(low, "官道") || strings.Contains(low, "road"):
+		return domain.LocationKindRoad
+	case strings.Contains(low, "外圍") || strings.Contains(low, "outskirts"):
+		return domain.LocationKindOutskirts
+	case strings.Contains(low, "深處") || strings.Contains(low, "區"):
+		return domain.LocationKindSector
+	case strings.Contains(low, "二樓") || strings.Contains(low, "1f") || strings.Contains(low, "2f") || strings.Contains(low, "酒館") || strings.Contains(low, "鐵匠"):
+		return domain.LocationKindIndoorFloor
+	case strings.Contains(low, "湖") || strings.Contains(low, "lake"):
+		return domain.LocationKindMediumLandmark
+	default:
+		return domain.LocationKindLandmark
+	}
+}
+
+func inferMapIconFromName(name string) string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "酒館") || strings.Contains(low, "tavern") || strings.Contains(low, "inn"):
+		return "🍺"
+	case strings.Contains(low, "鐵匠") || strings.Contains(low, "鍛冶") || strings.Contains(low, "forge") || strings.Contains(low, "smith"):
+		return "⚒️"
+	case strings.Contains(low, "魔法塔") || strings.Contains(low, "塔") || strings.Contains(low, "tower"):
+		return "🗼"
+	case strings.Contains(low, "農場") || strings.Contains(low, "麥田") || strings.Contains(low, "farm"):
+		return "🌾"
+	case strings.Contains(low, "森林") || strings.Contains(low, "林") || strings.Contains(low, "forest") || strings.Contains(low, "woods"):
+		return "🌲"
+	case strings.Contains(low, "湖") || strings.Contains(low, "海") || strings.Contains(low, "港") || strings.Contains(low, "lake") || strings.Contains(low, "harbor"):
+		return "⚓"
+	case strings.Contains(low, "遺跡") || strings.Contains(low, "廢墟") || strings.Contains(low, "ruins"):
+		return "🏛️"
+	case strings.Contains(low, "山") || strings.Contains(low, "峰") || strings.Contains(low, "mountain"):
+		return "⛰️"
+	case strings.Contains(low, "道路") || strings.Contains(low, "官道") || strings.Contains(low, "road"):
+		return "🛤️"
+	default:
+		return "📍"
+	}
 }
 
 func scanEntityStateRow(scanner interface{ Scan(dest ...any) error }) (domain.WorldEntityState, error) {
