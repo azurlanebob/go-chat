@@ -311,6 +311,52 @@ type ActorAvatar struct {
 // NPCAvatar is an alias to the unified ActorAvatar timeline model.
 type NPCAvatar = ActorAvatar
 
+type NPCCharmProfile struct {
+	BaseAllure   int `json:"base_allure"`
+	BasePresence int `json:"base_presence"`
+	BaseThreat   int `json:"base_threat"`
+}
+
+const (
+	SizeTierTiny     = "tiny"
+	SizeTierSmall    = "small"
+	SizeTierMedium   = "medium"
+	SizeTierLarge    = "large"
+	SizeTierHuge     = "huge"
+	SizeTierColossal = "colossal"
+)
+
+// ClampScore0To100 clamps any 0..100 attribute score into valid bounds.
+func ClampScore0To100(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+// NormalizeSizeTier normalizes a size tier into the locked enum set (tiny..colossal), defaulting to medium.
+func NormalizeSizeTier(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SizeTierTiny, "微型":
+		return SizeTierTiny
+	case SizeTierSmall, "小型":
+		return SizeTierSmall
+	case SizeTierMedium, "中型":
+		return SizeTierMedium
+	case SizeTierLarge, "大型":
+		return SizeTierLarge
+	case SizeTierHuge, "巨型":
+		return SizeTierHuge
+	case SizeTierColossal, "超巨型":
+		return SizeTierColossal
+	default:
+		return SizeTierMedium
+	}
+}
+
 type NPC struct {
 	ID                         string                 `json:"id"`
 	WorldID                    string                 `json:"world_id,omitempty"`
@@ -318,6 +364,9 @@ type NPC struct {
 	Name                       string                 `json:"name"`
 	Translations               map[string]string      `json:"translations,omitempty"`
 	Race                       string                 `json:"race,omitempty"`
+	Gender                     string                 `json:"gender,omitempty"`
+	BodyType                   string                 `json:"body_type,omitempty"`
+	SizeTier                   string                 `json:"size_tier,omitempty"`
 	EntityKind                 string                 `json:"entity_kind,omitempty"` // "sentient" | "creature"
 	CanSpeak                   *bool                  `json:"can_speak,omitempty"`
 	AgeAtSpawn                 int                    `json:"age_at_spawn,omitempty"`
@@ -326,32 +375,38 @@ type NPC struct {
 	ExpectedDeathStarTimestamp int64                  `json:"expected_death_star_timestamp,omitempty"`
 	DeathStarTimestamp         int64                  `json:"death_star_timestamp,omitempty"`
 	RPGClass                   string                 `json:"rpg_class,omitempty"`
-	AvatarURL               string                 `json:"avatar_url,omitempty"`
-	Avatars                 []NPCAvatar            `json:"avatars,omitempty"`
-	PersonaPrompt           string                 `json:"persona_prompt,omitempty"`
-	SpeakingStyle           string                 `json:"speaking_style,omitempty"`
-	OutwardDemeanor         string                 `json:"outward_demeanor,omitempty"`
-	InnerMotivation         string                 `json:"inner_motivation,omitempty"`
-	LifeGoal                string                 `json:"life_goal,omitempty"`
-	ShortTermGoal           string                 `json:"short_term_goal,omitempty"`
-	SurfacePersona          string                 `json:"surface_persona,omitempty"`
-	Anomalies               []NPCAnomaly           `json:"anomalies,omitempty"`
-	PersonalityProfile      *NPCPersonalityProfile `json:"personality_profile,omitempty"`
+	AvatarURL                  string                 `json:"avatar_url,omitempty"`
+	Avatars                    []NPCAvatar            `json:"avatars,omitempty"`
+	PersonaPrompt              string                 `json:"persona_prompt,omitempty"`
+	SpeakingStyle              string                 `json:"speaking_style,omitempty"`
+	OutwardDemeanor            string                 `json:"outward_demeanor,omitempty"`
+	InnerMotivation            string                 `json:"inner_motivation,omitempty"`
+	LifeGoal                   string                 `json:"life_goal,omitempty"`
+	ShortTermGoal              string                 `json:"short_term_goal,omitempty"`
+	SurfacePersona             string                 `json:"surface_persona,omitempty"`
+	Anomalies                  []NPCAnomaly           `json:"anomalies,omitempty"`
+	PersonalityProfile         *NPCPersonalityProfile `json:"personality_profile,omitempty"`
+	CharmProfile               *NPCCharmProfile       `json:"charm_profile,omitempty"`
 	Mobility                   string                 `json:"mobility,omitempty"` // "anchored" | "companion" | "transient"
 	ActiveTimeSlots            []string               `json:"active_time_slots,omitempty"`
 	ActiveUntilStarTimestamp   int64                  `json:"active_until_star_timestamp,omitempty"`
 	HomeLocation               string                 `json:"home_location,omitempty"`
-	AppearanceSummary       string                 `json:"appearance_summary,omitempty"`
-	AppearanceSeedPrompt    string                 `json:"appearance_seed_prompt,omitempty"`
-	InitialAttireEN         string                 `json:"initial_attire_en,omitempty"`
-	VisualSeed              int64                  `json:"visual_seed,omitempty"`
-	IsDynamic               bool                   `json:"is_dynamic,omitempty"`
-	SpawnedRoomID           string                 `json:"spawned_room_id,omitempty"`
-	Location                string                 `json:"location,omitempty"`
-	IsActive                bool                   `json:"is_active"`
-	IsEngaged               bool                   `json:"is_engaged"`
-	Mood                    string                 `json:"mood,omitempty"`
-	DiscoveredStarTimestamp int64                  `json:"discovered_star_timestamp,omitempty"`
+	AppearanceSummary          string                 `json:"appearance_summary,omitempty"`
+	AppearanceSeedPrompt       string                 `json:"appearance_seed_prompt,omitempty"`
+	InitialAttireEN            string                 `json:"initial_attire_en,omitempty"`
+	VisualSeed                 int64                  `json:"visual_seed,omitempty"`
+	IsDynamic                  bool                   `json:"is_dynamic,omitempty"`
+	SpawnedRoomID              string                 `json:"spawned_room_id,omitempty"`
+	Location                   string                 `json:"location,omitempty"`
+	IsActive                   bool                   `json:"is_active"`
+	IsEngaged                  bool                   `json:"is_engaged"`
+	Mood                       string                 `json:"mood,omitempty"`
+	DiscoveredStarTimestamp    int64                  `json:"discovered_star_timestamp,omitempty"`
+
+	// Backend-only transient fields populated on dynamic spawn for immediate relationship seeding.
+	InitialAcquaintanceStatus string `json:"-"`
+	InitialAffinity           *int   `json:"-"`
+	InitialRelationshipFact   string `json:"-"`
 }
 
 // ResolveAvatarAt filters an actor's append-only avatar timeline strictly to
@@ -407,6 +462,10 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.SurfacePersona = ""
 	out.Anomalies = nil
 	out.PersonalityProfile = nil
+	out.CharmProfile = nil
+	out.InitialAcquaintanceStatus = ""
+	out.InitialAffinity = nil
+	out.InitialRelationshipFact = ""
 	out.AppearanceSeedPrompt = ""
 	out.InitialAttireEN = ""
 	out.VisualSeed = 0
@@ -1072,6 +1131,14 @@ func (rc RoomContext) Clone() RoomContext {
 				profCopy.Traits = append([]string(nil), npc.PersonalityProfile.Traits...)
 			}
 			copied.PersonalityProfile = &profCopy
+		}
+		if npc.CharmProfile != nil {
+			charmCopy := *npc.CharmProfile
+			copied.CharmProfile = &charmCopy
+		}
+		if npc.InitialAffinity != nil {
+			affCopy := *npc.InitialAffinity
+			copied.InitialAffinity = &affCopy
 		}
 		out.NPCs[i] = copied
 	}

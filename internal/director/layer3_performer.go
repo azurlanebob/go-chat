@@ -325,6 +325,7 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 	npcFacts map[string][]domain.NPCKnowledgeFact,
 	npcRels map[string]*domain.NPCPlayerRelationship,
 	npcMems map[string]*domain.NPCMemorySummary,
+	playerInv []domain.InventoryItem,
 	layer1 Layer1Outcome,
 	priorPublic []SceneBeatOutput,
 	triggerReason string,
@@ -340,7 +341,7 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 		beatNames[npc.ID] = npc.DisplayCanonicalName()
 	}
 
-	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(ctx, rc, history, beats, speaker, npcFacts, npcRels, npcMems, layer1, priorPublic, beatNames, triggerReason, wp)
+	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(ctx, rc, history, beats, speaker, npcFacts, npcRels, npcMems, playerInv, layer1, priorPublic, beatNames, triggerReason, wp)
 
 	var lastErr error
 	attemptPrompt := userPrompt
@@ -513,6 +514,7 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	npcFacts map[string][]domain.NPCKnowledgeFact,
 	npcRels map[string]*domain.NPCPlayerRelationship,
 	npcMems map[string]*domain.NPCMemorySummary,
+	playerInv []domain.InventoryItem,
 	layer1 Layer1Outcome,
 	priorPublic []SceneBeatOutput,
 	beatNames map[string]string,
@@ -576,8 +578,8 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		}
 		isCreature := !npc.CanSpeakDialogue()
 		if isCreature {
-			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s entity_kind=\"creature\" can_speak=false\n",
-				i+1, b.BeatType, npc.ID, nameLabel))
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s entity_kind=\"creature\" can_speak=false size_tier=%q\n",
+				i+1, b.BeatType, npc.ID, nameLabel, domain.NormalizeSizeTier(npc.SizeTier)))
 			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
 				sb.WriteString("   Outward sensory demeanor (visible/audible habits ONLY): " + npc.OutwardDemeanor + "\n")
 			}
@@ -585,8 +587,8 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				sb.WriteString("   Hidden animal instinct drive (backend-only, NEVER expose in action): " + npc.InnerMotivation + "\n")
 			}
 		} else {
-			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s persona=%q style=%q goal=%q\n",
-				i+1, b.BeatType, npc.ID, nameLabel, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s gender=%q body_type=%q size_tier=%q persona=%q style=%q goal=%q\n",
+				i+1, b.BeatType, npc.ID, nameLabel, npc.Gender, npc.BodyType, domain.NormalizeSizeTier(npc.SizeTier), npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
 			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
 				sb.WriteString("   Outward demeanor (observable habits/mannerisms): " + npc.OutwardDemeanor + "\n")
 			}
@@ -636,6 +638,13 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 					factStrs = append(factStrs, f.FactContent)
 				}
 				sb.WriteString(fmt.Sprintf("   Known facts about %s: %s\n", actorLabel, strings.Join(factStrs, "; ")))
+			}
+			assess := EvaluatePairwiseInfluence(speaker, *npc, npcFacts[npc.ID], npcRels[npc.ID], playerInv, rc.Scene, &pack)
+			if len(assess.PromptDirectives) > 0 {
+				sb.WriteString("   Situational Influence & Behavioral Guidance (NEVER output numbers/stats/jargon; act naturally in-world):\n")
+				for _, dirNote := range assess.PromptDirectives {
+					sb.WriteString("     - " + dirNote + "\n")
+				}
 			}
 		}
 		if isCreature {

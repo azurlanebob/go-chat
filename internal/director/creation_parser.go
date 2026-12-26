@@ -45,9 +45,11 @@ type ParsedCreationItem struct {
 	Name              string            `json:"name"`
 	NameEN            string            `json:"name_en"`
 	Translations      map[string]string `json:"translations,omitempty"`
-	Category          string            `json:"category"`  // weapon | armor | material | consumable | narrative
+	Category          string            `json:"category"`  // weapon | armor | heirloom | material | consumable | narrative
 	Placement         string            `json:"placement"` // equipped | carried
 	RequestedTier     int               `json:"requested_tier"`
+	IsHeirloom        bool              `json:"is_heirloom,omitempty"`
+	BaseValueCopper   int64             `json:"base_value_copper,omitempty"`
 	DowngradedName    string            `json:"downgraded_name,omitempty"`
 	DowngradedNameEN  string            `json:"downgraded_name_en,omitempty"`
 	WasDowngraded     bool              `json:"was_downgraded"`
@@ -309,10 +311,11 @@ RULES:
    - "appearance_notes_en" MUST describe ONLY first-glance visible features (clothing, hair, build, demeanor, scars, visible gear). NEVER mention the character's hidden personal name, exact age, hidden skills, or camera/DSLR/lens terms.
    - "appearance_notes" must be in locale %s (%s).
    - "appearance_translations" must include at least "en" and %q (and ideally all 11 supported locales).
-5. EQUIPMENT & TIER DOWNGRADE:
-   - Max starting equipment tier is %d (Tier 1 = mundane/ordinary starting gear).
+5. EQUIPMENT, HEIRLOOMS & TIER DOWNGRADE:
+   - Max starting COMBAT equipment tier is %d (Tier 1 = mundane/ordinary starting weapons & armor).
    - For each item mentioned, set "placement" to "equipped" (worn or held visibly in hand/belt) or "carried" (tucked in pouch/pack/pocket, hidden at first glance).
-   - If an item exceeds Tier %d (e.g. mythical/legendary/high-magic gear like 聖劍/神器/dragon-slaying blade), set "requested_tier" >= 2, "was_downgraded": true, and provide a grounded Tier-%d mundane equivalent in "downgraded_name" (locale %s) and "downgraded_name_en" (English).
+   - **HEIRLOOMS / KEEPSAKES EXCEPTION**: High-value family heirlooms, keepsakes, signet rings, jewelry, or sentimental tokens (e.g. 傳家寶 / 祖傳玉佩 / 家族紋章戒 worth 100 gold) are NOT combat super-weapons! Set "category": "heirloom", "is_heirloom": true, "was_downgraded": false, and set "base_value_copper" (1 Gold = 10,000 copper, 100 Gold = 1,000,000 copper). Do NOT downgrade heirlooms and do NOT double-count their appraised value inside "wealth.total_copper" (only put liquid coins in "wealth.total_copper").
+   - If a COMBAT weapon or armor exceeds Tier %d (e.g. mythical/legendary/high-magic gear like 破滅聖劍/神器/dragon-slaying blade), set "requested_tier" >= 2, "was_downgraded": true, and provide a grounded Tier-%d mundane equivalent in "downgraded_name" (locale %s) and "downgraded_name_en" (English).
 6. WEALTH (NO HARD CAP):
    - 1 Gold = 10,000 copper, 1 Silver = 100 copper, 1 Copper = 1.
    - If wealth or noble/merchant fortune is described, set "wealth.mentioned": true and compute "total_copper" (no cap!). If promissory notes or guild deeds are mentioned, put them in "wealth.notes". If wealth is not mentioned, set "wealth.mentioned": false and "total_copper": 0.
@@ -338,9 +341,11 @@ Output ONLY valid JSON matching this schema:
       "name": "",
       "name_en": "",
       "translations": {"en": "", "zh-TW": ""},
-      "category": "weapon|armor|material|consumable|narrative",
+      "category": "weapon|armor|heirloom|material|consumable|narrative",
       "placement": "equipped|carried",
       "requested_tier": 1,
+      "is_heirloom": false,
+      "base_value_copper": 0,
       "downgraded_name": "",
       "downgraded_name_en": "",
       "was_downgraded": false,
@@ -525,13 +530,31 @@ func normalizeCreationParseResult(
 		}
 		category := strings.ToLower(strings.TrimSpace(eq.Category))
 		switch category {
-		case "weapon", "armor", "material", "consumable", "narrative":
+		case "weapon", "armor", "heirloom", "material", "consumable", "narrative":
 		default:
 			category = "narrative"
+		}
+		isHeirloom := eq.IsHeirloom || category == "heirloom" || isHeirloomNameHint(cleanName+" "+cleanEN)
+		if isHeirloom && category != "weapon" && category != "armor" {
+			category = "heirloom"
 		}
 		tier := eq.RequestedTier
 		if tier <= 0 {
 			tier = 1
+		}
+		baseVal := eq.BaseValueCopper
+		if baseVal < 0 {
+			baseVal = 0
+		}
+		wasDowngraded := !isHeirloom && (eq.WasDowngraded || tier > wp.StartingCharacterPolicy.MaxStartingEquipmentTier)
+		downgradedName := strings.TrimSpace(eq.DowngradedName)
+		downgradedNameEN := strings.TrimSpace(eq.DowngradedNameEN)
+		downgradeReason := strings.TrimSpace(eq.DowngradeReason)
+		if isHeirloom {
+			wasDowngraded = false
+			downgradedName = ""
+			downgradedNameEN = ""
+			downgradeReason = ""
 		}
 		tr := make(map[string]string)
 		for k, v := range eq.Translations {
@@ -548,10 +571,12 @@ func normalizeCreationParseResult(
 			Category:         category,
 			Placement:        placement,
 			RequestedTier:    tier,
-			DowngradedName:   strings.TrimSpace(eq.DowngradedName),
-			DowngradedNameEN: strings.TrimSpace(eq.DowngradedNameEN),
-			WasDowngraded:    eq.WasDowngraded || tier > wp.StartingCharacterPolicy.MaxStartingEquipmentTier,
-			DowngradeReason:  strings.TrimSpace(eq.DowngradeReason),
+			IsHeirloom:       isHeirloom,
+			BaseValueCopper:  baseVal,
+			DowngradedName:   downgradedName,
+			DowngradedNameEN: downgradedNameEN,
+			WasDowngraded:    wasDowngraded,
+			DowngradeReason:  downgradeReason,
 		})
 	}
 
@@ -730,4 +755,21 @@ func buildOutOfWorldRejectionMessage(wp *domain.WorldPack, locale string) string
 	default:
 		return fmt.Sprintf("這段描述中包含不屬於「%s」世界觀的事物，請以符合當前世界觀的筆觸重新形容這位旅人。", wp.DisplayName)
 	}
+}
+
+func isHeirloomNameHint(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"heirloom", "keepsake", "pendant", "locket", "signet", "family ring", "crest ring",
+		"ancestral", "family crest", "relic", "brooch", "amulet", "medallion", "legacy",
+		"傳家", "遺物", "家傳", "家徽", "信物", "紀念", "墜飾", "護身符", "族徽", "印戒",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }

@@ -15,18 +15,19 @@ import (
 
 // TurnSpec describes a single planned speaker turn (either scene narrator or an NPC).
 type TurnSpec struct {
-	SenderType     domain.SenderType
-	BeatType       BeatType
-	SenderID       string
-	SenderName     string
-	NPC            *domain.NPC
-	Speaker        *domain.PlayerCharacterContext
-	KnownFacts     []domain.NPCKnowledgeFact
-	PassiveNPCs    []domain.NPC
-	FactNotes      []string
-	Relationship   *domain.NPCPlayerRelationship
-	MemorySummary  *domain.NPCMemorySummary
-	RecentThoughts []string
+	SenderType      domain.SenderType
+	BeatType        BeatType
+	SenderID        string
+	SenderName      string
+	NPC             *domain.NPC
+	Speaker         *domain.PlayerCharacterContext
+	KnownFacts      []domain.NPCKnowledgeFact
+	PassiveNPCs     []domain.NPC
+	FactNotes       []string
+	Relationship    *domain.NPCPlayerRelationship
+	MemorySummary   *domain.NPCMemorySummary
+	RecentThoughts  []string
+	PlayerInventory []domain.InventoryItem
 }
 
 type worldPackContextKey struct{}
@@ -416,6 +417,12 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 			}
 		}
 		sb.WriteString(fmt.Sprintf("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「%s」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。", eraLabel))
+		if turn.NPC != nil {
+			assess := EvaluatePairwiseInfluence(turn.Speaker, *turn.NPC, turn.KnownFacts, turn.Relationship, turn.PlayerInventory, room.Scene, wp)
+			if len(assess.PromptDirectives) > 0 {
+				sb.WriteString("\n\n【情境外顯影響力與性格連動（僅內化於語氣與動作，嚴禁說出數字或術語）】\n- " + strings.Join(assess.PromptDirectives, "\n- "))
+			}
+		}
 	}
 
 	var otherNames []string

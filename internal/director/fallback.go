@@ -20,6 +20,52 @@ import (
 
 var llmRouterTracer = otel.Tracer("azurlanebob/go-chat/llm-router")
 
+// ProviderRefusalError indicates a cloud LLM returned a safety/content policy refusal
+// instead of an in-character narrative response, triggering automatic fallback (e.g. to local Ollama).
+type ProviderRefusalError struct {
+	Provider string
+	Snippet  string
+}
+
+func (e *ProviderRefusalError) Error() string {
+	return fmt.Sprintf("llm provider %s refused request: %s", e.Provider, e.Snippet)
+}
+
+func isLLMRefusalResponse(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	markers := []string{
+		"i cannot fulfill this request",
+		"i can't fulfill this request",
+		"i am unable to fulfill",
+		"i'm sorry, but i can't",
+		"i'm sorry, i cannot",
+		"i apologize, but i cannot",
+		"as an ai, i cannot",
+		"as an ai language model",
+		"cannot generate sexually explicit",
+		"cannot produce sexually explicit",
+		"explicit sexual content",
+		"violates my safety guidelines",
+		"against my safety guidelines",
+		"content safety policy",
+		"抱歉，我無法生成",
+		"抱歉，我無法提供",
+		"我無法生成成人",
+		"我無法撰寫色情",
+		"違反安全準則",
+	}
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProviderHTTPError preserves HTTP status and Retry-After hints so the fallback router
 // can distinguish quota/rate-limit (429/402) from transient server errors (5xx).
 type ProviderHTTPError struct {
@@ -172,7 +218,24 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 	for idx, p := range candidates {
 		emittedAny := false
 		isFallback := idx > 0 || !f.isPrimary(p)
+		canRefusalFailover := idx < len(candidates)-1 && !strings.EqualFold(strings.TrimSpace(p.Name), "ollama")
+		var prefixBuf strings.Builder
+		prefixFlushed := !canRefusalFailover
+
 		wrappedOnChunk := func(chunk string) error {
+			if !prefixFlushed {
+				prefixBuf.WriteString(chunk)
+				if prefixBuf.Len() >= 180 {
+					if isLLMRefusalResponse(prefixBuf.String()) {
+						return &ProviderRefusalError{Provider: p.Name, Snippet: prefixBuf.String()}
+					}
+					prefixFlushed = true
+					recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
+					emittedAny = true
+					return onChunk(prefixBuf.String())
+				}
+				return nil
+			}
 			if !emittedAny {
 				recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
 			}
@@ -181,6 +244,21 @@ func (f *FallbackStreamer) StreamTurn(ctx context.Context, room domain.RoomConte
 		}
 
 		full, err := p.Streamer.StreamTurn(ctx, room, history, turn, triggerReason, wrappedOnChunk)
+		if err == nil && !prefixFlushed && prefixBuf.Len() > 0 {
+			if isLLMRefusalResponse(prefixBuf.String()) {
+				err = &ProviderRefusalError{Provider: p.Name, Snippet: prefixBuf.String()}
+			} else {
+				prefixFlushed = true
+				recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
+				emittedAny = true
+				if flushErr := onChunk(prefixBuf.String()); flushErr != nil {
+					return full, flushErr
+				}
+			}
+		}
+		if err == nil && canRefusalFailover && !emittedAny && isLLMRefusalResponse(full) {
+			err = &ProviderRefusalError{Provider: p.Name, Snippet: full}
+		}
 		if err == nil && strings.TrimSpace(full) != "" {
 			recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
 			span.SetAttributes(
@@ -234,7 +312,11 @@ func (f *FallbackStreamer) Complete(ctx context.Context, systemPrompt, userPromp
 			continue
 		}
 		isFallback := idx > 0 || !f.isPrimary(p)
+		canRefusalFailover := idx < len(candidates)-1 && !strings.EqualFold(strings.TrimSpace(p.Name), "ollama")
 		out, err := completer.Complete(ctx, systemPrompt, userPrompt)
+		if err == nil && canRefusalFailover && isLLMRefusalResponse(out) {
+			err = &ProviderRefusalError{Provider: p.Name, Snippet: out}
+		}
 		if err == nil && strings.TrimSpace(out) != "" {
 			recordLLMCallMeta(ctx, p.Name, p.Model, isFallback)
 			span.SetAttributes(
@@ -379,6 +461,10 @@ func (f *FallbackStreamer) computeCooldown(p NamedStreamer, err error) time.Dura
 	fallbackCD := f.defaultCooldown
 	if p.Cooldown > 0 {
 		fallbackCD = p.Cooldown
+	}
+	var refErr *ProviderRefusalError
+	if errors.As(err, &refErr) {
+		return 1 * time.Minute
 	}
 	var httpErr *ProviderHTTPError
 	if errors.As(err, &httpErr) {

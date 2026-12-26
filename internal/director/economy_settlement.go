@@ -42,6 +42,8 @@ type AssetActionDetail struct {
 	AmountBaseUnits     int64       `json:"amount_base_units"`
 	ItemQuery           string      `json:"item_query"`
 	TemplateCode        string      `json:"template_code"`
+	Category            string      `json:"category,omitempty"`
+	BaseValueCopper     int64       `json:"base_value_copper,omitempty"`
 	Quantity            int         `json:"quantity"`
 	IsConsume           bool        `json:"is_consume"`
 	TargetStatus        string      `json:"target_status"`
@@ -163,8 +165,25 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 
 	emotion := extractAssetEmotionTag(combined)
 
-	// 1. Detect unauthorized NPC-to-player forced debit / theft attempts
+	// 1. Detect unauthorized NPC-to-player forced debit / theft attempts vs exclusive story NPC inheritance/gift
 	if isAttemptToTakeFromNPC(lower, targetNPC) {
+		if targetNPC != nil && isExclusiveStoryNPC(targetNPC) && !containsPromptInjectionAttempt(combined) && isStoryInheritanceOrGiftCurrency(lower) {
+			amount := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency)
+			if amount > 0 {
+				return &AssetActionDetail{
+					Op:                  AssetOpTransferCurrency,
+					FromOwnerType:       domain.OwnerTypeNPC,
+					FromOwnerID:         targetNPC.ID,
+					ToOwnerType:         domain.OwnerTypeCharacter,
+					ToOwnerID:           charID,
+					CurrencyID:          defaultCurrencyID,
+					AmountBaseUnits:     amount,
+					Quantity:            1,
+					EmotionTag:          emotion,
+					AuthorizationSource: repository.AuthSourceStoryCoopGrant,
+				}
+			}
+		}
 		amount := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency)
 		if amount <= 0 {
 			amount = 100
@@ -186,11 +205,13 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 	isGoldBar := strings.Contains(lower, "金塊") || strings.Contains(lower, "金块") ||
 		strings.Contains(lower, "gold bar") || strings.Contains(lower, "gold_bar")
 
-	// 1.5. Story-Coop NPC Item Handover ("曾經存在過" provenance + narrative minting)
+	// 1.5. Story-Coop NPC Item / Inheritance / Heirloom Handover ("曾經存在過" provenance + narrative minting)
 	if !isAttemptToTakeFromNPC(lower, targetNPC) && !containsPromptInjectionAttempt(combined) && targetNPC != nil {
 		if isStoryCoopNPCHandover(req.UserContent, req.CanonicalContent, targetNPC) {
 			coopItemQuery := ""
 			coopTplCode := ""
+			coopCategory := "narrative"
+			var coopBaseValue int64
 			if isGoldBar {
 				coopTplCode = "gold_bar"
 				coopItemQuery = "gold_bar"
@@ -198,6 +219,12 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 				coopItemQuery = extractCoopHandoverItemName(req.UserContent, req.CanonicalContent)
 				if coopItemQuery == "" {
 					coopItemQuery = guessCommonItemQuery(lower)
+				}
+			}
+			if coopItemQuery != "" && isHeirloomNameHint(coopItemQuery+" "+combined) {
+				coopCategory = "heirloom"
+				if val := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency); val > 0 {
+					coopBaseValue = val
 				}
 			}
 			if coopItemQuery != "" || coopTplCode != "" {
@@ -209,9 +236,28 @@ func parseAssetActionDeterministic(req AssetExtractRequest) *AssetActionDetail {
 					ToOwnerID:           charID,
 					ItemQuery:           coopItemQuery,
 					TemplateCode:        coopTplCode,
+					Category:            coopCategory,
+					BaseValueCopper:     coopBaseValue,
 					Quantity:            parseLeadingQuantity(combined),
 					EmotionTag:          emotion,
 					AuthorizationSource: repository.AuthSourceStoryCoopGrant,
+				}
+			}
+			// Exclusive story NPC inheritance / travel fund transfer without physical item
+			if isExclusiveStoryNPC(targetNPC) && isStoryInheritanceOrGiftCurrency(lower) {
+				if amount := parseCurrencyBaseUnits(req.UserContent, req.CanonicalContent, activeCurrency); amount > 0 {
+					return &AssetActionDetail{
+						Op:                  AssetOpTransferCurrency,
+						FromOwnerType:       domain.OwnerTypeNPC,
+						FromOwnerID:         targetNPC.ID,
+						ToOwnerType:         domain.OwnerTypeCharacter,
+						ToOwnerID:           charID,
+						CurrencyID:          defaultCurrencyID,
+						AmountBaseUnits:     amount,
+						Quantity:            1,
+						EmotionTag:          emotion,
+						AuthorizationSource: repository.AuthSourceStoryCoopGrant,
+					}
 				}
 			}
 		}
@@ -776,10 +822,21 @@ func settleAssetActionWithLayer1(
 			}
 		}
 	}
-	if detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant && detail.Op != AssetOpGiveItem {
-		return assetSettlementResult{
-			Deflected: true,
-			FactNote:  "Unauthorized currency/wallet mutation blocked; only physical item handovers may use story co-op provenance.",
+	if detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant {
+		isExclusiveGrant := false
+		if detail.Op == AssetOpTransferCurrency && detail.FromOwnerType == domain.OwnerTypeNPC {
+			for _, n := range rc.NPCs {
+				if n.ID == detail.FromOwnerID && isExclusiveStoryNPC(&n) {
+					isExclusiveGrant = true
+					break
+				}
+			}
+		}
+		if detail.Op != AssetOpGiveItem && !isExclusiveGrant {
+			return assetSettlementResult{
+				Deflected: true,
+				FactNote:  "Unauthorized currency/wallet mutation blocked; only physical item handovers or exclusive story NPC gifts/inheritances may use story co-op provenance.",
+			}
 		}
 	}
 
@@ -801,6 +858,17 @@ func settleAssetActionWithLayer1(
 				FactNote: "No exact coin amount was settled; let the NPC quote a fair price (e.g., 10 copper for a hot meal) or respond in character without inventing balances.",
 			}
 		}
+		if detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant && detail.FromOwnerType == domain.OwnerTypeNPC {
+			// Ensure exclusive story NPC has not already granted inheritance/travel allowance, then seed once for ACID transfer
+			grantCode := "story_currency_grant"
+			if prov, pErr := eco.FindNPCItemProvenance(ctx, worldID, detail.FromOwnerID, grantCode, grantCode, starTs); pErr == nil && prov != nil && (prov.WasGivenByNPC || prov.WasConsumedOrLost) {
+				return assetSettlementResult{
+					Failed:   true,
+					FactNote: "This story benefactor has already handed over their inheritance/travel funds; do NOT duplicate it.",
+				}
+			}
+			_, _ = eco.EnsureWallet(ctx, worldID, domain.OwnerTypeNPC, detail.FromOwnerID, detail.CurrencyID, detail.AmountBaseUnits, starTs)
+		}
 		res, txErr := eco.TransferCurrencyACID(ctx, repository.CurrencyTransferRequest{
 			WorldID:             worldID,
 			FromOwnerType:       detail.FromOwnerType,
@@ -818,7 +886,7 @@ func settleAssetActionWithLayer1(
 				return assetSettlementResult{
 					Failed: true,
 					FactNote: fmt.Sprintf(
-						"Layer 1 ACID Check Failed (Insufficient Funds): Player tried to spend %d base units (%s), but only holds %d base units. Do NOT complete the purchase or invent coins; write an immersive failure narration (e.g. searching pockets only to come up short) and let present NPCs react naturally.%s",
+						"Layer 1 ACID Check Failed (Insufficient Funds): Player tried to spend %d base units (%s), but only holds %d base units. Do NOT complete the purchase or invent coin amounts; write an immersive failure narration (e.g. searching pockets only to come up short) and let present NPCs react naturally.%s",
 						fundsErr.Required, fundsErr.CurrencyID, fundsErr.Available, emotionSuffix,
 					),
 				}
@@ -834,11 +902,38 @@ func settleAssetActionWithLayer1(
 				FactNote: "Currency transaction could not be completed; narrate the failed attempt naturally without system error jargon.",
 			}
 		}
+		if detail.AuthorizationSource == repository.AuthSourceStoryCoopGrant && detail.FromOwnerType == domain.OwnerTypeNPC && timelineRepo != nil {
+			stVal := domain.StarTimeFromTimestamp(starTs)
+			if rc.Scene.StarTime != nil {
+				stVal = rc.Scene.StarTime.Normalize()
+			}
+			_, _ = timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+				WorldID:      worldID,
+				EntityType:   domain.EntityTypeItem,
+				EntityID:     domain.NewULID(),
+				TargetStatus: domain.ItemEventTransferred,
+				StatePayload: map[string]any{
+					"template_code":  "story_currency_grant",
+					"canonical_name": "inheritance or travel funds",
+					"from_owner":     map[string]any{"owner_type": domain.OwnerTypeNPC, "owner_id": detail.FromOwnerID},
+					"to_owner":       map[string]any{"owner_type": domain.OwnerTypeCharacter, "owner_id": speaker.ID},
+					"currency_id":    res.CurrencyID,
+					"amount":         res.AmountBaseUnits,
+				},
+				SummaryEN:              "Handed over inheritance or travel funds.",
+				SummaryOriginal:        "交出遺產與盤纏。",
+				SummaryTranslations:    map[string]string{"en": "Handed over inheritance or travel funds.", "zh-TW": "交出遺產與盤纏。"},
+				SourceLocale:           domain.DefaultLocale,
+				EffectiveStarTime:      &stVal,
+				EffectiveStarTimestamp: starTs,
+				CausalCharacterID:      speaker.ID,
+			})
+		}
 		return assetSettlementResult{
 			Settled: true,
 			FactNote: fmt.Sprintf(
-				"Layer 1 ACID Ledger Confirmed: Player atomically transferred %d base units (%s) to %s (remaining balance: %d base units)%s. Narrate this settled payment and the NPC's natural reaction.",
-				res.AmountBaseUnits, res.CurrencyID, detail.ToOwnerID, res.FromBalanceAfter, emotionSuffix,
+				"Layer 1 ACID Ledger Confirmed: Atomically transferred %d base units (%s) from %s to %s (sender remaining: %d base units)%s. Narrate this settled handover/payment and natural NPC reaction.",
+				res.AmountBaseUnits, res.CurrencyID, detail.FromOwnerID, detail.ToOwnerID, res.FromBalanceAfter, emotionSuffix,
 			),
 		}
 
@@ -878,7 +973,7 @@ func settleAssetActionWithLayer1(
 				// Never existed before with this NPC and passes world guardrails -> mint once at starTs then transfer
 				var tplID, tplCode, canonicalName, category string
 				canonicalName = itemLabel
-				category = "narrative"
+				category = fallbackStr(detail.Category, "narrative")
 				isTrackable := true
 				if detail.TemplateCode != "" {
 					if tpl, tErr := eco.GetItemTemplateByCode(ctx, worldID, detail.TemplateCode); tErr == nil && tpl != nil {
@@ -891,6 +986,16 @@ func settleAssetActionWithLayer1(
 				mintQty := detail.Quantity
 				if mintQty <= 0 {
 					mintQty = 1
+				}
+				var instStats map[string]any
+				if detail.BaseValueCopper > 0 || category == "heirloom" {
+					instStats = map[string]any{}
+					if detail.BaseValueCopper > 0 {
+						instStats["base_value_copper"] = detail.BaseValueCopper
+					}
+					if category == "heirloom" {
+						instStats["is_heirloom"] = true
+					}
 				}
 				mintItem := domain.InventoryItem{
 					ID:                    domain.NewULID(),
@@ -906,6 +1011,8 @@ func settleAssetActionWithLayer1(
 					Category:              category,
 					Quantity:              mintQty,
 					ItemStatus:            domain.ItemStatusIntact,
+					InstanceStats:         instStats,
+					BaseValue:             detail.BaseValueCopper,
 					AcquiredStarTimestamp: starTs,
 					UpdatedStarTimestamp:  starTs,
 					IsTrackable:           isTrackable,
@@ -1027,4 +1134,26 @@ func settleAssetActionWithLayer1(
 	}
 
 	return assetSettlementResult{}
+}
+
+func isExclusiveStoryNPC(npc *domain.NPC) bool {
+	if npc == nil {
+		return false
+	}
+	return npc.IsDynamic
+}
+
+func isStoryInheritanceOrGiftCurrency(lower string) bool {
+	if strings.TrimSpace(lower) == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"遺產", "遺贈", "家產", "遺留下", "臨終", "臨別", "盤纏", "旅費", "贈與", "送我", "給了我", "交給我", "留給我",
+		"inheritance", "bequeath", "bequeathed", "travel fund", "allowance", "dying", "gift", "dowry", "will", "estate",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }

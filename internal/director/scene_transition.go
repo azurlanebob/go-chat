@@ -11,26 +11,35 @@ import (
 )
 
 type SpawnedNPCSpec struct {
-	Name              string            `json:"name"`
-	CanonicalName     string            `json:"canonical_name,omitempty"`
-	Translations      map[string]string `json:"translations,omitempty"`
-	Race              string            `json:"race"`
-	EntityKind        string   `json:"entity_kind,omitempty"`
-	CanSpeak          *bool    `json:"can_speak,omitempty"`
-	Mobility          string   `json:"mobility,omitempty"`
-	ActiveTimeSlots   []string `json:"active_time_slots,omitempty"`
-	Age               int      `json:"age,omitempty"`
-	RPGClass          string   `json:"rpg_class"`
-	AppearanceSummary string   `json:"appearance_summary"`
-	AppearanceSeedEN  string   `json:"appearance_seed_en"`
-	InitialAttireEN   string   `json:"initial_attire_en,omitempty"`
-	PersonaPrompt     string   `json:"persona_prompt"`
-	SpeakingStyle     string   `json:"speaking_style"`
-	OutwardDemeanor   string   `json:"outward_demeanor,omitempty"`
-	InnerMotivation   string   `json:"inner_motivation,omitempty"`
-	LifeGoal          string   `json:"life_goal"`
-	SuspicionLevel    int      `json:"suspicion_level"`
-	Traits            []string `json:"traits"`
+	Name                      string            `json:"name"`
+	CanonicalName             string            `json:"canonical_name,omitempty"`
+	Translations              map[string]string `json:"translations,omitempty"`
+	Race                      string            `json:"race"`
+	Gender                    string            `json:"gender,omitempty"`
+	BodyType                  string            `json:"body_type,omitempty"`
+	SizeTier                  string            `json:"size_tier,omitempty"`
+	EntityKind                string            `json:"entity_kind,omitempty"`
+	CanSpeak                  *bool             `json:"can_speak,omitempty"`
+	Mobility                  string            `json:"mobility,omitempty"`
+	ActiveTimeSlots           []string          `json:"active_time_slots,omitempty"`
+	Age                       int               `json:"age,omitempty"`
+	RPGClass                  string            `json:"rpg_class"`
+	AppearanceSummary         string            `json:"appearance_summary"`
+	AppearanceSeedEN          string            `json:"appearance_seed_en"`
+	InitialAttireEN           string            `json:"initial_attire_en,omitempty"`
+	PersonaPrompt             string            `json:"persona_prompt"`
+	SpeakingStyle             string            `json:"speaking_style"`
+	OutwardDemeanor           string            `json:"outward_demeanor,omitempty"`
+	InnerMotivation           string            `json:"inner_motivation,omitempty"`
+	LifeGoal                  string            `json:"life_goal"`
+	SuspicionLevel            int               `json:"suspicion_level"`
+	BaseAllure                int               `json:"base_allure,omitempty"`
+	BasePresence              int               `json:"base_presence,omitempty"`
+	BaseThreat                int               `json:"base_threat,omitempty"`
+	InitialAcquaintanceStatus string            `json:"initial_acquaintance_status,omitempty"`
+	InitialAffinity           *int              `json:"initial_affinity,omitempty"`
+	InitialRelationshipFact   string            `json:"initial_relationship_fact,omitempty"`
+	Traits                    []string          `json:"traits"`
 }
 
 type SceneTransitionDelta struct {
@@ -246,8 +255,10 @@ func BuildSceneTransitionPromptsWithWorld(
      - **凡俗非智慧生物／動物（creature）**：若登場對象是無智慧的普通動物、寵物、坐騎或野獸（如狗、馬、普通野狼），必須設 entity_kind="creature"、can_speak=false、race 填入對應生物種族（「狗」／「馬」／「野獸」），rpg_class 留空 ""，絕不可填「人類」！outward_demeanor 填純感官外在習性（如「豎耳低鳴、夾尾警戒」），inner_motivation 填極簡非擬人化動物本能（如 "guarded of unfamiliar scent; seeks food"）。
      - **非人形智慧存在（sentient + can_speak=true）**：若登場對象外貌非人形（如狼形風精靈、會說話的元素靈體或奇幻異獸），但具備智慧與說話能力，必須設 entity_kind="sentient"、can_speak=true、race 填入其真實奇幻種族（如「風精靈」），不可誤設為啞巴 creature，且 appearance_seed_en 與 initial_attire_en 必須忠實描寫其非人形／靈體形態，嚴禁硬塞 "humanoid"、"woman/man" 或人類服飾！
    - **常駐居民 vs 流動過客（mobility）**：動態登場的酒客、路人、旅人、街頭動物一律設 mobility="transient"，並依情境填入 active_time_slots（例如酒客主要活躍於 ["黃昏","深夜"]，日常路人或動物可填 ["清晨","正午","黃昏","深夜"]）；僅與特定據點永久綁定的核心店主／鐵匠等設 "anchored"。
+   - **體型結構與外顯氣場（gender / body_type / size_tier / base_*）**：填入正確性別（人類／類人優先 "female" / "male"，非二元或動物可填 "neutral"）、外觀體格 body_type（如 "slender" / "muscular" / "heavy" / "stocky"）與體型尺度 size_tier（僅限 "tiny" / "small" / "medium" / "large" / "huge" / "colossal"；熊、獅子、重型戰馬等大型猛獸設 "large" 以上，飛龍／巨龍／古龍設 "huge" 或 "colossal"）。可選填 base_allure、base_presence、base_threat (0-100)；無關或預設時填 0 交由系統依種族基準推算。
+   - **故事專屬關係初始化（initial_acquaintance_status / initial_affinity / initial_relationship_fact）**：若故事或玩家脈絡明確新登場了「親人、摯友、昔日恩師、家族世仇、青梅竹馬」等既有關係人物（例如重病的父親、多年不見的姊妹、誓死追殺的宿敵），必須依脈絡填入 initial_acquaintance_status（"stranger" / "met" / "familiar" / "trusted"）、initial_affinity (-100..100，親近家人可填 50..85、宿敵可填 -80..-40）與簡短事實（例如「是對方的親生父親，多年相依為命」）；嚴禁把所有人都初始化為好感 0 的陌生人！無關新陌生人則留空 "" / 0 / null。
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
-   - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力。
+   - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力（即使建立親人，也只能記彼此關係定位，不可在未知名字時泄露未公開本名）。
 5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動，請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
 6. departed_npc_ids：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」），或是說「我只帶著 A 和 B 前往某地」（排除其他未點名的隨行者），請將離隊／被排除的 NPC id 填入 departed_npc_ids，系統會解除其隨行狀態並使其離場。
 7. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
@@ -269,6 +280,9 @@ func BuildSceneTransitionPromptsWithWorld(
       "name": "稱呼",
       "canonical_name": "English canonical name or title (e.g. Beautiful Elf, Wandering Merchant · Gareth)",
       "race": "%s",
+      "gender": "female|male|neutral",
+      "body_type": "slender|average|athletic|muscular|heavy",
+      "size_tier": "tiny|small|medium|large|huge|colossal",
       "entity_kind": "sentient",
       "can_speak": true,
       "mobility": "transient",
@@ -284,6 +298,12 @@ func BuildSceneTransitionPromptsWithWorld(
       "inner_motivation": "深層內在動機或動物本能驅力（後端專用，嚴格隱藏不對玩家顯示；如「打探北境密信下落」或「guarded of unfamiliar scent; seeks food」）",
       "life_goal": "短期或人生目標（非智慧生物留空）",
       "suspicion_level": 40,
+      "base_allure": 0,
+      "base_presence": 0,
+      "base_threat": 0,
+      "initial_acquaintance_status": "",
+      "initial_affinity": 0,
+      "initial_relationship_fact": "",
       "traits": ["沉穩", "謹慎"]
     }
   ]
@@ -1071,39 +1091,49 @@ func ApplySceneTransitionToRoomWithWorld(
 				}
 			}
 
+			resolvedGender, resolvedBodyType, resolvedSizeTier, charmProf := ResolveSpawnedNPCPhysicalAndCharm(spec, resolvedRace, entityKind, rpgClass, personalitySeed, wp)
+			initAcq, initAff, initRelFact := ResolveSpawnedNPCInitialRelationship(spec)
+
 			newNPC := domain.NPC{
-				ID:                       npcID,
-				WorldID:                  worldID,
-				CanonicalName:            canonicalName,
-				Name:                     name,
-				Translations:             npcTranslations,
-				Race:                     resolvedRace,
-				EntityKind:               entityKind,
-				CanSpeak:                 domain.BoolPtr(canSpeak),
-				RPGClass:                 rpgClass,
-				PersonaPrompt:            fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
-				SpeakingStyle:            speakingStyle,
-				OutwardDemeanor:          outwardDemeanor,
-				InnerMotivation:          innerMotivation,
-				LifeGoal:                 lifeGoal,
-				SurfacePersona:           surfacePersona,
-				Anomalies:                anomalies,
-				Mobility:                 mobility,
-				ActiveTimeSlots:          activeSlots,
-				ActiveUntilStarTimestamp: activeUntilTs,
-				HomeLocation:             targetLoc,
-				AppearanceSummary:        fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
-				AppearanceSeedPrompt:     strings.TrimSpace(spec.AppearanceSeedEN),
-				InitialAttireEN:          strings.TrimSpace(spec.InitialAttireEN),
-				VisualSeed:               DeriveVisualSeed(npcID),
-				IsDynamic:                true,
-				SpawnedRoomID:            rc.RoomID,
-				Location:                 targetLoc,
-				IsActive:                 true,
-				IsEngaged:                isSpawnedNPCEngagedWithWorld(name, spec, delta.EngagedNPCNames, content, wp),
-				Mood:                     "平靜",
-				DiscoveredStarTimestamp:  starTs,
-				PersonalityProfile:       prof,
+				ID:                        npcID,
+				WorldID:                   worldID,
+				CanonicalName:             canonicalName,
+				Name:                      name,
+				Translations:              npcTranslations,
+				Race:                      resolvedRace,
+				Gender:                    resolvedGender,
+				BodyType:                  resolvedBodyType,
+				SizeTier:                  resolvedSizeTier,
+				EntityKind:                entityKind,
+				CanSpeak:                  domain.BoolPtr(canSpeak),
+				RPGClass:                  rpgClass,
+				PersonaPrompt:             fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
+				SpeakingStyle:             speakingStyle,
+				OutwardDemeanor:           outwardDemeanor,
+				InnerMotivation:           innerMotivation,
+				LifeGoal:                  lifeGoal,
+				SurfacePersona:            surfacePersona,
+				Anomalies:                 anomalies,
+				Mobility:                  mobility,
+				ActiveTimeSlots:           activeSlots,
+				ActiveUntilStarTimestamp:  activeUntilTs,
+				HomeLocation:              targetLoc,
+				AppearanceSummary:         fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
+				AppearanceSeedPrompt:      strings.TrimSpace(spec.AppearanceSeedEN),
+				InitialAttireEN:           strings.TrimSpace(spec.InitialAttireEN),
+				VisualSeed:                DeriveVisualSeed(npcID),
+				IsDynamic:                 true,
+				SpawnedRoomID:             rc.RoomID,
+				Location:                  targetLoc,
+				IsActive:                  true,
+				IsEngaged:                 isSpawnedNPCEngagedWithWorld(name, spec, delta.EngagedNPCNames, content, wp),
+				Mood:                      "平靜",
+				DiscoveredStarTimestamp:   starTs,
+				PersonalityProfile:        prof,
+				CharmProfile:              charmProf,
+				InitialAcquaintanceStatus: initAcq,
+				InitialAffinity:           initAff,
+				InitialRelationshipFact:   initRelFact,
 			}
 			AssignNPCAgeAndLifespan(&newNPC, spec.Age, starTs, personalitySeed, wp)
 			for i := range newNPC.Anomalies {
@@ -1777,4 +1807,193 @@ func isSpawnedNPCEngagedWithWorld(name string, spec SpawnedNPCSpec, engagedNames
 		return true
 	}
 	return false
+}
+
+// ResolveSpawnedNPCPhysicalAndCharm resolves persisted gender, body_type, size_tier, and base
+// tri-axis charm/presence/threat values for a newly spawned NPC without exposing formulas.
+func ResolveSpawnedNPCPhysicalAndCharm(
+	spec SpawnedNPCSpec,
+	resolvedRace string,
+	entityKind string,
+	rpgClass string,
+	seed int64,
+	wp *domain.WorldPack,
+) (gender, bodyType, sizeTier string, charm *domain.NPCCharmProfile) {
+	isCreature := entityKind == domain.NPCEntityKindCreature
+	combinedText := strings.TrimSpace(spec.Name + " " + resolvedRace + " " + spec.AppearanceSummary + " " + spec.AppearanceSeedEN + " " + spec.InitialAttireEN + " " + spec.PersonaPrompt)
+	lowerText := strings.ToLower(combinedText)
+
+	gender = NormalizeBinaryGender(spec.Gender)
+	if gender == "neutral" && !isCreature {
+		gender = InferGenderFromText(combinedText)
+	}
+	if strings.TrimSpace(spec.Gender) == "neutral" && gender == "neutral" {
+		gender = "neutral"
+	}
+
+	bodyType = strings.TrimSpace(spec.BodyType)
+	if bodyType == "" {
+		switch {
+		case strings.Contains(lowerText, "muscular") || strings.Contains(combinedText, "魁梧") || strings.Contains(combinedText, "壯碩"):
+			bodyType = "muscular"
+		case strings.Contains(lowerText, "slender") || strings.Contains(combinedText, "纖細") || strings.Contains(combinedText, "修長") || strings.Contains(combinedText, "窈窕"):
+			bodyType = "slender"
+		case strings.Contains(lowerText, "heavy") || strings.Contains(combinedText, "龐大") || strings.Contains(combinedText, "厚重") || strings.Contains(combinedText, "發福"):
+			bodyType = "heavy"
+		default:
+			bodyType = "average"
+		}
+	}
+
+	var raceRec domain.WorldRace
+	hasRaceRec := false
+	if wp != nil && resolvedRace != "" {
+		raceRec, hasRaceRec = wp.FindRace(resolvedRace)
+	}
+	sizeTier = domain.NormalizeSizeTier(spec.SizeTier)
+	if strings.TrimSpace(spec.SizeTier) == "" {
+		switch {
+		case strings.Contains(lowerText, "ancient dragon") || strings.Contains(lowerText, "elder dragon") || strings.Contains(combinedText, "古龍") || strings.Contains(combinedText, "巨型海怪"):
+			sizeTier = domain.SizeTierColossal
+		case strings.Contains(lowerText, "wyvern") || strings.Contains(lowerText, "dragon") || strings.Contains(combinedText, "巨龍") || strings.Contains(combinedText, "飛龍"):
+			sizeTier = domain.SizeTierHuge
+		case strings.Contains(lowerText, "bear") || strings.Contains(lowerText, "lion") || strings.Contains(lowerText, "tiger") || strings.Contains(lowerText, "warhorse") || strings.Contains(lowerText, "giant wolf") ||
+			strings.Contains(combinedText, "熊") || strings.Contains(combinedText, "獅") || strings.Contains(combinedText, "虎") || strings.Contains(combinedText, "戰馬") || strings.Contains(combinedText, "巨狼"):
+			sizeTier = domain.SizeTierLarge
+		case isCreature && (strings.Contains(lowerText, "mouse") || strings.Contains(lowerText, "sparrow") || strings.Contains(lowerText, "rat") || strings.Contains(combinedText, "麻雀") || strings.Contains(combinedText, "松鼠") || strings.Contains(combinedText, "老鼠")):
+			sizeTier = domain.SizeTierTiny
+		case isCreature && (strings.Contains(lowerText, "cat") || strings.Contains(lowerText, "puppy") || strings.Contains(combinedText, "小狗") || strings.Contains(combinedText, "貓") || strings.Contains(combinedText, "狐")):
+			sizeTier = domain.SizeTierSmall
+		case hasRaceRec && strings.TrimSpace(raceRec.SizeTier) != "":
+			sizeTier = domain.NormalizeSizeTier(raceRec.SizeTier)
+		default:
+			sizeTier = domain.SizeTierMedium
+		}
+	}
+
+	baseAllure := 40
+	basePresence := 35
+	baseThreat := 25
+	if hasRaceRec {
+		if raceRec.BaseAllure > 0 {
+			baseAllure = raceRec.BaseAllure
+		}
+		if raceRec.BasePresence > 0 {
+			basePresence = raceRec.BasePresence
+		}
+		if raceRec.BaseThreat > 0 {
+			baseThreat = raceRec.BaseThreat
+		}
+	}
+
+	// Deterministic variance (+/- 6) from spawn seed so identical templates do not clone values
+	if seed != 0 {
+		s := int(seed % 100000)
+		if s < 0 {
+			s = -s
+		}
+		baseAllure += (s % 13) - 6
+		basePresence += ((s / 3) % 13) - 6
+		baseThreat += ((s / 7) % 13) - 6
+	}
+
+	// Narrative & species adjustments
+	if strings.Contains(lowerText, "stunning") || strings.Contains(lowerText, "ethereal") || strings.Contains(lowerText, "beauty") ||
+		strings.Contains(combinedText, "絕美") || strings.Contains(combinedText, "美麗") || strings.Contains(combinedText, "英俊") || strings.Contains(combinedText, "優雅") {
+		baseAllure += 22
+		basePresence += 8
+	}
+	if strings.Contains(lowerText, "knight") || strings.Contains(lowerText, "captain") || strings.Contains(lowerText, "noble") || strings.Contains(lowerText, "duke") ||
+		strings.Contains(combinedText, "騎士") || strings.Contains(combinedText, "領主") || strings.Contains(combinedText, "隊長") || strings.Contains(combinedText, "長老") {
+		basePresence += 20
+		baseThreat += 16
+	}
+	if strings.Contains(lowerText, "mercenary") || strings.Contains(lowerText, "assassin") || strings.Contains(lowerText, "bandit") || strings.Contains(lowerText, "warrior") ||
+		strings.Contains(combinedText, "傭兵") || strings.Contains(combinedText, "戰士") || strings.Contains(combinedText, "盜賊") || strings.Contains(combinedText, "刺客") {
+		baseThreat += 24
+	}
+	if isCreature {
+		baseAllure = 0
+		switch sizeTier {
+		case domain.SizeTierColossal:
+			baseThreat = 95
+			basePresence = 88
+		case domain.SizeTierHuge:
+			baseThreat = 85
+			basePresence = 75
+		case domain.SizeTierLarge:
+			baseThreat = 70
+			basePresence = 48
+		case domain.SizeTierMedium:
+			if strings.Contains(lowerText, "wolf") || strings.Contains(lowerText, "boar") || strings.Contains(combinedText, "狼") || strings.Contains(combinedText, "野豬") {
+				baseThreat = 48
+			} else {
+				baseThreat = 22
+			}
+			basePresence = 25
+		case domain.SizeTierSmall:
+			baseThreat = 12
+			basePresence = 15
+		case domain.SizeTierTiny:
+			baseThreat = 4
+			basePresence = 8
+		}
+	}
+
+	if spec.BaseAllure > 0 {
+		baseAllure = spec.BaseAllure
+	}
+	if spec.BasePresence > 0 {
+		basePresence = spec.BasePresence
+	}
+	if spec.BaseThreat > 0 {
+		baseThreat = spec.BaseThreat
+	}
+	if isCreature {
+		baseAllure = 0
+	}
+
+	charm = &domain.NPCCharmProfile{
+		BaseAllure:   domain.ClampScore0To100(baseAllure),
+		BasePresence: domain.ClampScore0To100(basePresence),
+		BaseThreat:   domain.ClampScore0To100(baseThreat),
+	}
+	return gender, bodyType, sizeTier, charm
+}
+
+// ResolveSpawnedNPCInitialRelationship extracts and validates story-driven initial relationship state
+// for newly introduced family, friend, mentor, or arch-nemesis NPCs without guessing when unspecified.
+func ResolveSpawnedNPCInitialRelationship(spec SpawnedNPCSpec) (acqStatus string, affinity *int, fact string) {
+	rawStatus := strings.ToLower(strings.TrimSpace(spec.InitialAcquaintanceStatus))
+	switch rawStatus {
+	case domain.AcquaintanceStranger, domain.AcquaintanceAcquainted, domain.AcquaintanceFamiliar, domain.AcquaintanceTrusted, domain.AcquaintanceHostile:
+		acqStatus = rawStatus
+	case "met":
+		acqStatus = domain.AcquaintanceAcquainted
+	}
+
+	if spec.InitialAffinity != nil {
+		clamped := *spec.InitialAffinity
+		if clamped > 100 {
+			clamped = 100
+		} else if clamped < -100 {
+			clamped = -100
+		}
+		if clamped != 0 || acqStatus != "" || strings.TrimSpace(spec.InitialRelationshipFact) != "" {
+			val := clamped
+			affinity = &val
+		}
+	}
+
+	fact = strings.TrimSpace(spec.InitialRelationshipFact)
+	if fact != "" && acqStatus == "" {
+		if affinity != nil && *affinity >= 45 {
+			acqStatus = domain.AcquaintanceTrusted
+		} else if affinity != nil && *affinity <= -35 {
+			acqStatus = domain.AcquaintanceFamiliar
+		} else {
+			acqStatus = domain.AcquaintanceFamiliar
+		}
+	}
+	return acqStatus, affinity, fact
 }

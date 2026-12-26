@@ -300,6 +300,7 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 	priorityNPCIDs map[string]bool,
 	userContent, canonicalContent string,
 	history []domain.Message,
+	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 ) ChoreographyPlan {
 	present := rc.ActiveNPCs()
@@ -364,7 +365,7 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 			plan.SilentObserveIDs = append(plan.SilentObserveIDs, npc.ID)
 			continue
 		}
-		score := npcTierWeight(npc) + npcMotivationScore(npc, userContent, canonicalContent)
+		score := npcTierWeight(npc) + npcMotivationScoreWithInfluence(npc, userContent, canonicalContent, speaker, rc.Scene, wp)
 		if priorityNPCIDs[npc.ID] {
 			score += 100
 		}
@@ -462,13 +463,14 @@ func (d *SceneDirector) choreographWithCompleter(
 	userContent, canonicalContent string,
 	includeNarratorHint bool,
 	history []domain.Message,
+	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 ) (*ChoreographyPlan, bool) {
 	if d.completer == nil {
 		return nil, false
 	}
 	present := rc.ActiveNPCs()
-	sysPrompt, userPrompt := buildLayer2ChoreographyPrompts(rc, present, history, userContent, canonicalContent, includeNarratorHint, wp)
+	sysPrompt, userPrompt := buildLayer2ChoreographyPrompts(rc, present, history, userContent, canonicalContent, includeNarratorHint, speaker, wp)
 
 	var lastErr error
 	promptForAttempt := userPrompt
@@ -545,6 +547,7 @@ func buildLayer2ChoreographyPrompts(
 	history []domain.Message,
 	userContent, canonicalContent string,
 	includeNarratorHint bool,
+	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 ) (string, string) {
 	worldLabel := "Storing"
@@ -584,8 +587,19 @@ Rules:
 			tier = "engaged"
 		}
 		displayName := npc.DisplayCanonicalName()
-		ub.WriteString(fmt.Sprintf("- id=%q name=%q kind=%s can_speak=%v tier=%s goal=%q\n",
-			npc.ID, displayName, npc.EffectiveEntityKind(), npc.CanSpeakDialogue(), tier, npc.LifeGoal))
+		extraCue := ""
+		if speaker != nil {
+			assess := EvaluatePairwiseInfluence(speaker, npc, nil, nil, nil, rc.Scene, wp)
+			if assess.IsCreature {
+				extraCue = fmt.Sprintf(" species_threat=%d(creature; skip romance)", assess.NPC.Threat)
+			} else if assess.ThreatDiff >= 15 {
+				extraCue = " player_intimidating=true"
+			} else if assess.Player.Allure >= 68 || assess.Player.Presence >= 68 {
+				extraCue = " player_notable_impression=true"
+			}
+		}
+		ub.WriteString(fmt.Sprintf("- id=%q name=%q kind=%s can_speak=%v tier=%s goal=%q%s\n",
+			npc.ID, displayName, npc.EffectiveEntityKind(), npc.CanSpeakDialogue(), tier, npc.LifeGoal, extraCue))
 	}
 	if len(history) > 0 {
 		ub.WriteString("Recent history:\n")
@@ -618,10 +632,26 @@ func npcTierWeight(npc domain.NPC) int {
 }
 
 func npcMotivationScore(npc domain.NPC, userContent, canonicalContent string) int {
+	return npcMotivationScoreWithInfluence(npc, userContent, canonicalContent, nil, domain.SceneSnapshot{}, nil)
+}
+
+func npcMotivationScoreWithInfluence(
+	npc domain.NPC,
+	userContent, canonicalContent string,
+	speaker *domain.PlayerCharacterContext,
+	scene domain.SceneSnapshot,
+	wp *domain.WorldPack,
+) int {
 	score := 0
+	extroversion := 50
+	proactivity := 50
+	courage := 50
 	if npc.PersonalityProfile != nil {
 		cp := *npc.PersonalityProfile
 		cp.NormalizeDimensions()
+		extroversion = cp.Extroversion
+		proactivity = cp.Proactivity
+		courage = cp.Courage
 		if cp.Proactivity >= 65 {
 			score += 8
 		}
@@ -630,6 +660,22 @@ func npcMotivationScore(npc domain.NPC, userContent, canonicalContent string) in
 		}
 		if cp.Courage >= 70 && hasCommotionOrCombatCue(userContent+" "+canonicalContent) {
 			score += 10
+		}
+	}
+	if speaker != nil {
+		assess := EvaluatePairwiseInfluence(speaker, npc, nil, nil, nil, scene, wp)
+		if !assess.IsCreature {
+			if (assess.Player.Allure >= 68 || assess.Player.Presence >= 68) && (extroversion >= 60 || proactivity >= 60) {
+				score += 10
+			} else if (assess.Player.Allure >= 68 || assess.Player.Presence >= 68) && extroversion <= 40 {
+				// Introverted NPCs notice silently rather than becoming chatty
+				score -= 2
+			}
+			if assess.ThreatDiff >= 15 && courage <= 40 {
+				score -= 6
+			} else if assess.ThreatDiff >= 15 && courage >= 70 {
+				score += 8
+			}
 		}
 	}
 	if goal := strings.TrimSpace(npc.LifeGoal); goal != "" {

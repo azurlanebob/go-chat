@@ -46,19 +46,21 @@ const (
 func EffectiveItemValue(item InventoryItem) int64 {
 	val := item.BaseValue
 	if item.InstanceStats != nil {
-		if raw, ok := item.InstanceStats["face_value_copper"]; ok {
-			switch v := raw.(type) {
-			case float64:
-				if int64(v) > val {
-					val = int64(v)
-				}
-			case int64:
-				if v > val {
-					val = v
-				}
-			case int:
-				if int64(v) > val {
-					val = int64(v)
+		for _, statKey := range []string{"face_value_copper", "base_value_copper"} {
+			if raw, ok := item.InstanceStats[statKey]; ok {
+				switch v := raw.(type) {
+				case float64:
+					if int64(v) > val {
+						val = int64(v)
+					}
+				case int64:
+					if v > val {
+						val = v
+					}
+				case int:
+					if int64(v) > val {
+						val = int64(v)
+					}
 				}
 			}
 		}
