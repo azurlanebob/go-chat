@@ -345,7 +345,18 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		return plan
 	}
 
-	// Rank NPCs using three-tier interaction weights (companion > engaged > passive),
+	focusPresent := FocusNPCsFromRoster(rc, history, priorityNPCIDs, domain.DefaultFocusNPCsCap)
+	focusIDSet := make(map[string]bool, len(focusPresent))
+	for _, fn := range focusPresent {
+		focusIDSet[fn.ID] = true
+	}
+	for _, npc := range present {
+		if !focusIDSet[npc.ID] {
+			plan.SilentObserveIDs = append(plan.SilentObserveIDs, npc.ID)
+		}
+	}
+
+	// Rank Focus NPCs using three-tier interaction weights (companion > engaged > passive),
 	// direct priority, and personality/life_goal motivation.
 	type scoredNPC struct {
 		npc   domain.NPC
@@ -353,7 +364,7 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		score int
 	}
 	var candidates []scoredNPC
-	for _, npc := range present {
+	for _, npc := range focusPresent {
 		part := dec.NPCParticipations[npc.ID]
 		if !part.IsValid() {
 			part = NPCSilentObserve
@@ -470,7 +481,8 @@ func (d *SceneDirector) choreographWithCompleter(
 		return nil, false
 	}
 	present := rc.ActiveNPCs()
-	sysPrompt, userPrompt := buildLayer2ChoreographyPrompts(rc, present, history, userContent, canonicalContent, includeNarratorHint, speaker, wp)
+	focusPresent := FocusNPCsFromRoster(rc, history, nil, domain.DefaultFocusNPCsCap)
+	sysPrompt, userPrompt := buildLayer2ChoreographyPrompts(rc, focusPresent, history, userContent, canonicalContent, includeNarratorHint, speaker, wp)
 
 	var lastErr error
 	promptForAttempt := userPrompt
@@ -600,6 +612,9 @@ Rules:
 		}
 		ub.WriteString(fmt.Sprintf("- id=%q name=%q kind=%s can_speak=%v tier=%s goal=%q%s\n",
 			npc.ID, displayName, npc.EffectiveEntityKind(), npc.CanSpeakDialogue(), tier, npc.LifeGoal, extraCue))
+	}
+	if notPresent := CollectNotPresentMentionedNPCs(rc, history, nil); len(notPresent) > 0 {
+		ub.WriteString(FormatNotPresentConstraintBlock(rc.Scene.Location, notPresent))
 	}
 	if len(history) > 0 {
 		ub.WriteString("Recent history:\n")

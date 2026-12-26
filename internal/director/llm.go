@@ -307,6 +307,9 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if len(turn.FactNotes) > 0 {
 			nsb.WriteString("\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
 		}
+		if notPresent := CollectNotPresentMentionedNPCs(room, nil, nil); len(notPresent) > 0 {
+			nsb.WriteString(FormatNotPresentConstraintBlock(room.Scene.Location, notPresent))
+		}
 		nsb.WriteString(fmt.Sprintf("\n\n【風格與輸出語言鐵則】依%s描寫場景與氛圍，不進行道德說教，嚴禁跳出旁白視角。\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.", roleplayStyle))
 		return nsb.String()
 	}
@@ -442,6 +445,13 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 
 	if len(turn.FactNotes) > 0 {
 		sb.WriteString("\n\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
+	}
+	var turnMems map[string]*domain.NPCMemorySummary
+	if turn.MemorySummary != nil && turn.NPC != nil {
+		turnMems = map[string]*domain.NPCMemorySummary{turn.NPC.ID: turn.MemorySummary}
+	}
+	if notPresent := CollectNotPresentMentionedNPCs(room, nil, turnMems); len(notPresent) > 0 {
+		sb.WriteString(FormatNotPresentConstraintBlock(room.Scene.Location, notPresent))
 	}
 
 	if !isCreature {

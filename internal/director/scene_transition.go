@@ -50,10 +50,11 @@ type SceneTransitionDelta struct {
 	WeatherDurationMinutes int              `json:"weather_duration_minutes,omitempty"`
 	TimeOfDay              string           `json:"time_of_day"`
 	Atmosphere             string           `json:"atmosphere"`
-	ReactivatedNPCIDs      []string         `json:"reactivated_npc_ids,omitempty"`
-	CompanionNPCIDs        []string         `json:"companion_npc_ids,omitempty"`
-	DepartedNPCIDs         []string         `json:"departed_npc_ids,omitempty"`
-	EngagedNPCNames        []string         `json:"engaged_npc_names"`
+	ReactivatedNPCIDs      []string          `json:"reactivated_npc_ids,omitempty"`
+	CompanionNPCIDs        []string          `json:"companion_npc_ids,omitempty"`
+	DepartedNPCIDs         []string          `json:"departed_npc_ids,omitempty"`
+	DepartedDestinations   map[string]string `json:"departed_destinations,omitempty"`
+	EngagedNPCNames        []string          `json:"engaged_npc_names"`
 	RespondingNPCNames     []string         `json:"responding_npc_names"`
 	SpawnedNPCs            []SpawnedNPCSpec `json:"spawned_npcs"`
 }
@@ -254,15 +255,16 @@ func BuildSceneTransitionPromptsWithWorld(
    - **智慧能力 vs 外觀形態（徹底解耦）**：
      - **凡俗非智慧生物／動物（creature）**：若登場對象是無智慧的普通動物、寵物、坐騎或野獸（如狗、馬、普通野狼），必須設 entity_kind="creature"、can_speak=false、race 填入對應生物種族（「狗」／「馬」／「野獸」），rpg_class 留空 ""，絕不可填「人類」！outward_demeanor 填純感官外在習性（如「豎耳低鳴、夾尾警戒」），inner_motivation 填極簡非擬人化動物本能（如 "guarded of unfamiliar scent; seeks food"）。
      - **非人形智慧存在（sentient + can_speak=true）**：若登場對象外貌非人形（如狼形風精靈、會說話的元素靈體或奇幻異獸），但具備智慧與說話能力，必須設 entity_kind="sentient"、can_speak=true、race 填入其真實奇幻種族（如「風精靈」），不可誤設為啞巴 creature，且 appearance_seed_en 與 initial_attire_en 必須忠實描寫其非人形／靈體形態，嚴禁硬塞 "humanoid"、"woman/man" 或人類服飾！
-   - **常駐居民 vs 流動過客（mobility）**：動態登場的酒客、路人、旅人、街頭動物一律設 mobility="transient"，並依情境填入 active_time_slots（例如酒客主要活躍於 ["黃昏","深夜"]，日常路人或動物可填 ["清晨","正午","黃昏","深夜"]）；僅與特定據點永久綁定的核心店主／鐵匠等設 "anchored"。
+   - **常駐居民 vs 流動過客（mobility）**：動態登場的酒客、路人、旅人、街頭動物一律設 mobility="transient"（僅表示臨時相遇、非固定駐點或未同行，不會憑空倒數消失），並依情境填入 active_time_slots（例如酒客主要活躍於 ["黃昏","深夜"]，日常路人或動物可填 ["清晨","正午","黃昏","深夜"]）；僅與特定據點永久綁定的核心店主／鐵匠等設 "anchored"。
    - **體型結構與外顯氣場（gender / body_type / size_tier / base_*）**：填入正確性別（人類／類人優先 "female" / "male"，非二元或動物可填 "neutral"）、外觀體格 body_type（如 "slender" / "muscular" / "heavy" / "stocky"）與體型尺度 size_tier（僅限 "tiny" / "small" / "medium" / "large" / "huge" / "colossal"；熊、獅子、重型戰馬等大型猛獸設 "large" 以上，飛龍／巨龍／古龍設 "huge" 或 "colossal"）。可選填 base_allure、base_presence、base_threat (0-100)；無關或預設時填 0 交由系統依種族基準推算。
    - **故事專屬關係初始化（initial_acquaintance_status / initial_affinity / initial_relationship_fact）**：若故事或玩家脈絡明確新登場了「親人、摯友、昔日恩師、家族世仇、青梅竹馬」等既有關係人物（例如重病的父親、多年不見的姊妹、誓死追殺的宿敵），必須依脈絡填入 initial_acquaintance_status（"stranger" / "met" / "familiar" / "trusted"）、initial_affinity (-100..100，親近家人可填 50..85、宿敵可填 -80..-40）與簡短事實（例如「是對方的親生父親，多年相依為命」）；嚴禁把所有人都初始化為好感 0 的陌生人！無關新陌生人則留空 "" / 0 / null。
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
    - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力（即使建立親人，也只能記彼此關係定位，不可在未知名字時泄露未公開本名）。
 5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動，請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
-6. departed_npc_ids：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」），或是說「我只帶著 A 和 B 前往某地」（排除其他未點名的隨行者），請將離隊／被排除的 NPC id 填入 departed_npc_ids，系統會解除其隨行狀態並使其離場。
-7. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
-8. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
+6. companion_npc_ids：若玩家或旁白明確描述帶著某位（或多位）目前在場的 NPC 一起同行、繼續上路或跟隨離開（例如「帶著拉哈和小女孩一起走」、「跟我們一起前往森林」、「與她結伴上路」），**必須**將這些 NPC 的 id 填入 companion_npc_ids（系統會將其升級為 companion 隨行夥伴）；嚴禁將已明確被拒絕或填入 departed_npc_ids 者同時列入。
+7. departed_npc_ids 與 departed_destinations：若玩家或劇情明確要求某位隨行（companion）或在場 NPC 離隊、道別、分道揚鑣、受驚逃離、作息散場或各自離開（例如「你快去碼頭吧」、「不必跟著我」、「我們往反方向走」、「在此道別」、「無趣地起身離開」），或是說「我只帶著 A 和 B 前往某地」（排除其他未點名的隨行者），請將離場／被排除的 NPC id 填入 departed_npc_ids；若其明確移動前往另一個指定場景（例如「先回港邊酒館」、「前往鐵匠鋪」），請同時於 departed_destinations 填入 {"<npc_id>": "<目標場景名稱>"}（單純於本場景走開未指定目的地則不填）。
+8. responding_npc_names：從「目前在場與相關 NPC」或本輪新互動/新登場的 NPC 中，挑選本輪「真正需要開口或做出動作回應」的 NPC 名稱（0 到 2 位）。不要每輪都讓所有在場 NPC 強制講話！
+9. 只輸出純 JSON，不要附加 Markdown 或多餘文字：
 {
   "is_transition": false,
   "reason": "簡短敘事轉場說明（繁體中文，不含工程術語）",
@@ -272,7 +274,9 @@ func BuildSceneTransitionPromptsWithWorld(
   "time_of_day": "",
   "atmosphere": "",
   "reactivated_npc_ids": [],
+  "companion_npc_ids": [],
   "departed_npc_ids": [],
+  "departed_destinations": {},
   "engaged_npc_names": [],
   "responding_npc_names": [],
   "spawned_npcs": [
@@ -379,6 +383,23 @@ func ParseSceneTransitionDelta(raw string) (*SceneTransitionDelta, error) {
 	delta.Reason = strings.TrimSpace(delta.Reason)
 	for i := range delta.ReactivatedNPCIDs {
 		delta.ReactivatedNPCIDs[i] = strings.TrimSpace(delta.ReactivatedNPCIDs[i])
+	}
+	for i := range delta.CompanionNPCIDs {
+		delta.CompanionNPCIDs[i] = strings.TrimSpace(delta.CompanionNPCIDs[i])
+	}
+	for i := range delta.DepartedNPCIDs {
+		delta.DepartedNPCIDs[i] = strings.TrimSpace(delta.DepartedNPCIDs[i])
+	}
+	if len(delta.DepartedDestinations) > 0 {
+		cleanedDest := make(map[string]string, len(delta.DepartedDestinations))
+		for k, v := range delta.DepartedDestinations {
+			ck := strings.TrimSpace(k)
+			cv := strings.TrimSpace(v)
+			if ck != "" && cv != "" {
+				cleanedDest[ck] = cv
+			}
+		}
+		delta.DepartedDestinations = cleanedDest
 	}
 	for i := range delta.EngagedNPCNames {
 		delta.EngagedNPCNames[i] = strings.TrimSpace(delta.EngagedNPCNames[i])
@@ -556,6 +577,8 @@ func DetectSceneTransitionHeuristicWithWorld(content string, current domain.Room
 			}
 		}
 	}
+
+	detectCompanionAndDepartureHeuristics(trimmed, current, delta, wp)
 
 	if delta.IsTransition && delta.Reason == "" {
 		if delta.Location != "" && delta.Weather != "" {
@@ -887,6 +910,7 @@ func ApplySceneTransitionToRoomWithWorld(
 	}
 
 	// Process explicit companion recruitment (before mobility) and dismissal / parting ways
+	compAssigned := make(map[string]bool, len(delta.CompanionNPCIDs))
 	if len(delta.CompanionNPCIDs) > 0 {
 		compSet := make(map[string]bool, len(delta.CompanionNPCIDs))
 		for _, id := range delta.CompanionNPCIDs {
@@ -903,10 +927,13 @@ func ApplySceneTransitionToRoomWithWorld(
 			if !npc.IsAliveAt(starTs) {
 				continue
 			}
+			npc.ClearDepartureState()
 			npc.Mobility = domain.NPCMobilityCompanion
 			npc.IsActive = true
 			npc.IsEngaged = true
+			npc.EngagedOrder = nextNPCEngagedOrder()
 			npc.Location = rc.Scene.Location
+			compAssigned[npc.ID] = true
 			npcChanged = true
 		}
 	}
@@ -920,7 +947,10 @@ func ApplySceneTransitionToRoomWithWorld(
 		}
 		for i := range rc.NPCs {
 			npc := &rc.NPCs[i]
-			if !depSet[npc.ID] && !depSet[npc.Name] {
+			if compAssigned[npc.ID] {
+				continue
+			}
+			if !depSet[npc.ID] && !depSet[npc.Name] && !isNPCAliasInList(*npc, delta.DepartedNPCIDs) {
 				continue
 			}
 			if npc.EffectiveMobility() == domain.NPCMobilityCompanion {
@@ -929,8 +959,14 @@ func ApplySceneTransitionToRoomWithWorld(
 					npc.HomeLocation = prevLoc
 				}
 			}
-			npc.IsActive = false
-			npc.IsEngaged = false
+			dest := strings.TrimSpace(delta.DepartedDestinations[npc.ID])
+			if dest == "" {
+				dest = strings.TrimSpace(delta.DepartedDestinations[npc.Name])
+			}
+			if dest != "" && (isOutOfWorldTextWithWorld(dest, wp) || LocationsMatch(dest, rc.Scene.Location)) {
+				dest = ""
+			}
+			npc.MarkDepartedInScene(fallbackStr(prevLoc, rc.Scene.Location), dest, starTs)
 			npcChanged = true
 		}
 	}
@@ -960,6 +996,7 @@ func ApplySceneTransitionToRoomWithWorld(
 			if !reactSet[npc.ID] || !npc.IsAliveAt(starTs) {
 				continue
 			}
+			npc.ClearDepartureState()
 			npc.IsActive = true
 			npc.Location = targetLoc
 			if npc.IsDynamic {
@@ -972,6 +1009,7 @@ func ApplySceneTransitionToRoomWithWorld(
 			}
 			if isNPCAliasInList(*npc, delta.EngagedNPCNames) || isNPCAliasInList(*npc, delta.RespondingNPCNames) {
 				npc.IsEngaged = true
+				npc.EngagedOrder = nextNPCEngagedOrder()
 			}
 			npcChanged = true
 		}
@@ -992,6 +1030,7 @@ func ApplySceneTransitionToRoomWithWorld(
 			// Check exact/class match AND cross-scene coreference against ALL room NPCs (including departed/inactive)
 			if idx := findMatchingNPCIndex(rc.NPCs, name, targetLoc, spec.RPGClass); idx >= 0 {
 				if rc.NPCs[idx].IsAliveAt(starTs) && (!rc.NPCs[idx].IsActive || !LocationsMatch(rc.NPCs[idx].Location, targetLoc)) {
+					rc.NPCs[idx].ClearDepartureState()
 					rc.NPCs[idx].IsActive = true
 					rc.NPCs[idx].Location = targetLoc
 					if rc.NPCs[idx].IsDynamic {
@@ -1003,6 +1042,7 @@ func ApplySceneTransitionToRoomWithWorld(
 			}
 			if idx := findCoreferentNPCIndex(rc.NPCs, name, spec, targetLoc, wp); idx >= 0 {
 				if rc.NPCs[idx].IsAliveAt(starTs) {
+					rc.NPCs[idx].ClearDepartureState()
 					rc.NPCs[idx].IsActive = true
 					rc.NPCs[idx].Location = targetLoc
 					if rc.NPCs[idx].IsDynamic {
@@ -1010,6 +1050,7 @@ func ApplySceneTransitionToRoomWithWorld(
 					}
 					if isNPCAliasInList(rc.NPCs[idx], delta.EngagedNPCNames) {
 						rc.NPCs[idx].IsEngaged = true
+						rc.NPCs[idx].EngagedOrder = nextNPCEngagedOrder()
 					}
 					npcChanged = true
 				}
@@ -1201,13 +1242,28 @@ func applyLocationMobilityToNPCs(rc *domain.RoomContext, prevLoc, nextLoc string
 		if mob == domain.NPCMobilityTransient {
 			anchorLoc = fallbackStr(npc.Location, npc.HomeLocation)
 		}
-		if LocationsMatch(anchorLoc, nextLoc) && npc.IsScheduledActiveAt(rc.Scene.StarTimestamp, rc.Scene.TimeOfDay, false) {
+		movedElsewhere := npc.DepartedToLocation != "" && !LocationsMatch(npc.DepartedToLocation, nextLoc)
+		if LocationsMatch(anchorLoc, nextLoc) && !movedElsewhere && npc.IsScheduledActiveAt(rc.Scene.StarTimestamp, rc.Scene.TimeOfDay, false) {
 			wasInactive := !npc.IsActive
+			// If a transient NPC had already explicitly departed earlier (or their routine window rotated out while player was away),
+			// do not silently pop them back in unless explicitly addressed on re-entry.
+			if mob == domain.NPCMobilityTransient && wasInactive &&
+				(npc.DepartedStarTimestamp > 0 || npc.HasRoutineSlotExpired(rc.Scene.TimeOfDay)) &&
+				!isNPCAliasInList(*npc, engagedNames) {
+				if npc.DepartedFromLocation != "" && !LocationsMatch(npc.DepartedFromLocation, nextLoc) {
+					npc.DepartedFromLocation = ""
+				}
+				continue
+			}
+			npc.ClearDepartureState()
 			npc.IsActive = true
 			npc.Location = nextLoc
 			if wasInactive {
 				// Upon returning to an anchored/present NPC's location, narrator introduces them unless directly addressed
 				npc.IsEngaged = isNPCAliasInList(*npc, engagedNames)
+				if npc.IsEngaged {
+					npc.EngagedOrder = nextNPCEngagedOrder()
+				}
 			}
 			changed = true
 		} else if npc.IsActive || npc.IsEngaged {
@@ -1317,7 +1373,8 @@ func ApplyNPCScheduleAndLocationFilterWithTimeline(
 		}
 		locMatches := curLoc == "" || targetLoc == "" || LocationsMatch(targetLoc, curLoc)
 		scheduleOK := npc.IsScheduledActiveAt(asOfStarTs, slot, hasDeepEngagement)
-		shouldBeActive := locMatches && scheduleOK
+		alreadyDeparted := npc.DepartedStarTimestamp > 0
+		shouldBeActive := locMatches && scheduleOK && !alreadyDeparted
 
 		if shouldBeActive {
 			if !npc.IsActive {
@@ -1394,6 +1451,8 @@ func markEngagedNPCsExcludingWithWorld(rc *domain.RoomContext, content string, l
 		}
 		if isNPCAliasInList(*npc, llmEngaged) {
 			npc.IsEngaged = true
+			npc.NeglectRounds = 0
+			npc.EngagedOrder = nextNPCEngagedOrder()
 			changed = true
 			continue
 		}
@@ -1410,6 +1469,8 @@ func markEngagedNPCsExcludingWithWorld(rc *domain.RoomContext, content string, l
 			if shortMatched ||
 				(isNPCAddressedInMessageWithWorld(*npc, trimmed, wp) && hasDialogueAddressCue(trimmed)) {
 				npc.IsEngaged = true
+				npc.NeglectRounds = 0
+				npc.EngagedOrder = nextNPCEngagedOrder()
 				changed = true
 			}
 		}

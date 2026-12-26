@@ -832,6 +832,7 @@ func (d *SceneDirector) applyNPCTimelineAndSchedule(
 
 					if compCharID != "" {
 						if viewerCharID != "" && compCharID == viewerCharID {
+							rc.NPCs[i].ClearDepartureState()
 							rc.NPCs[i].Mobility = domain.NPCMobilityCompanion
 							if rc.Scene.Location != "" {
 								rc.NPCs[i].Location = rc.Scene.Location
@@ -851,6 +852,18 @@ func (d *SceneDirector) applyNPCTimelineAndSchedule(
 
 					if strings.EqualFold(gst.Status, domain.EntityStatusAbsent) || strings.EqualFold(presenceStatus, domain.EntityStatusAbsent) {
 						travelingElsewhere[rc.NPCs[i].ID] = true
+						departedTo, _ := gst.StatePayload["departed_to_location"].(string)
+						departedTo = strings.TrimSpace(departedTo)
+						inSceneDep, _ := gst.StatePayload["in_scene_departure"].(bool)
+						if departedTo != "" {
+							rc.NPCs[i].MarkDepartedInScene("", departedTo, gst.EffectiveStarTimestamp)
+							locationOverrides[rc.NPCs[i].ID] = departedTo
+						} else if inSceneDep && tmpLoc != "" {
+							rc.NPCs[i].MarkDepartedInScene(tmpLoc, "", gst.EffectiveStarTimestamp)
+						} else {
+							rc.NPCs[i].IsActive = false
+							rc.NPCs[i].IsEngaged = false
+						}
 						continue
 					}
 					if tmpLoc != "" {
@@ -1416,8 +1429,27 @@ func (d *SceneDirector) persistNPCTimelineTransitions(
 		targetStatus := domain.EntityStatusPresent
 		compCharID := ""
 		npcLoc := fallbackStr(npc.Location, locName)
+		extraPayload := map[string]any{}
 
 		if isNew {
+			shouldWrite = true
+			if curMob == domain.NPCMobilityCompanion && charID != "" {
+				targetStatus = domain.EntityStatusTraveling
+				compCharID = charID
+			}
+		} else if hadPrev && prev.IsActive && !npc.IsActive && npc.DepartedStarTimestamp > 0 {
+			shouldWrite = true
+			if strings.TrimSpace(npc.DepartedToLocation) != "" {
+				targetStatus = domain.EntityStatusPresent
+				npcLoc = strings.TrimSpace(npc.DepartedToLocation)
+				extraPayload["departed_to_location"] = npcLoc
+			} else {
+				targetStatus = domain.EntityStatusAbsent
+				npcLoc = fallbackStr(npc.DepartedFromLocation, npcLoc)
+				extraPayload["in_scene_departure"] = true
+				extraPayload["departed_to_location"] = ""
+			}
+		} else if hadPrev && !prev.IsActive && npc.IsActive && (prev.DepartedStarTimestamp > 0 || npc.IsDynamic) {
 			shouldWrite = true
 			if curMob == domain.NPCMobilityCompanion && charID != "" {
 				targetStatus = domain.EntityStatusTraveling
@@ -1439,18 +1471,26 @@ func (d *SceneDirector) persistNPCTimelineTransitions(
 			continue
 		}
 
+		payloadMap := map[string]any{
+			"location_id":            locID,
+			"location":               npcLoc,
+			"presence_status":        curMob,
+			"companion_character_id": compCharID,
+		}
+		for k, v := range extraPayload {
+			payloadMap[k] = v
+		}
+		if targetStatus == domain.EntityStatusAbsent {
+			payloadMap["presence_status"] = domain.EntityStatusAbsent
+		}
+
 		res, err := d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
-			WorldID:            worldID,
-			EntityType:         domain.EntityTypeNPC,
-			EntityID:           npc.ID,
-			TargetStatus:       targetStatus,
-			PrerequisiteStatus: domain.EntityStatusAlive,
-			StatePayload: map[string]any{
-				"location_id":            locID,
-				"location":               npcLoc,
-				"presence_status":        curMob,
-				"companion_character_id": compCharID,
-			},
+			WorldID:                worldID,
+			EntityType:             domain.EntityTypeNPC,
+			EntityID:               npc.ID,
+			TargetStatus:           targetStatus,
+			PrerequisiteStatus:     domain.EntityStatusAlive,
+			StatePayload:           payloadMap,
 			SummaryEN:              fmt.Sprintf("%s is %s at %s.", npc.DisplayCanonicalName(), targetStatus, npcLoc),
 			SummaryOriginal:        fmt.Sprintf("%s於%s呈現「%s」狀態。", npc.Name, npcLoc, curMob),
 			SourceLocale:           "zh-TW",

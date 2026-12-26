@@ -132,7 +132,7 @@ func statusesCompatible(actual, required string) bool {
 		return true
 	}
 	if (a == domain.EntityStatusAlive || a == domain.EntityStatusGoalUpdated || a == domain.EntityStatusIntact ||
-		a == domain.EntityStatusPresent || a == domain.EntityStatusTraveling) && r == domain.EntityStatusAlive {
+		a == domain.EntityStatusPresent || a == domain.EntityStatusTraveling || a == domain.EntityStatusAbsent) && r == domain.EntityStatusAlive {
 		return true
 	}
 	return false
