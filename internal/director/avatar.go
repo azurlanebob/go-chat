@@ -239,25 +239,39 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 
 	genderCue := ""
 	if !isCreature && !isNonHumanoid {
-		lowerCombined := strings.ToLower(combined)
-		switch {
-		case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "少女") || strings.Contains(combined, "老闆娘") || strings.Contains(lowerCombined, "female") || strings.Contains(lowerCombined, "woman"):
-			genderCue = "female"
-		case strings.Contains(combined, "男") || strings.Contains(combined, "少年") || strings.Contains(combined, "漢") || strings.Contains(combined, "老者") || strings.Contains(lowerCombined, "male") || strings.Contains(lowerCombined, "man"):
-			genderCue = "male"
+		if g := NormalizeBinaryGender(npc.Gender); g != "" {
+			genderCue = g
+		} else if lowerG := strings.ToLower(strings.TrimSpace(npc.Gender)); lowerG == "androgynous" || strings.TrimSpace(npc.Gender) == "中性" || strings.TrimSpace(npc.Gender) == "非二元" {
+			genderCue = "androgynous"
+		}
+		if genderCue == "" {
+			lowerCombined := strings.ToLower(combined)
+			switch {
+			case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "少女") || strings.Contains(combined, "老闆娘") || femaleGenderWordRE.MatchString(lowerCombined):
+				genderCue = "female"
+			case strings.Contains(combined, "男") || strings.Contains(combined, "少年") || strings.Contains(combined, "漢") || strings.Contains(combined, "老者") || maleGenderWordRE.MatchString(lowerCombined):
+				genderCue = "male"
+			default:
+				if inferred := InferGenderFromText(combined); inferred != "" {
+					genderCue = NormalizeBinaryGender(inferred)
+				}
+			}
 		}
 	}
 
 	if seed := strings.TrimSpace(npc.AppearanceSeedPrompt); seed != "" {
 		if !isCreature && !isNonHumanoid && genderCue != "" {
 			lowerSeed := strings.ToLower(seed)
-			hasFemaleWord := strings.Contains(lowerSeed, "female") || strings.Contains(lowerSeed, "woman") || strings.Contains(lowerSeed, "girl") || strings.Contains(lowerSeed, "lady")
-			hasMaleWord := regexp.MustCompile(`\b(?:male|man|boy|gentleman)\b`).MatchString(lowerSeed)
+			hasFemaleWord := femaleGenderWordRE.MatchString(lowerSeed)
+			hasMaleWord := maleGenderWordRE.MatchString(lowerSeed)
 			if genderCue == "female" && !hasFemaleWord {
 				return "female " + raceDesc + " woman, " + seed
 			}
 			if genderCue == "male" && !hasMaleWord {
 				return "male " + raceDesc + " man, " + seed
+			}
+			if genderCue == "androgynous" && !hasFemaleWord && !hasMaleWord && !strings.Contains(lowerSeed, "androgynous") {
+				return "androgynous " + raceDesc + ", " + seed
 			}
 		}
 		return seed
@@ -306,6 +320,11 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 
 	return prefix + " " + strings.Join(traits, ", ")
 }
+
+var (
+	femaleGenderWordRE = regexp.MustCompile(`\b(?:female|woman|girl|lady)\b`)
+	maleGenderWordRE   = regexp.MustCompile(`\b(?:male|man|boy|gentleman)\b`)
+)
 
 var forbiddenGearWordsRE = regexp.MustCompile(`(?i)\b(?:camera\s+equipment|photography\s+equipment|photographic\s+equipment|dslr|slr|cameras?|lenses|lens|tripods?)\b`)
 var forbiddenAgeWordsRE = regexp.MustCompile(`(?i)\b(?:\d{1,4}[\s-]*(?:years?[\s-]*old|yrs?[\s-]*old|yo)|age(?:d)?[\s:]+\d{1,4}|in\s+(?:his|her|their)\s+(?:early\s+|mid[\s-]+|late\s+)?(?:teens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties))\b`)

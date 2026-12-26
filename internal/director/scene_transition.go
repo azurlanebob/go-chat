@@ -1898,12 +1898,12 @@ func ResolveSpawnedNPCPhysicalAndCharm(
 	combinedText := strings.TrimSpace(spec.Name + " " + resolvedRace + " " + spec.AppearanceSummary + " " + spec.AppearanceSeedEN + " " + spec.InitialAttireEN + " " + spec.PersonaPrompt)
 	lowerText := strings.ToLower(combinedText)
 
+	rawGenderTrimmed := strings.ToLower(strings.TrimSpace(spec.Gender))
 	gender = NormalizeBinaryGender(spec.Gender)
-	if gender == "neutral" && !isCreature {
-		gender = InferGenderFromText(combinedText)
-	}
-	if strings.TrimSpace(spec.Gender) == "neutral" && gender == "neutral" {
+	if rawGenderTrimmed == "neutral" || rawGenderTrimmed == "中性" || rawGenderTrimmed == "非二元" || rawGenderTrimmed == "androgynous" {
 		gender = "neutral"
+	} else if gender == "" && !isCreature {
+		gender = NormalizeBinaryGender(InferGenderFromText(combinedText))
 	}
 
 	bodyType = strings.TrimSpace(spec.BodyType)
