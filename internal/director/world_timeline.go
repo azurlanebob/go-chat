@@ -496,44 +496,100 @@ func IsMajorVisualStatusChange(status string) bool {
 	}
 }
 
+// isNaturalWildernessLocation reports whether the location cue refers to natural wilderness/outdoor terrain
+// where injecting "architectural" prompts would erroneously generate buildings or colonnades.
+func isNaturalWildernessLocation(locCue string) bool {
+	lower := strings.ToLower(strings.TrimSpace(locCue))
+	if lower == "" {
+		return false
+	}
+	buildingWords := []string{"酒館", "鐵匠", "魔法塔", "塔", "神殿", "教堂", "城堡", "王宮", "屋", "房", "店", "鋪", "舖", "市場", "市集", "街", "城", "村", "鎮", "農場", "碼頭", "港", "tavern", "forge", "tower", "castle", "temple", "street", "market", "village", "town", "harbor", "house", "inn"}
+	for _, bw := range buildingWords {
+		if strings.Contains(lower, bw) {
+			return false
+		}
+	}
+	natureWords := []string{"森林", "密林", "樹林", "林", "草原", "草地", "荒野", "原野", "山", "山谷", "峽谷", "洞穴", "河", "溪", "湖", "海", "海岸", "沼澤", "沙漠", "雪原", "小路", "道路", "官道", "營地", "forest", "woods", "woodland", "meadow", "grassland", "mountain", "valley", "cave", "river", "lake", "coast", "swamp", "desert", "trail", "road", "camp"}
+	for _, nw := range natureWords {
+		if strings.Contains(lower, nw) {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildSceneStateVisualPromptWithWorld constructs a consistent landscape scene image prompt
 // anchored on location.VisualSeedPrompt and current entity status (intact vs ruins vs rebuilt).
 func BuildSceneStateVisualPromptWithWorld(loc *domain.Location, status string, scene domain.SceneSnapshot, wp *domain.WorldPack) string {
+	locName := strings.TrimSpace(scene.Location)
+	if loc != nil && strings.TrimSpace(loc.Name) != "" {
+		locName = strings.TrimSpace(loc.Name)
+	}
+	isWilderness := isNaturalWildernessLocation(locName)
+
 	var parts []string
+	seenPart := make(map[string]struct{})
+	appendUnique := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seenPart[key]; exists {
+			return
+		}
+		seenPart[key] = struct{}{}
+		parts = append(parts, trimmed)
+	}
+
 	if loc != nil && strings.TrimSpace(loc.VisualSeedPrompt) != "" {
-		parts = append(parts, strings.TrimSpace(loc.VisualSeedPrompt))
+		appendUnique(loc.VisualSeedPrompt)
 	} else {
-		cue := strings.Join([]string{scene.Location, scene.Weather, scene.TimeOfDay, scene.Atmosphere}, " ")
-		tags := LookupMedievalVisualTags(cue, wp)
-		if len(tags) > 0 {
-			parts = append(parts, "wide establishing landscape view, historical architecture and nature")
-			parts = append(parts, tags...)
+		locCue := locName
+		if loc != nil && strings.TrimSpace(loc.CanonicalName) != "" && !strings.EqualFold(loc.CanonicalName, locName) {
+			locCue = strings.TrimSpace(locCue + " " + loc.CanonicalName)
+		}
+		locTags := LookupMedievalVisualTags(locCue, wp)
+		if len(locTags) > 0 {
+			if isWilderness {
+				appendUnique("wide establishing nature landscape view, untouched wilderness scenery")
+			} else {
+				appendUnique("wide establishing landscape view, historical architecture and environment")
+			}
+			for _, t := range locTags {
+				appendUnique(t)
+			}
+		} else if isWilderness {
+			appendUnique("wide establishing medieval wilderness landscape, dense natural terrain, empty trail, untouched nature")
 		} else {
-			parts = append(parts, "wide establishing view of a historical medieval settlement, weathered stone and timber architecture")
+			appendUnique("wide establishing view of a historical medieval settlement, weathered stone and timber architecture")
 		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case domain.EntityStatusRuins:
-		parts = append(parts, "aftermath of a devastating fire, charred collapsed timber beams, blackened stone walls, lingering ash and faint smoke, ruined roofless structure")
+		appendUnique("aftermath of a devastating fire, charred collapsed timber beams, blackened stone walls, lingering ash and faint smoke, ruined roofless structure")
 	case domain.EntityStatusBurning:
-		parts = append(parts, "active roaring flames engulfing wooden eaves, glowing embers, thick dark smoke rising into the sky")
+		appendUnique("active roaring flames engulfing wooden eaves, glowing embers, thick dark smoke rising into the sky")
 	case domain.EntityStatusRebuilding:
-		parts = append(parts, "wooden scaffolding, fresh pale oak beams being raised atop scorched stone foundations, active medieval reconstruction")
+		appendUnique("wooden scaffolding, fresh pale oak beams being raised atop scorched stone foundations, active medieval reconstruction")
 	case domain.EntityStatusRebuilt:
-		parts = append(parts, "newly rebuilt medieval timber and stone architecture, fresh shingles, warm lantern light, restored proud facade")
+		appendUnique("newly rebuilt medieval timber and stone architecture, fresh shingles, warm lantern light, restored proud facade")
 	case domain.EntityStatusDestroyed:
-		parts = append(parts, "shattered masonry rubble, broken timber frames, abandoned ruins")
+		appendUnique("shattered masonry rubble, broken timber frames, abandoned ruins")
 	}
 
-	cue := strings.Join([]string{scene.Weather, scene.TimeOfDay}, " ")
-	for _, t := range LookupMedievalVisualTags(cue, wp) {
-		parts = append(parts, t)
+	weatherCue := strings.Join([]string{scene.Weather, scene.TimeOfDay}, " ")
+	for _, t := range LookupMedievalVisualTags(weatherCue, wp) {
+		appendUnique(t)
 	}
-	// Location visuals must use a dedicated architectural/landscape positive prompt with ZERO
-	// human/portrait words (diffusion models ignore "no" in positive prompts, so "no portrait / no face"
-	// actually triggers drawing a portrait!). Keep all anti-human terms strictly in NegativePrompt.
-	sceneBase := "raw candid 35mm architectural and landscape photograph, wide establishing shot, uninhabited scenery, empty medieval environment, natural ambient lighting, film grain, ultra detailed"
+	// Location visuals must use a dedicated landscape/architectural positive prompt with ZERO
+	// human/portrait words (and NO "candid", which strongly biases photo models toward street portraits).
+	// Keep all anti-human terms strictly in NegativePrompt.
+	sceneBase := "wide-angle 35mm architectural and landscape photograph, wide establishing shot, uninhabited scenery, empty medieval environment, natural ambient lighting, film grain, ultra detailed"
+	if isWilderness {
+		sceneBase = "wide-angle 35mm landscape photograph, wide establishing vista, uninhabited scenery, empty medieval wilderness environment, natural ambient lighting, film grain, ultra detailed"
+	}
 	combined := SanitizeVisualPositivePrompt(sceneBase + ", " + strings.Join(parts, ", "))
 	if len(combined) > 1800 {
 		combined = combined[:1800]
