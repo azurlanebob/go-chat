@@ -322,3 +322,115 @@ func TestAvatarFailedGenerationRefundsDailyQuota(t *testing.T) {
 		t.Fatalf("expected lazy backfill to retry after quota refund, got %d calls", gen.calls.Load())
 	}
 }
+
+func TestAppearanceSeedPromptPrioritizesStructuredNPCGender(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+
+	// Case 1: Name & AppearanceSummary lack gender words (e.g. "拉哈"), structured Gender="male" + existing seed without gender word
+	npcWithSeed := domain.NPC{
+		ID:                   "npc-raha-1",
+		Name:                 "拉哈",
+		Race:                 "人類",
+		Gender:               "male",
+		AppearanceSummary:    "體格精實，未穿上衣，背負長弓與長矛，眼神銳利。",
+		AppearanceSeedPrompt: "athletic build, shirtless, carrying a longbow and spear, sharp eyes",
+	}
+	seed1 := director.BuildDefaultAppearanceSeedPromptWithWorld(npcWithSeed, &wp)
+	if !strings.Contains(seed1, "male human man") {
+		t.Fatalf("expected structured Gender=male to inject 'male human man' into seed without gender words, got %q", seed1)
+	}
+
+	// Case 2: AppearanceSeedPrompt is empty, structured Gender="male", no gender keywords in text
+	npcNoSeed := domain.NPC{
+		ID:                "npc-raha-2",
+		Name:              "拉哈",
+		Race:              "人類",
+		Gender:            "男性",
+		AppearanceSummary: "體格精實，未穿上衣，眼神銳利。",
+	}
+	seed2 := director.BuildDefaultAppearanceSeedPromptWithWorld(npcNoSeed, &wp)
+	if !strings.Contains(seed2, "male human") {
+		t.Fatalf("expected structured Gender=男性 to produce 'male human' in seed prompt, got %q", seed2)
+	}
+
+	// Case 3: Structured Gender="female" overrides/anchors even when description has no gender word
+	npcFemale := domain.NPC{
+		ID:                   "npc-aria-1",
+		Name:                 "艾莉亞",
+		Race:                 "精靈",
+		Gender:               "female",
+		AppearanceSummary:    "披著深藍斗篷，背負長弓。",
+		AppearanceSeedPrompt: "wearing a dark blue cloak, carrying a longbow",
+	}
+	seed3 := director.BuildDefaultAppearanceSeedPromptWithWorld(npcFemale, &wp)
+	if !strings.Contains(seed3, "female") || !strings.Contains(seed3, "woman") || !strings.Contains(seed3, "elf") {
+		t.Fatalf("expected structured Gender=female to inject female/woman/elf into seed prompt, got %q", seed3)
+	}
+}
+
+func TestResolveSpawnedNPCPhysicalInfersGenderWhenEmptyAndCoopSpawnPopulatesGender(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+
+	// Empty spec.Gender should fall back to text inference (previously blocked by dead gender=="neutral" check)
+	g, _, _, _ := director.ResolveSpawnedNPCPhysicalAndCharm(director.SpawnedNPCSpec{
+		Name:              "年輕男劍士",
+		AppearanceSummary: "背負鐵劍的年輕男子",
+	}, "人類", domain.NPCEntityKindSentient, "劍士", 123, &wp)
+	if g != "male" {
+		t.Fatalf("expected inferred gender 'male' when spec.Gender is empty, got %q", g)
+	}
+
+	// Explicit neutral must be preserved
+	gn, _, _, _ := director.ResolveSpawnedNPCPhysicalAndCharm(director.SpawnedNPCSpec{
+		Name:              "神秘旅人",
+		Gender:            "neutral",
+		AppearanceSummary: "戴著面具的旅人",
+	}, "人類", domain.NPCEntityKindSentient, "旅人", 123, &wp)
+	if gn != "neutral" {
+		t.Fatalf("expected explicit neutral preserved, got %q", gn)
+	}
+
+	// Co-op segment NPC creation must populate Gender, BodyType, SizeTier, CharmProfile, and gender-anchored seed
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	rc := d.GetOrDefaultRoomForWorldAndCharacter("tavern-coop-gender", wp.ID, "char-1")
+	_, err := d.HandleUserMessageWithComposite(
+		context.Background(),
+		rc.RoomID,
+		"u1",
+		"無名旅人",
+		"char-1",
+		nil,
+		"",
+		"zh-TW",
+		nil,
+		[]domain.ComposerSegment{
+			{Kind: director.SegmentKindNPC, SpeakerName: "年輕男精靈", Content: "輕輕頷首致意。"},
+		},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("HandleUserMessageWithComposite failed: %v", err)
+	}
+	updatedRC := d.GetOrDefaultRoomForWorldAndCharacter(rc.RoomID, wp.ID, "char-1")
+	var found *domain.NPC
+	for i := range updatedRC.NPCs {
+		if updatedRC.NPCs[i].Name == "年輕男精靈" {
+			found = &updatedRC.NPCs[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected co-op spawned NPC 年輕男精靈 in room")
+	}
+	if found.Gender != "male" {
+		t.Fatalf("expected co-op spawned NPC Gender='male', got %q", found.Gender)
+	}
+	if found.SizeTier == "" || found.BodyType == "" || found.CharmProfile == nil {
+		t.Fatalf("expected co-op spawned NPC physical/charm fields populated, got %+v", found)
+	}
+	if !strings.Contains(found.AppearanceSeedPrompt, "male elf") {
+		t.Fatalf("expected co-op spawned NPC AppearanceSeedPrompt to contain 'male elf', got %q", found.AppearanceSeedPrompt)
+	}
+}

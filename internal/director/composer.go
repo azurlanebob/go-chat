@@ -383,12 +383,20 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 		innerMotivation = fallbackStr(strings.TrimSpace(spec.InnerMotivation), spec.LifeGoal)
 	}
 	starTs := rc.Scene.StarTimestamp
+	resolvedRace := fallbackStr(spec.Race, pack.DefaultRaceLabel())
+	resolvedEntityKind := fallbackStr(spec.EntityKind, domain.NPCEntityKindSentient)
+	resolvedGender, resolvedBodyType, resolvedSizeTier, charmProf := ResolveSpawnedNPCPhysicalAndCharm(
+		spec, resolvedRace, resolvedEntityKind, spec.RPGClass, seed, &pack,
+	)
 	npc := domain.NPC{
 		ID:                   npcID,
 		WorldID:              fallbackStr(rc.WorldID, pack.ID),
 		Name:                 speakerName,
-		Race:                 fallbackStr(spec.Race, pack.DefaultRaceLabel()),
-		EntityKind:           fallbackStr(spec.EntityKind, domain.NPCEntityKindSentient),
+		Race:                 resolvedRace,
+		Gender:               resolvedGender,
+		BodyType:             resolvedBodyType,
+		SizeTier:             resolvedSizeTier,
+		EntityKind:           resolvedEntityKind,
 		CanSpeak:             domain.BoolPtr(canSpeak),
 		RPGClass:             spec.RPGClass,
 		PersonaPrompt:        spec.PersonaPrompt,
@@ -411,6 +419,7 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 		Mood:                 "平靜",
 		DiscoveredStarTimestamp: starTs,
 		PersonalityProfile:   prof,
+		CharmProfile:         charmProf,
 	}
 	if starTs > 0 {
 		npc.ActiveUntilStarTimestamp = starTs + 18*60
