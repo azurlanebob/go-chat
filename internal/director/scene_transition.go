@@ -855,11 +855,14 @@ func ApplySceneTransitionToRoomWithWorld(
 		if delta.Location != "" && !isOutOfWorldTextWithWorld(delta.Location, wp) && !LocationsMatch(delta.Location, rc.Scene.Location) {
 			rc.Scene.Location = delta.Location
 			rc.Scene.LocationID = ""
+			rc.Scene.LocationSubtitle = ""
+			rc.Scene.LocationSubtitleTranslations = nil
 			rc.Scene.LocationTranslations = nil
 			rc.Scene.LocationVisualURL = ""
 			rc.Scene.LocationStatus = ""
 			rc.Scene.LocationStatusLabel = ""
 			rc.Scene.LocationSummary = ""
+			rc.Scene.MapIcon = ""
 			locationChanged = true
 			sceneChanged = true
 		}

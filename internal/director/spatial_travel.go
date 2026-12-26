@@ -127,14 +127,10 @@ func ParseTravelDistanceIntent(text string, wp *domain.WorldPack) TravelDistance
 		out.ExplicitMode = domain.TravelModeWalk
 	}
 
-	// Fuzzy large-region detection (e.g. "來到黑暗森林", "抵達黑霧沼澤", "進入蒼翠山脈")
-	for _, macro := range []string{"黑暗森林", "黑霧沼澤", "蒼翠山脈", "北境荒原", "枯骨荒漠", "dark forest", "shadow woods"} {
-		if strings.Contains(lower, macro) &&
-			!strings.Contains(lower, "外圍") && !strings.Contains(lower, "區") &&
-			!strings.Contains(lower, "sector") && !strings.Contains(lower, "outskirts") &&
-			!strings.Contains(lower, "湖") && !strings.Contains(lower, "遺跡") {
-			if strings.Contains(lower, "來到") || strings.Contains(lower, "抵達") || strings.Contains(lower, "進入") ||
-				strings.Contains(lower, "踏入") || strings.Contains(lower, "前往") || strings.Contains(lower, "arrived") || strings.Contains(lower, "entered") {
+	// Fuzzy large-region detection (e.g. "來到黑暗森林", "去了黑暗森林", "抵達黑霧沼澤", "進入蒼翠山脈")
+	if macro := detectFuzzyMacroRegion(lower); macro != "" {
+		for _, verb := range []string{"去了", "去", "走到", "來到", "抵達", "到達", "到", "進入", "踏入", "前往", "arrived", "entered", "went", "visited"} {
+			if strings.Contains(lower, verb) {
 				out.FuzzyMacroRegion = macro
 				break
 			}
@@ -464,6 +460,40 @@ func (d *SceneDirector) hasNamedDestinationHint(ctx context.Context, worldID, co
 		}
 	}
 	return ""
+}
+
+func detectFuzzyMacroRegion(lowerText string) string {
+	if strings.Contains(lowerText, "外圍") || strings.Contains(lowerText, "區") ||
+		strings.Contains(lowerText, "sector") || strings.Contains(lowerText, "outskirts") ||
+		strings.Contains(lowerText, "湖") || strings.Contains(lowerText, "遺跡") {
+		return ""
+	}
+	for _, macro := range []string{"黑暗森林", "黑霧沼澤", "蒼翠山脈", "北境荒原", "枯骨荒漠", "dark forest", "shadow woods"} {
+		if strings.Contains(lowerText, macro) {
+			return macro
+		}
+	}
+	return ""
+}
+
+// resolveDestinationLocationWithMacroCheck routes bare macro-region names (e.g. "黑暗森林")
+// to an outskirts sector (e.g. "黑暗森林・幽暗林緣" / "外圍 1 區") per §11.2, and otherwise resolves or creates the location.
+func (d *SceneDirector) resolveDestinationLocationWithMacroCheck(
+	ctx context.Context,
+	worldID, targetName, regionID string,
+	curX, curY, curZ, starTs int64,
+	wp *domain.WorldPack,
+) (*domain.Location, error) {
+	if d.timelineRepo == nil {
+		return nil, nil
+	}
+	cleanName := strings.TrimSpace(targetName)
+	if macro := detectFuzzyMacroRegion(strings.ToLower(cleanName)); macro != "" {
+		if loc, _ := d.resolveOrCreateMacroRegionOutskirts(ctx, worldID, macro, curX, curY, curZ, starTs, wp); loc != nil {
+			return loc, nil
+		}
+	}
+	return d.timelineRepo.ResolveOrCreateLocation(ctx, worldID, cleanName, regionID, starTs, wp)
 }
 
 func (d *SceneDirector) resolveOrCreateMacroRegionOutskirts(

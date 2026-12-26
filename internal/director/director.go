@@ -1130,13 +1130,15 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 				rc.Scene.PosZ = entryLoc.CenterZ
 			}
 		} else if d.timelineRepo != nil {
-			if destLoc, lErr := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, next.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+			if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, next.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+				rc.Scene.Location = destLoc.Name
 				rc.Scene.LocationID = destLoc.ID
 				rc.Scene.PosX = destLoc.CenterX
 				rc.Scene.PosY = destLoc.CenterY
 				rc.Scene.PosZ = destLoc.CenterZ
 				rc.Scene.LocationSubtitle = destLoc.Subtitle
 				rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
+				rc.Scene.LocationTranslations = destLoc.Translations
 				rc.Scene.MapIcon = destLoc.MapIcon
 			}
 		}
@@ -1494,13 +1496,15 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 					rc.Scene.PosZ = entryLoc.CenterZ
 				}
 			} else if d.timelineRepo != nil {
-				if destLoc, lErr := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+				if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+					rc.Scene.Location = destLoc.Name
 					rc.Scene.LocationID = destLoc.ID
 					rc.Scene.PosX = destLoc.CenterX
 					rc.Scene.PosY = destLoc.CenterY
 					rc.Scene.PosZ = destLoc.CenterZ
 					rc.Scene.LocationSubtitle = destLoc.Subtitle
 					rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
+					rc.Scene.LocationTranslations = destLoc.Translations
 					rc.Scene.MapIcon = destLoc.MapIcon
 				}
 			}
@@ -1690,6 +1694,12 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
 		if !spatialTravel.Moved && (hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput)) {
 			sceneChanged, npcChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
+			if sceneChanged && d.timelineRepo != nil && rc.Scene.Location != "" && rc.Scene.LocationID == "" {
+				if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+					d.applySpatialLocationToScene(ctx, &rc, speaker, destLoc, destLoc.CenterX, destLoc.CenterY, destLoc.CenterZ, rc.Scene.LastHeading, rc.Scene.TravelMode, wp)
+				}
+				d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+			}
 		}
 	}
 	if spatialTravel.Moved {

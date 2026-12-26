@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
@@ -15,7 +16,8 @@ import (
 
 // TiDBMessageRepository queries TiDB (MySQL-compatible) using indexed cursor pagination.
 type TiDBMessageRepository struct {
-	db *sql.DB
+	db                *sql.DB
+	locationResolveMu sync.Mutex
 }
 
 func NewTiDBMessageRepository(dsn string) (*TiDBMessageRepository, error) {
