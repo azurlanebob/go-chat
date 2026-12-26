@@ -978,6 +978,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		       COALESCE(n.expected_death_star_timestamp, 0), COALESCE(n.death_star_timestamp, 0),
 		       COALESCE(n.rpg_class, ''),
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
+		       COALESCE(n.outward_demeanor, ''), COALESCE(n.inner_motivation, ''),
 		       COALESCE(n.life_goal, ''), COALESCE(n.short_term_goal, ''), n.personality_profile,
 		       COALESCE(n.surface_persona, ''), n.anomalies,
 		       COALESCE(n.mobility, 'anchored'), n.active_time_slots, COALESCE(n.active_until_star_timestamp, 0),
@@ -1026,6 +1027,8 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.AvatarURL,
 			&npc.PersonaPrompt,
 			&npc.SpeakingStyle,
+			&npc.OutwardDemeanor,
+			&npc.InnerMotivation,
 			&npc.LifeGoal,
 			&npc.ShortTermGoal,
 			&profileRaw,
@@ -1188,11 +1191,11 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
 			id, world_id, canonical_name, name, translations, race, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
-			rpg_class, persona_prompt, speaking_style, life_goal, short_term_goal,
+			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, short_term_goal,
 			personality_profile, surface_persona, anomalies, mobility, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			canonical_name = COALESCE(NULLIF(VALUES(canonical_name), ''), canonical_name),
@@ -1209,6 +1212,8 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			rpg_class = VALUES(rpg_class),
 			persona_prompt = VALUES(persona_prompt),
 			speaking_style = VALUES(speaking_style),
+			outward_demeanor = COALESCE(NULLIF(VALUES(outward_demeanor), ''), outward_demeanor),
+			inner_motivation = COALESCE(NULLIF(VALUES(inner_motivation), ''), inner_motivation),
 			life_goal = VALUES(life_goal),
 			short_term_goal = COALESCE(NULLIF(VALUES(short_term_goal), ''), short_term_goal),
 			personality_profile = VALUES(personality_profile),
@@ -1223,7 +1228,7 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
 	`, npc.ID, worldID, nullableStr(npc.CanonicalName), npc.Name, nullableBytes(translationsBytes), race, entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
-		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
+		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
 		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)

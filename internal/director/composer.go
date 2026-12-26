@@ -360,13 +360,17 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 	isCreature := spec.EntityKind == domain.NPCEntityKindCreature
 	canSpeak := !isCreature
 	var (
-		prof          *domain.NPCPersonalityProfile
-		anomalies     []domain.NPCAnomaly
-		surface       string
-		speakingStyle string
+		prof            *domain.NPCPersonalityProfile
+		anomalies       []domain.NPCAnomaly
+		surface         string
+		speakingStyle   string
+		outwardDemeanor string
+		innerMotivation string
 	)
 	if isCreature {
-		speakingStyle = "非智慧生物，僅以肢體動作與自然鳴叫回應"
+		speakingStyle = ""
+		outwardDemeanor = fallbackStr(spec.OutwardDemeanor, "豎耳嗅聞、以肢體姿態與低鳴吠聲反應")
+		innerMotivation = fallbackStr(spec.InnerMotivation, "guarded around unfamiliar scents; seeks safety or food")
 		prof = &domain.NPCPersonalityProfile{
 			Courage: 45, Suspicion: 50, Proactivity: 55, Altruism: 50, Extroversion: 40, Directness: 90,
 			SuspicionLevel: 50, Warmth: 45, Curiosity: 60,
@@ -375,6 +379,8 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 		prof, anomalies = RollNPCPersonality(&pack, spec.RPGClass+" "+speakerName, seed)
 		surface = prof.SurfacePersona
 		speakingStyle = fallbackStr(spec.SpeakingStyle, "自然符合角色性格")
+		outwardDemeanor = strings.TrimSpace(spec.OutwardDemeanor)
+		innerMotivation = fallbackStr(strings.TrimSpace(spec.InnerMotivation), spec.LifeGoal)
 	}
 	starTs := rc.Scene.StarTimestamp
 	npc := domain.NPC{
@@ -387,6 +393,8 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 		RPGClass:             spec.RPGClass,
 		PersonaPrompt:        spec.PersonaPrompt,
 		SpeakingStyle:        speakingStyle,
+		OutwardDemeanor:      outwardDemeanor,
+		InnerMotivation:      innerMotivation,
 		LifeGoal:             spec.LifeGoal,
 		SurfacePersona:       surface,
 		Anomalies:            anomalies,

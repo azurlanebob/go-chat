@@ -330,6 +330,8 @@ type NPC struct {
 	Avatars                 []NPCAvatar            `json:"avatars,omitempty"`
 	PersonaPrompt           string                 `json:"persona_prompt,omitempty"`
 	SpeakingStyle           string                 `json:"speaking_style,omitempty"`
+	OutwardDemeanor         string                 `json:"outward_demeanor,omitempty"`
+	InnerMotivation         string                 `json:"inner_motivation,omitempty"`
 	LifeGoal                string                 `json:"life_goal,omitempty"`
 	ShortTermGoal           string                 `json:"short_term_goal,omitempty"`
 	SurfacePersona          string                 `json:"surface_persona,omitempty"`
@@ -398,6 +400,8 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.RPGClass = ""
 	out.PersonaPrompt = ""
 	out.SpeakingStyle = ""
+	out.OutwardDemeanor = ""
+	out.InnerMotivation = ""
 	out.LifeGoal = ""
 	out.ShortTermGoal = ""
 	out.SurfacePersona = ""

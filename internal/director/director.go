@@ -1556,7 +1556,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		fastPlan *ChoreographyPlan
 		decision *DecisionResult
 	)
-	if ShouldAutoSilenceComposite(rc, parsedComposite, wp) && !includeNarrator && !hasTransitionClue {
+	if parsedComposite.ForceSilent || (ShouldAutoSilenceComposite(rc, parsedComposite, wp) && !includeNarrator && !hasTransitionClue) {
 		fastPlan = buildNoReplyChoreographyPlan(rc)
 	} else if fp, ok := tryRuleFastPath(rc, effectiveStoryContent, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok && len(parsedComposite.GMDirectives) == 0 {
 		fastPlan = fp
@@ -1801,12 +1801,32 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			msgSenderType = domain.SenderNPC
 			msgEntryType = domain.EntryTypeDialogue
 			msgBeatType = domain.BeatDialogue
-			if isWrappedActionLine(segOrig) {
-				msgEntryType = domain.EntryTypeAction
-				msgBeatType = domain.BeatActionOnly
-			}
 			msgSenderID = fallbackStr(seg.SpeakerID, "npc-coop-"+strings.ToLower(domain.NewULID()))
 			msgSenderName = fallbackStr(seg.SpeakerName, "旅人")
+			var isCoopCreature bool
+			for _, candidate := range rc.NPCs {
+				if candidate.ID == msgSenderID && !candidate.CanSpeakDialogue() {
+					isCoopCreature = true
+					break
+				}
+			}
+			if isCoopCreature || isWrappedActionLine(segOrig) {
+				msgEntryType = domain.EntryTypeAction
+				msgBeatType = domain.BeatActionOnly
+				if isCoopCreature {
+					strippedOrig := strings.TrimSpace(strings.Trim(strings.Trim(segOrig, "*"), "「」\"'“”"))
+					if strippedOrig != "" {
+						segOrig = "*" + strippedOrig + "*"
+						if srcLocale != domain.DefaultLocale {
+							segOrigPtr = domain.StrPtr(segOrig)
+						}
+					}
+					strippedCanon := strings.TrimSpace(strings.Trim(strings.Trim(segCanon, "*"), "「」\"'“”"))
+					if strippedCanon != "" {
+						segCanon = "*" + strippedCanon + "*"
+					}
+				}
+			}
 			msgAvatarURL = d.resolveNPCAvatarAt(ctx, msgSenderID, sceneCopy.StarTimestamp)
 			coopCoWritten = append(coopCoWritten, msgSenderName)
 		default:
@@ -1907,7 +1927,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	var extraNotes []string
 	if len(coopCoWritten) > 0 {
 		extraNotes = append(extraNotes, fmt.Sprintf(
-			"Player co-wrote lines/actions in this turn for: %s. Treat those as established scene events and do NOT repeat or contradict them.",
+			"Player co-wrote established lines/actions in this turn for: %s. Treat those as already-performed scene events and do NOT repeat, contradict, or add redundant inner thoughts for them.",
 			strings.Join(coopCoWritten, ", "),
 		))
 	}
@@ -2733,7 +2753,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 	}
 
 	cal := calendarForSceneWithWorld(rc.Scene, wp)
-	useSceneBeatsJSON := d.completer != nil && (asymmetric || npcBeatCount >= 2 || hasChoreoBeatType)
+	useSceneBeatsJSON := d.completer != nil && (asymmetric || npcBeatCount >= 1 || hasChoreoBeatType)
 
 	var generated []domain.Message
 	if useSceneBeatsJSON {
@@ -2775,16 +2795,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 				npcByID[n.ID] = n
 			}
 			for _, bo := range beatsOut {
-				if bo.SpeakerID != "narrator" {
-					if sn, ok := npcByID[bo.SpeakerID]; ok && !sn.CanSpeakDialogue() {
-						bo.BeatType = BeatTypeActionOnly
-						bo.Dialogue = nil
-						bo.InternalThought = ""
-					} else {
-						d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, bo.InternalThought, bo.AffinityDelta, bo.ImpressionTags, "", rc.Scene.StarTimestamp)
-					}
-				}
-				// Apply leakage sanitizer for uninformed NPCs
+				// Apply leakage sanitizer for uninformed NPCs BEFORE formatting/storing outward expression
 				if bo.SpeakerID != "narrator" {
 					facts := npcFacts[bo.SpeakerID]
 					if bo.Action != "" {
@@ -2795,11 +2806,24 @@ func (d *SceneDirector) runRoundWithChoreography(
 						bo.Dialogue = &cleaned
 					}
 				}
+				if bo.SpeakerID != "narrator" {
+					if sn, ok := npcByID[bo.SpeakerID]; ok && !sn.CanSpeakDialogue() {
+						bo.BeatType = BeatTypeActionOnly
+						bo.Dialogue = nil
+						if cleanedAct := sanitizeCreatureAction(bo.Action, sn.DisplayCanonicalName()); cleanedAct != "" {
+							bo.Action = cleanedAct
+						}
+					}
+				}
 				bp := beatByID[bo.SpeakerID]
 				if bo.BeatType == BeatTypeNarrator {
 					bp = BeatPlan{BeatType: BeatTypeNarrator, SpeakerID: "narrator", SpeakerName: "場景旁白"}
 				}
 				canonicalText := formatBeatCanonicalContent(bo)
+				if bo.SpeakerID != "narrator" {
+					thoughtEntry := formatDualTrackThoughtEntry(canonicalText, bo.InternalThought)
+					d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, thoughtEntry, bo.AffinityDelta, bo.ImpressionTags, bo.AcquaintanceStatus, rc.Scene.StarTimestamp)
+				}
 				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, canonicalText, speaker, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 				if pErr != nil {
 					return generated, pErr
