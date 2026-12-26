@@ -619,7 +619,7 @@ func TestBOB27_TransientNPCRotationAndTimelineIsolation(t *testing.T) {
 		},
 	}
 
-	// Character A at Day 3 Morning (06:00, 清晨) -> transient tavern drinker rotates out; innkeeper & knight stay!
+	// BOB-47: Character A staying in the same scene on Day 3 Morning does NOT silently evaporate transient NPC by timer alone.
 	rcA := domain.RoomContext{
 		RoomID: "tavern-1",
 		Scene: domain.SceneSnapshot{
@@ -632,8 +632,16 @@ func TestBOB27_TransientNPCRotationAndTimelineIsolation(t *testing.T) {
 	}
 	director.ApplyNPCScheduleAndLocationFilter(&rcA, day3Morning.ToTimestamp(), "清晨", nil, &wp)
 	activeA := rcA.ActiveNPCs()
-	if len(activeA) != 2 {
-		t.Fatalf("expected 2 active NPCs (innkeeper + companion) on Day 3 morning, got %d: %+v", len(activeA), activeA)
+	if len(activeA) != 3 {
+		t.Fatalf("expected all 3 NPCs to remain present while staying in same scene (no timer evaporation), got %d: %+v", len(activeA), activeA)
+	}
+	// Contextual routine departure triggers cleanly when time_of_day shifts outside transient's active_time_slots
+	departed := director.ApplyContextualRoutineDepartures(&rcA, day3Morning.ToTimestamp(), nil, nil)
+	if len(departed) != 1 || departed[0].ID != "npc-dyn-dwarf" {
+		t.Fatalf("expected contextual routine departure for npc-dyn-dwarf at 清晨, got %+v", departed)
+	}
+	if len(rcA.ActiveNPCs()) != 2 {
+		t.Fatalf("expected 2 active NPCs (innkeeper + companion) after contextual routine departure, got %d", len(rcA.ActiveNPCs()))
 	}
 
 	// Character B still at Day 1 Evening (18:30, 黃昏) -> transient tavern drinker remains present!

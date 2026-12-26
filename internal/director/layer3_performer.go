@@ -543,6 +543,9 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			sb.WriteString("- " + note + "\n")
 		}
 	}
+	if notPresent := CollectNotPresentMentionedNPCs(rc, history, npcMems); len(notPresent) > 0 {
+		sb.WriteString(FormatNotPresentConstraintBlock(rc.Scene.Location, notPresent))
+	}
 
 	if speaker != nil {
 		sb.WriteString("\n[Player Public Appearance ONLY — hidden name, age, class, and secrets MUST NOT be guessed or leaked]\n")

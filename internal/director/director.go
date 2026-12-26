@@ -966,6 +966,54 @@ func (d *SceneDirector) ResolveCharacterStarTimestamp(ctx context.Context, chara
 	return 0
 }
 
+// ProjectSidebarNPCs builds the 3-tier sidebar NPC projection (Focus, Nearby, Recently Departed)
+// and sanitizes/truncates avatar timelines to effective_star_timestamp <= asOfStarTimestamp.
+func (d *SceneDirector) ProjectSidebarNPCs(ctx context.Context, rc domain.RoomContext, asOfStarTimestamp int64) []domain.NPC {
+	history := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, rc.CharacterID, asOfStarTimestamp, 15)
+	projected := ProjectSidebarNPCList(rc, history, domain.DefaultFocusNPCsCap)
+	return d.ProjectRoomNPCsForViewer(ctx, projected, asOfStarTimestamp)
+}
+
+// EngageNPC promotes an in-scene Nearby NPC to Focus immediately when selected from the
+// collapsed sidebar section or @-mention, persisting state and broadcasting scene.updated.
+func (d *SceneDirector) EngageNPC(ctx context.Context, roomID, npcID, characterID string) bool {
+	cleanID := strings.TrimSpace(npcID)
+	if cleanID == "" {
+		return false
+	}
+	rc := d.GetOrDefaultRoomForWorldAndCharacter(roomID, "", characterID)
+	rc.CharacterID = strings.TrimSpace(characterID)
+	found := false
+	for i := range rc.NPCs {
+		if rc.NPCs[i].ID == cleanID && rc.NPCs[i].IsPresentInScene() {
+			rc.NPCs[i].IsEngaged = true
+			rc.NPCs[i].NeglectRounds = 0
+			rc.NPCs[i].EngagedOrder = nextNPCEngagedOrder()
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	stateKey := roomSessionKey(roomID, rc.CharacterID)
+	d.mu.Lock()
+	d.rooms[stateKey] = rc.Clone()
+	d.mu.Unlock()
+	d.persistRoomContext(ctx, rc.Clone(), nil)
+	sceneCopy := rc.Scene
+	_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+		Type:            "scene.updated",
+		RoomID:          roomID,
+		CharacterID:     rc.CharacterID,
+		Scene:           &sceneCopy,
+		NPCs:            d.ProjectSidebarNPCs(ctx, rc, sceneCopy.StarTimestamp),
+		LocationHistory: append([]string(nil), rc.LocationHistory...),
+		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+	})
+	return true
+}
+
 // ProjectRoomNPCsForViewer strips internal hidden fields and strictly truncates each NPC's
 // avatar timeline to effective_star_timestamp <= asOfStarTimestamp (causality isolation).
 func (d *SceneDirector) ProjectRoomNPCsForViewer(ctx context.Context, npcs []domain.NPC, asOfStarTimestamp int64) []domain.NPC {
@@ -1043,7 +1091,7 @@ func (d *SceneDirector) SyncCharacterTimeline(ctx context.Context, roomID, chara
 		RoomID:          roomID,
 		CharacterID:     characterID,
 		Scene:           &sceneCopy,
-		NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), sceneCopy.StarTimestamp),
+		NPCs:            d.ProjectSidebarNPCs(ctx, rc, sceneCopy.StarTimestamp),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
@@ -1101,6 +1149,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 	originRC := rc.Clone()
 	prevLoc := rc.Scene.Location
+	prevTimeOfDay := rc.Scene.TimeOfDay
 	prevLocationID := rc.Scene.LocationID
 	prevStarTs := rc.Scene.StarTimestamp
 	if next.TravelMode != "" {
@@ -1226,6 +1275,16 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, characterID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.LastHeading, rc.Scene.TravelMode)
 	}
 	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
+	if rc.Scene.TimeOfDay != "" && prevTimeOfDay != "" && rc.Scene.TimeOfDay != prevTimeOfDay {
+		rels := d.loadNPCRelationshipsMap(ctx, wp.ID, rc.NPCs, speaker)
+		if routineDep := ApplyContextualRoutineDepartures(&rc, rc.Scene.StarTimestamp, rels, nil); len(routineDep) > 0 {
+			var depNames []string
+			for _, dn := range routineDep {
+				depNames = append(depNames, dn.DisplayCanonicalName())
+			}
+			roundReason = fallbackStr(roundReason, "時辰變化") + "（" + strings.Join(depNames, "、") + "離去）"
+		}
+	}
 	d.persistNPCTimelineTransitions(ctx, &rc, prevNPCs, nil, speaker, wp, "")
 	d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
 	d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
@@ -1238,7 +1297,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		RoomID:          roomID,
 		CharacterID:     characterID,
 		Scene:           &sceneCopy,
-		NPCs:            rc.ActiveNPCs(),
+		NPCs:            d.ProjectSidebarNPCs(ctx, rc, sceneCopy.StarTimestamp),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	})
@@ -1473,6 +1532,21 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	triggerReason := "玩家發言"
 	timeUpdated := false
 
+	prevTurnTimeOfDay := rc.Scene.TimeOfDay
+	prevNPCsBeforeMove := append([]domain.NPC(nil), rc.NPCs...)
+	companionPreUpgraded := false
+	preDepartureNotes := make([]string, 0)
+	if (stagedScene != nil && stagedScene.Location != "" && !LocationsMatch(rc.Scene.Location, stagedScene.Location)) ||
+		hasSpatialMoveIntentHint(effectiveStoryContent, canonicalContent, wp) {
+		var depNotes []string
+		var upgraded bool
+		upgraded, depNotes = d.applyCompanionAndDepartureCuesBeforeMove(&rc, effectiveStoryContent, canonicalContent, wp)
+		if upgraded {
+			companionPreUpgraded = true
+		}
+		preDepartureNotes = append(preDepartureNotes, depNotes...)
+	}
+
 	// Apply explicit player-staged scene changes (weather, time jump, time of day, location)
 	// atomically alongside this user message so everything is persisted and narrated in one turn.
 	if stagedScene != nil {
@@ -1619,7 +1693,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 				RoomID:          roomID,
 				CharacterID:     characterID,
 				Scene:           &stagedCopy,
-				NPCs:            rc.ActiveNPCs(),
+				NPCs:            d.ProjectSidebarNPCs(ctx, rc, stagedCopy.StarTimestamp),
 				LocationHistory: append([]string(nil), rc.LocationHistory...),
 				TransitionReason: triggerReason,
 				CreatedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -1666,6 +1740,11 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
+	// Promote any @-mentioned or directly addressed Nearby NPC into Focus before Layer 2 runs
+	promotedNearby := PromoteAddressedNearbyNPCs(&rc, effectiveStoryContent, canonicalContent, wp)
+	recentHistory := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, characterID, rc.Scene.StarTimestamp, 15)
+	focusForLayer2 := FocusNPCsFromRoster(rc, recentHistory, nil, domain.DefaultFocusNPCsCap)
+
 	// Layer 2 pre-filter: zero-cost rule fast-path -> Gemini Decision 2 -> transition/spawn extraction if needed
 	hasPassive := false
 	for _, npc := range rc.NPCs {
@@ -1689,14 +1768,17 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	} else if fp, ok := tryRuleFastPath(rc, effectiveStoryContent, canonicalContent, includeNarrator, nil, hasTransitionClue, wp); ok && len(parsedComposite.GMDirectives) == 0 {
 		fastPlan = fp
 	} else if dc := d.getDecisionClassifier(); dc != nil {
-		recentHistory := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, characterID, rc.Scene.StarTimestamp, 6)
+		histForDec := recentHistory
+		if len(histForDec) > 6 {
+			histForDec = histForDec[len(histForDec)-6:]
+		}
 		dCtx, dCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := dc.ClassifyRound(dCtx, DecisionRequest{
 			Room:             rc,
 			UserContent:      effectiveStoryContent,
 			CanonicalContent: canonicalContent,
-			History:          recentHistory,
-			PresentNPCs:      rc.ActiveNPCs(),
+			History:          histForDec,
+			PresentNPCs:      focusForLayer2,
 			WorldPack:        wp,
 		})
 		dCancel()
@@ -1710,7 +1792,10 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	}
 
 	beforeEngaged := engagedNPCIDSet(rc)
-	prevNPCsSnapshot := append([]domain.NPC(nil), rc.NPCs...)
+	prevNPCsSnapshot := prevNPCsBeforeMove
+	if !companionPreUpgraded && len(preDepartureNotes) == 0 {
+		prevNPCsSnapshot = append([]domain.NPC(nil), rc.NPCs...)
+	}
 	prevWeather := rc.Scene.Weather
 	var (
 		sceneChanged    bool
@@ -1719,10 +1804,16 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		newlySpawned    []domain.NPC
 		respondingNames []string
 	)
+	if promotedNearby || companionPreUpgraded || len(preDepartureNotes) > 0 {
+		npcChanged = true
+	}
 	if fastPlan == nil {
 		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
 		if !spatialTravel.Moved && (hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput)) {
-			sceneChanged, npcChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
+			var evalSceneChanged, evalNPCChanged bool
+			evalSceneChanged, evalNPCChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
+			sceneChanged = sceneChanged || evalSceneChanged
+			npcChanged = npcChanged || evalNPCChanged
 			if sceneChanged && d.timelineRepo != nil && rc.Scene.Location != "" && rc.Scene.LocationID == "" {
 				if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
 					d.applySpatialLocationToScene(ctx, &rc, speaker, destLoc, destLoc.CenterX, destLoc.CenterY, destLoc.CenterZ, rc.Scene.LastHeading, rc.Scene.TravelMode, wp)
@@ -1743,22 +1834,11 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			RoomID:           roomID,
 			CharacterID:      characterID,
 			Scene:            &movedCopy,
-			NPCs:             rc.ActiveNPCs(),
+			NPCs:             d.ProjectSidebarNPCs(ctx, rc, movedCopy.StarTimestamp),
 			LocationHistory:  append([]string(nil), rc.LocationHistory...),
 			TransitionReason: triggerReason,
 			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 		})
-	}
-	if sceneChanged || npcChanged || len(newlySpawned) > 0 {
-		if len(newlySpawned) > 0 {
-			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
-		}
-		if blocked, notes := d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, newlySpawned, speaker, wp, ""); blocked && len(notes) > 0 {
-			includeNarrator = true
-			if transReason == "" {
-				transReason = notes[0]
-			}
-		}
 	}
 	if sceneChanged || len(newlySpawned) > 0 {
 		includeNarrator = true
@@ -1812,6 +1892,75 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
+	// Contextual routine departure when TimeOfDay shifts, and 5-round neglect departure (excluding pure narrator turns)
+	relsMap := d.loadNPCRelationshipsMap(ctx, wp.ID, rc.NPCs, speaker)
+	interactedIDs := collectTurnInteractedNPCIDs(rc, newlyEngaged, newlySpawned, respondingNames, parsedComposite.StorySegments, effectiveStoryContent, canonicalContent, wp)
+	var departureFactNotes []string
+	departureFactNotes = append(departureFactNotes, preDepartureNotes...)
+	if rc.Scene.TimeOfDay != "" && prevTurnTimeOfDay != "" && rc.Scene.TimeOfDay != prevTurnTimeOfDay {
+		if routineDep := ApplyContextualRoutineDepartures(&rc, rc.Scene.StarTimestamp, relsMap, interactedIDs); len(routineDep) > 0 {
+			npcChanged = true
+			includeNarrator = true
+			for _, dn := range routineDep {
+				departureFactNotes = append(departureFactNotes, fmt.Sprintf(
+					"Contextual Departure (MUST narrate naturally in 1 brief sentence, zero system jargon): As %s settles over %s, %s finishes up and departs from the scene.",
+					rc.Scene.TimeOfDay, fallbackStr(rc.Scene.Location, "this place"), dn.DisplayCanonicalName(),
+				))
+			}
+		}
+	}
+	isPureNarratorTurn := isPureNarratorCompositeTurn(parsedComposite, fastPlan, decision)
+	if neglectDep := EvaluateTransientNeglectDepartures(&rc, isPureNarratorTurn, interactedIDs, relsMap, rc.Scene.StarTimestamp); len(neglectDep) > 0 {
+		npcChanged = true
+		includeNarrator = true
+		if fastPlan != nil && fastPlan.RoundMode == RoundModeNoReply {
+			fastPlan = nil
+		}
+		if decision != nil && decision.RoundMode == RoundModeNoReply {
+			decision.RoundMode = RoundModeNarratorOnly
+			decision.IncludeNarrator = true
+		}
+		for _, dn := range neglectDep {
+			departureFactNotes = append(departureFactNotes, fmt.Sprintf(
+				"Contextual Departure (MUST narrate naturally in 1 brief sentence, zero system jargon): Left unnoticed for several exchanges, %s loses interest and quietly leaves %s.",
+				dn.DisplayCanonicalName(), fallbackStr(rc.Scene.Location, "this place"),
+			))
+		}
+	}
+	if explicitDepNotes := collectExplicitDepartureFactNotes(prevNPCsSnapshot, rc); len(explicitDepNotes) > 0 {
+		includeNarrator = true
+		if fastPlan != nil && fastPlan.RoundMode == RoundModeNoReply {
+			fastPlan = nil
+		}
+		if decision != nil && decision.RoundMode == RoundModeNoReply {
+			decision.RoundMode = RoundModeNarratorOnly
+			decision.IncludeNarrator = true
+		}
+		departureFactNotes = append(departureFactNotes, explicitDepNotes...)
+	}
+
+	if sceneChanged || npcChanged || len(newlySpawned) > 0 {
+		if len(newlySpawned) > 0 {
+			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
+		}
+		if blocked, notes := d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, newlySpawned, speaker, wp, ""); blocked && len(notes) > 0 {
+			includeNarrator = true
+			if transReason == "" {
+				transReason = notes[0]
+			}
+		}
+	}
+	// Persist updated NeglectRounds / EngagedOrder in session cache even on turns without sceneChanged
+	if !isPureNarratorTurn && len(rc.NPCs) > 0 {
+		sessKey := roomSessionKey(roomID, characterID)
+		d.mu.Lock()
+		d.rooms[sessKey] = rc.Clone()
+		d.mu.Unlock()
+		if d.roomStateCache != nil {
+			_ = d.roomStateCache.PutRoomState(ctx, sessKey, rc.Clone(), 6*time.Hour)
+		}
+	}
+
 	if timeUpdated || sceneChanged || npcChanged {
 		d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
@@ -1819,9 +1968,9 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
 		d.mu.Unlock()
 		if len(newlySpawned) > 0 {
-		d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, roomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
-	}
-	d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
+			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, roomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
+		}
+		d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
 		if len(newlySpawned) > 0 && speaker != nil && speaker.ID != "" {
 			d.scheduleAnomalyBackstoryGeneration(ctx, rc, newlySpawned, wp)
 		}
@@ -1832,7 +1981,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			RoomID:           roomID,
 			CharacterID:      characterID,
 			Scene:            &updatedScene,
-			NPCs:             rc.ActiveNPCs(),
+			NPCs:             d.ProjectSidebarNPCs(ctx, rc, updatedScene.StarTimestamp),
 			LocationHistory:  append([]string(nil), rc.LocationHistory...),
 			TransitionReason: transReason,
 			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
@@ -1875,7 +2024,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			RoomID:          roomID,
 			CharacterID:     characterID,
 			Scene:           &updatedScene,
-			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), updatedScene.StarTimestamp),
+			NPCs:            d.ProjectSidebarNPCs(ctx, rc, updatedScene.StarTimestamp),
 			LocationHistory: append([]string(nil), rc.LocationHistory...),
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		})
@@ -2084,6 +2233,9 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	}
 
 	var extraNotes []string
+	if len(departureFactNotes) > 0 {
+		extraNotes = append(extraNotes, departureFactNotes...)
+	}
 	if len(coopCoWritten) > 0 {
 		extraNotes = append(extraNotes, fmt.Sprintf(
 			"Player co-wrote established lines/actions in this turn for: %s. Treat those as already-performed scene events and do NOT repeat, contradict, or add redundant inner thoughts for them.",
@@ -2228,7 +2380,7 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 		RoomID:           roomID,
 		CharacterID:      pending.Confirmation.CharacterID,
 		Scene:            &sceneCopy,
-		NPCs:             rc.ActiveNPCs(),
+		NPCs:             d.ProjectSidebarNPCs(ctx, rc, sceneCopy.StarTimestamp),
 		LocationHistory:  append([]string(nil), rc.LocationHistory...),
 		TransitionReason: transReason,
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
@@ -2741,6 +2893,27 @@ func (d *SceneDirector) runRoundWithChoreography(
 			}
 		}
 	}
+	if includeNarrator {
+		hasNarratorBeat := false
+		for _, b := range plan.Beats {
+			if b.BeatType == BeatTypeNarrator || b.SpeakerID == "narrator" {
+				hasNarratorBeat = true
+				break
+			}
+		}
+		if !hasNarratorBeat {
+			if plan.RoundMode == RoundModeNoReply {
+				plan.RoundMode = RoundModeNarratorOnly
+				plan.NarratorOnly = true
+			}
+			plan.Beats = append([]BeatPlan{{
+				BeatType:    BeatTypeNarrator,
+				SpeakerID:   "narrator",
+				SpeakerName: "場景旁白",
+				Cue:         "Scene & departure state update narration",
+			}}, plan.Beats...)
+		}
+	}
 	if plan.IntentType == IntentAssetAction && (plan.AssetOp == "" || plan.AssetOp == AssetOpNone) {
 		plan.AssetOp = inferAssetOpHeuristic(userContent, canonicalContent)
 	}
@@ -2779,7 +2952,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 			RoomID:          rc.RoomID,
 			CharacterID:     speakerIDOrEmpty(speaker),
 			Scene:           &sceneCopy,
-			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), asOfStarTs),
+			NPCs:            d.ProjectSidebarNPCs(ctx, rc, asOfStarTs),
 			LocationHistory: append([]string(nil), rc.LocationHistory...),
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		})
@@ -2814,7 +2987,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 			RoomID:          rc.RoomID,
 			CharacterID:     speakerIDOrEmpty(speaker),
 			Scene:           &sceneCopy,
-			NPCs:            d.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), asOfStarTs),
+			NPCs:            d.ProjectSidebarNPCs(ctx, rc, asOfStarTs),
 			LocationHistory: append([]string(nil), rc.LocationHistory...),
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		})
@@ -3779,15 +3952,20 @@ func (d *SceneDirector) planTurnsSelectiveWithWorld(
 	history []domain.Message,
 	wp *domain.WorldPack,
 ) []TurnSpec {
+	focusNPCs := FocusNPCsFromRoster(rc, history, priorityNPCIDs, domain.DefaultFocusNPCsCap)
+	focusSet := make(map[string]bool, len(focusNPCs))
+	for _, fn := range focusNPCs {
+		focusSet[fn.ID] = true
+	}
 	engaged := make([]domain.NPC, 0, len(rc.NPCs))
 	passive := make([]domain.NPC, 0, len(rc.NPCs))
 	for _, npc := range rc.NPCs {
 		if !npc.IsPresentInScene() {
 			continue
 		}
-		if npc.CanRespondInRound() {
+		if npc.CanRespondInRound() && focusSet[npc.ID] {
 			engaged = append(engaged, npc)
-		} else {
+		} else if !npc.CanRespondInRound() && focusSet[npc.ID] {
 			passive = append(passive, npc)
 		}
 	}
@@ -4416,7 +4594,7 @@ func (d *SceneDirector) incrementConversationTickWithWorld(
 		RoomID:           rc.RoomID,
 		CharacterID:      charID,
 		Scene:            &sceneCopy,
-		NPCs:             rc.ActiveNPCs(),
+		NPCs:             d.ProjectSidebarNPCs(ctx, *rc, sceneCopy.StarTimestamp),
 		LocationHistory:  append([]string(nil), rc.LocationHistory...),
 		TransitionReason: "對話自然推進 1 分鐘",
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),

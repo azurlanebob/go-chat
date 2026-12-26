@@ -410,13 +410,19 @@ type NPC struct {
 	Location                   string                 `json:"location,omitempty"`
 	IsActive                   bool                   `json:"is_active"`
 	IsEngaged                  bool                   `json:"is_engaged"`
+	SceneTier                  string                 `json:"scene_tier,omitempty"` // "focus" | "nearby" | "departed"
 	Mood                       string                 `json:"mood,omitempty"`
 	DiscoveredStarTimestamp    int64                  `json:"discovered_star_timestamp,omitempty"`
+	DepartedStarTimestamp      int64                  `json:"departed_star_timestamp,omitempty"`
 
-	// Backend-only transient fields populated on dynamic spawn for immediate relationship seeding.
+	// Backend-only transient fields populated on dynamic spawn or in-scene tracking.
 	InitialAcquaintanceStatus string `json:"-"`
 	InitialAffinity           *int   `json:"-"`
 	InitialRelationshipFact   string `json:"-"`
+	NeglectRounds             int    `json:"-"`
+	EngagedOrder              int64  `json:"-"`
+	DepartedFromLocation      string `json:"-"`
+	DepartedToLocation        string `json:"-"`
 }
 
 // ResolveAvatarAt filters an actor's append-only avatar timeline strictly to
@@ -663,13 +669,21 @@ func NormalizeRecentWindowSize(size int) int {
 }
 
 const (
-	NPCMobilityAnchored          = "anchored"
-	NPCMobilityAnchoredResident  = "anchored_resident"
-	NPCMobilityCompanion         = "companion"
-	NPCMobilityTransient         = "transient"
+	NPCMobilityAnchored         = "anchored"
+	NPCMobilityAnchoredResident = "anchored_resident"
+	NPCMobilityCompanion        = "companion"
+	NPCMobilityTransient        = "transient"
 
 	NPCEntityKindSentient = "sentient"
 	NPCEntityKindCreature = "creature"
+
+	NPCSceneTierFocus    = "focus"
+	NPCSceneTierNearby   = "nearby"
+	NPCSceneTierDeparted = "departed"
+
+	DefaultFocusNPCsCap   = 6
+	MaxRecentlyDeparted   = 5
+	TransientNeglectLimit = 5
 )
 
 // BoolPtr returns a pointer to b.
@@ -711,9 +725,9 @@ func (n NPC) EffectiveMobility() string {
 	}
 }
 
-// IsScheduledActiveAt checks whether an NPC is eligible to be present at starTs and timeOfDay.
-// Companions stay present while alive; anchored residents stay at home while alive;
-// transient NPCs expire past active_until_star_timestamp or outside active_time_slots unless deeply engaged.
+// IsScheduledActiveAt checks whether an NPC is eligible to be present at starTs.
+// Per BOB-47: transient NPCs do NOT evaporate in the same scene on fixed timers or time-slot cutoffs;
+// departures happen contextually with narrative acknowledgment or upon leaving/re-entering.
 func (n NPC) IsScheduledActiveAt(starTs int64, timeOfDay string, hasDeepEngagement bool) bool {
 	if !n.IsAliveAt(starTs) {
 		return false
@@ -721,30 +735,67 @@ func (n NPC) IsScheduledActiveAt(starTs int64, timeOfDay string, hasDeepEngageme
 	if starTs > 0 && n.IsDynamic && n.DiscoveredStarTimestamp > starTs {
 		return false
 	}
-	mob := n.EffectiveMobility()
-	if mob == NPCMobilityCompanion {
-		return true
-	}
-	if mob != NPCMobilityTransient || hasDeepEngagement {
-		return true
-	}
-	if starTs > 0 && n.ActiveUntilStarTimestamp > 0 && starTs > n.ActiveUntilStarTimestamp {
+	_ = timeOfDay
+	_ = hasDeepEngagement
+	return true
+}
+
+// HasRoutineSlotExpired reports whether a transient NPC with explicit active_time_slots
+// is outside their active routine window at timeOfDay (used for contextual departure / return rotation).
+func (n NPC) HasRoutineSlotExpired(timeOfDay string) bool {
+	if n.EffectiveMobility() != NPCMobilityTransient || len(n.ActiveTimeSlots) == 0 {
 		return false
 	}
 	slot := strings.TrimSpace(timeOfDay)
-	if slot != "" && len(n.ActiveTimeSlots) > 0 {
-		matched := false
-		for _, allowed := range n.ActiveTimeSlots {
-			if strings.EqualFold(strings.TrimSpace(allowed), slot) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+	if slot == "" {
+		return false
+	}
+	for _, allowed := range n.ActiveTimeSlots {
+		if strings.EqualFold(strings.TrimSpace(allowed), slot) {
 			return false
 		}
 	}
 	return true
+}
+
+// MarkDepartedInScene marks an NPC as having left the current scene (either staying off-stage
+// in the same area when toLoc == "" or explicitly moving to another scene when toLoc != "").
+func (n *NPC) MarkDepartedInScene(fromLoc, toLoc string, starTs int64) {
+	if n == nil {
+		return
+	}
+	n.IsActive = false
+	n.IsEngaged = false
+	n.NeglectRounds = 0
+	if starTs <= 0 {
+		starTs = 1
+	}
+	n.DepartedStarTimestamp = starTs
+	cleanTo := strings.TrimSpace(toLoc)
+	if cleanTo != "" {
+		n.DepartedToLocation = cleanTo
+		n.DepartedFromLocation = ""
+		n.Location = cleanTo
+		n.SceneTier = ""
+	} else {
+		n.DepartedToLocation = ""
+		n.DepartedFromLocation = strings.TrimSpace(fromLoc)
+		n.SceneTier = NPCSceneTierDeparted
+	}
+}
+
+// ClearDepartureState clears in-scene / cross-scene departure markers when an NPC returns to active play.
+func (n *NPC) ClearDepartureState() {
+	if n == nil {
+		return
+	}
+	n.DepartedStarTimestamp = 0
+	n.DepartedFromLocation = ""
+	n.DepartedToLocation = ""
+	n.NeglectRounds = 0
+	if n.SceneTier == NPCSceneTierDeparted {
+		n.SceneTier = ""
+	}
 }
 
 // DisplayCanonicalName returns the English canonical name when available, falling back to Name.

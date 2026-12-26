@@ -610,7 +610,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Locale:          initialLocale,
 		CharacterID:     connCharID,
 		Scene:           func() *domain.SceneSnapshot { s := h.director.HydrateSceneForViewer(ctx, sceneCopy, initViewerTs, initialLocale); return &s }(),
-		NPCs:            h.director.ProjectRoomNPCsForViewer(ctx, rc.ActiveNPCs(), initViewerTs),
+		NPCs:            h.director.ProjectSidebarNPCs(ctx, rc, initViewerTs),
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		LLM:             h.director.LLMStatus(),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -745,6 +745,10 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			case "character.sync":
 				subscribeConnCharacter(evt.CharacterID, 0, true)
 				h.director.SyncCharacterTimeline(ctx, roomID, evt.CharacterID)
+			case "npc.engage":
+				if evt.NPCID != "" {
+					h.director.EngageNPC(ctx, roomID, evt.NPCID, evt.CharacterID)
+				}
 			case "time.advance.confirm":
 				if evt.TimeConfirmation == nil {
 					return
