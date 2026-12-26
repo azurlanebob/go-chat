@@ -1167,7 +1167,16 @@ func (d *SceneDirector) scheduleLocationVisualCheck(
 		tCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
 
-		loc, err := d.timelineRepo.ResolveOrCreateLocation(tCtx, pack.ID, rcCopy.Scene.Location, rcCopy.Scene.RegionID, rcCopy.Scene.StarTimestamp, &pack)
+		var (
+			loc *domain.Location
+			err error
+		)
+		if rcCopy.Scene.LocationID != "" {
+			loc, err = d.timelineRepo.GetLocationByID(tCtx, pack.ID, rcCopy.Scene.LocationID)
+		}
+		if loc == nil {
+			loc, err = d.timelineRepo.ResolveOrCreateLocation(tCtx, pack.ID, rcCopy.Scene.Location, rcCopy.Scene.RegionID, rcCopy.Scene.StarTimestamp, &pack)
+		}
 		if err != nil || loc == nil {
 			return
 		}

@@ -39,6 +39,9 @@ func (r *TiDBMessageRepository) ResolveOrCreateLocation(ctx context.Context, wor
 		cleanName = "港邊酒館"
 	}
 
+	r.locationResolveMu.Lock()
+	defer r.locationResolveMu.Unlock()
+
 	rows, err := r.db.QueryContext(ctx, `SELECT `+locationSelectCols+` FROM locations WHERE world_id = ?`, worldID)
 	if err != nil {
 		return nil, err
@@ -1036,6 +1039,10 @@ func inferMapIconFromName(name string) string {
 		return "🌾"
 	case strings.Contains(low, "森林") || strings.Contains(low, "林") || strings.Contains(low, "forest") || strings.Contains(low, "woods"):
 		return "🌲"
+	case strings.Contains(low, "草原") || strings.Contains(low, "草地") || strings.Contains(low, "原野") || strings.Contains(low, "meadow") || strings.Contains(low, "plains") || strings.Contains(low, "grassland"):
+		return "🌿"
+	case strings.Contains(low, "市場") || strings.Contains(low, "市集") || strings.Contains(low, "街道") || strings.Contains(low, "街區") || strings.Contains(low, "market") || strings.Contains(low, "street"):
+		return "🏘️"
 	case strings.Contains(low, "湖") || strings.Contains(low, "海") || strings.Contains(low, "港") || strings.Contains(low, "lake") || strings.Contains(low, "harbor"):
 		return "⚓"
 	case strings.Contains(low, "遺跡") || strings.Contains(low, "廢墟") || strings.Contains(low, "ruins"):

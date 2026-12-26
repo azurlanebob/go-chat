@@ -157,13 +157,17 @@ func TestBOB37_FuzzyRegionLongDistanceRoadAndMultiZoneCreation(t *testing.T) {
 
 	rc := d.GetOrDefaultRoomForWorldAndCharacter("tavern-1", wp.ID, charID)
 
-	// 1. Fuzzy macro region arrival ("來到黑暗森林") -> enters outskirts sector 1, NOT single giant "黑暗森林"
+	// 1. Fuzzy macro region arrival ("來到黑暗森林" and "我去了黑暗森林") -> enters outskirts sector 1, NOT single giant "黑暗森林"
 	out1 := d.ProcessNarrativeSpatialTravel(ctx, &rc, &domain.PlayerCharacterContext{ID: charID}, "我往東北來到黑暗森林", director.TimeIntent{}, &wp)
 	if !out1.Moved || out1.NewLocation == nil {
 		t.Fatalf("expected fuzzy macro region arrival to enter outskirts sector 1")
 	}
 	if out1.NewLocation.Name == "黑暗森林" || out1.NewLocation.Subtitle != "外圍 1 區" {
 		t.Fatalf("expected outskirts sector 1 with subtitle, got name=%q sub=%q", out1.NewLocation.Name, out1.NewLocation.Subtitle)
+	}
+	intentWent := director.ParseTravelDistanceIntent("我去了黑暗森林", &wp)
+	if intentWent.FuzzyMacroRegion != "黑暗森林" {
+		t.Fatalf("expected '我去了黑暗森林' to detect FuzzyMacroRegion='黑暗森林', got %q", intentWent.FuzzyMacroRegion)
 	}
 
 	// 2. Long distance travel across 50 km north -> advances coordinates, time, and creates Normal Road at landing point
