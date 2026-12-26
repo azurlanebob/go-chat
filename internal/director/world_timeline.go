@@ -473,6 +473,14 @@ func LocationStatusNaturalLabel(status, locale string) string {
 			return "已毁损"
 		}
 		return "已毀損"
+	case domain.EntityStatusUnderConstruction:
+		if norm == "en" {
+			return "Under Construction"
+		}
+		if norm == "zh-CN" {
+			return "施工中"
+		}
+		return "施工中"
 	default:
 		return ""
 	}
@@ -557,16 +565,80 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 	var notes []string
 	loc, err := d.timelineRepo.ResolveOrCreateLocation(ctx, worldID, rc.Scene.Location, rc.Scene.RegionID, asOfStarTs, wp)
 	if err == nil && loc != nil {
+		lifecycle := loc.LifecycleStatusAt(asOfStarTs)
+		if lifecycle == domain.LifecycleNotBuilt && asOfStarTs > 0 {
+			clearingName := "港邊空地"
+			if loc.ID != "loc-harbor-tavern" {
+				trimmed := strings.TrimRight(loc.Name, "酒館鐵匠鋪魔法塔農場")
+				if strings.TrimSpace(trimmed) != "" {
+					clearingName = strings.TrimSpace(trimmed) + "空地"
+				}
+			}
+			rc.Scene.Location = clearingName
+			rc.Scene.LocationID = ""
+			rc.Scene.LocationSubtitle = ""
+			rc.Scene.LocationSubtitleTranslations = nil
+			rc.Scene.LocationTranslations = map[string]string{"en": "Open Clearing", "zh-TW": clearingName}
+			rc.Scene.LocationStatus = domain.EntityStatusIntact
+			rc.Scene.LocationStatusLabel = ""
+			rc.Scene.LocationSummary = ""
+			rc.Scene.LocationVisualURL = ""
+			rc.Scene.MapIcon = "🌿"
+			if rc.Scene.PosX == 0 && rc.Scene.PosY == 0 && rc.Scene.PosZ == 0 {
+				rc.Scene.PosX = loc.CenterX
+				rc.Scene.PosY = loc.CenterY
+				rc.Scene.PosZ = loc.CenterZ
+			}
+			return notes
+		}
+
 		rc.Scene.LocationID = loc.ID
+		if rc.Scene.PosX == 0 && rc.Scene.PosY == 0 && rc.Scene.PosZ == 0 && (loc.CenterX != 0 || loc.CenterY != 0 || loc.CenterZ != 0) {
+			rc.Scene.PosX = loc.CenterX
+			rc.Scene.PosY = loc.CenterY
+			rc.Scene.PosZ = loc.CenterZ
+		}
+		if rc.Scene.LocationSubtitle == "" && loc.Subtitle != "" {
+			rc.Scene.LocationSubtitle = loc.Subtitle
+			rc.Scene.LocationSubtitleTranslations = loc.SubtitleTranslations
+		}
+		if rc.Scene.MapIcon == "" && loc.MapIcon != "" {
+			rc.Scene.MapIcon = loc.MapIcon
+		}
 		if len(rc.Scene.LocationTranslations) == 0 && len(loc.Translations) > 0 {
 			rc.Scene.LocationTranslations = loc.Translations
 		}
 
 		status := fallbackStr(loc.DefaultStatus, domain.EntityStatusIntact)
 		summary := ""
-		if st, sErr := d.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocation, loc.ID, asOfStarTs); sErr == nil && st != nil {
-			status = st.Status
-			summary = st.ResolveSummaryForLocale(fallbackStr(viewerLocale, domain.DefaultLocale))
+		if lifecycle == domain.LifecycleUnderConstruction {
+			status = domain.EntityStatusUnderConstruction
+			rc.Scene.MapIcon = "🚧"
+		} else {
+			if st, sErr := d.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocation, loc.ID, asOfStarTs); sErr == nil && st != nil {
+				status = st.Status
+				summary = st.ResolveSummaryForLocale(fallbackStr(viewerLocale, domain.DefaultLocale))
+			}
+			// Project <= T tenancy era (business name & map icon) without mutating physical shell
+			if tn, tErr := d.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocationTenancy, loc.ID, asOfStarTs); tErr == nil && tn != nil {
+				if v, ok := tn.StatePayload["name"].(string); ok && strings.TrimSpace(v) != "" {
+					rc.Scene.Location = strings.TrimSpace(v)
+				}
+				if v, ok := tn.StatePayload["map_icon"].(string); ok && strings.TrimSpace(v) != "" {
+					rc.Scene.MapIcon = strings.TrimSpace(v)
+				}
+				if trRaw, ok := tn.StatePayload["translations"].(map[string]any); ok && len(trRaw) > 0 {
+					trMap := make(map[string]string, len(trRaw))
+					for k, val := range trRaw {
+						if s, okS := val.(string); okS {
+							trMap[k] = s
+						}
+					}
+					if len(trMap) > 0 {
+						rc.Scene.LocationTranslations = trMap
+					}
+				}
+			}
 		}
 		rc.Scene.LocationStatus = status
 		rc.Scene.LocationStatusLabel = LocationStatusNaturalLabel(status, fallbackStr(viewerLocale, "zh-TW"))

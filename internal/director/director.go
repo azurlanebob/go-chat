@@ -788,6 +788,19 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 	if charCtx != nil && charCtx.CurrentStarTime != nil {
 		startTime = charCtx.CurrentStarTime.Normalize()
 	}
+	if charCtx != nil {
+		if snap.PosX == 0 && snap.PosY == 0 && snap.PosZ == 0 && (charCtx.PosX != 0 || charCtx.PosY != 0 || charCtx.PosZ != 0) {
+			snap.PosX = charCtx.PosX
+			snap.PosY = charCtx.PosY
+			snap.PosZ = charCtx.PosZ
+		}
+		if snap.LastHeading == "" {
+			snap.LastHeading = charCtx.LastHeading
+		}
+		if snap.TravelMode == "" {
+			snap.TravelMode = charCtx.TravelMode
+		}
+	}
 	cal := calendarForSceneWithWorld(snap, wp)
 	domain.SyncSceneCalendar(&snap, startTime, cal)
 	if dbScene != nil {
@@ -1088,16 +1101,45 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 	}
 	prevLoc := rc.Scene.Location
 	prevStarTs := rc.Scene.StarTimestamp
+	if next.TravelMode != "" {
+		rc.Scene.TravelMode = next.TravelMode
+	}
 	if next.Location != "" {
 		if !LocationsMatch(prevLoc, next.Location) {
 			rc.Scene.LocationID = ""
+			rc.Scene.LocationSubtitle = ""
+			rc.Scene.LocationSubtitleTranslations = nil
 			rc.Scene.LocationTranslations = nil
 			rc.Scene.LocationVisualURL = ""
 			rc.Scene.LocationStatus = ""
 			rc.Scene.LocationStatusLabel = ""
 			rc.Scene.LocationSummary = ""
+			rc.Scene.MapIcon = ""
 		}
 		rc.Scene.Location = next.Location
+		if strings.TrimSpace(next.LocationDescription) != "" && d.timelineRepo != nil {
+			if entryLoc, _, err := d.CreateMultiZoneFromDescription(ctx, wp.ID, next.Location, next.LocationDescription, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); err == nil && entryLoc != nil {
+				rc.Scene.Location = entryLoc.Name
+				rc.Scene.LocationID = entryLoc.ID
+				rc.Scene.LocationSubtitle = entryLoc.Subtitle
+				rc.Scene.LocationSubtitleTranslations = entryLoc.SubtitleTranslations
+				rc.Scene.LocationTranslations = entryLoc.Translations
+				rc.Scene.MapIcon = entryLoc.MapIcon
+				rc.Scene.PosX = entryLoc.CenterX
+				rc.Scene.PosY = entryLoc.CenterY
+				rc.Scene.PosZ = entryLoc.CenterZ
+			}
+		} else if d.timelineRepo != nil {
+			if destLoc, lErr := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, next.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+				rc.Scene.LocationID = destLoc.ID
+				rc.Scene.PosX = destLoc.CenterX
+				rc.Scene.PosY = destLoc.CenterY
+				rc.Scene.PosZ = destLoc.CenterZ
+				rc.Scene.LocationSubtitle = destLoc.Subtitle
+				rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
+				rc.Scene.MapIcon = destLoc.MapIcon
+			}
+		}
 	}
 	if next.Atmosphere != "" {
 		rc.Scene.Atmosphere = next.Atmosphere
@@ -1163,6 +1205,7 @@ func (d *SceneDirector) UpdateScene(ctx context.Context, roomID string, next dom
 		if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, currentST); err == nil && updated != nil {
 			speaker = updated
 		}
+		_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, characterID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.LastHeading, rc.Scene.TravelMode)
 	}
 	d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
 	d.persistNPCTimelineTransitions(ctx, &rc, prevNPCs, nil, speaker, wp, "")
@@ -1427,11 +1470,43 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			}
 			rc.Scene.Location = stagedScene.Location
 			rc.Scene.LocationID = ""
+			rc.Scene.LocationSubtitle = ""
+			rc.Scene.LocationSubtitleTranslations = nil
 			rc.Scene.LocationTranslations = nil
 			rc.Scene.LocationVisualURL = ""
 			rc.Scene.LocationStatus = ""
 			rc.Scene.LocationStatusLabel = ""
 			rc.Scene.LocationSummary = ""
+			rc.Scene.MapIcon = ""
+			if stagedScene.TravelMode != "" {
+				rc.Scene.TravelMode = stagedScene.TravelMode
+			}
+			if strings.TrimSpace(stagedScene.LocationDescription) != "" && d.timelineRepo != nil {
+				if entryLoc, _, err := d.CreateMultiZoneFromDescription(ctx, wp.ID, stagedScene.Location, stagedScene.LocationDescription, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); err == nil && entryLoc != nil {
+					rc.Scene.Location = entryLoc.Name
+					rc.Scene.LocationID = entryLoc.ID
+					rc.Scene.LocationSubtitle = entryLoc.Subtitle
+					rc.Scene.LocationSubtitleTranslations = entryLoc.SubtitleTranslations
+					rc.Scene.LocationTranslations = entryLoc.Translations
+					rc.Scene.MapIcon = entryLoc.MapIcon
+					rc.Scene.PosX = entryLoc.CenterX
+					rc.Scene.PosY = entryLoc.CenterY
+					rc.Scene.PosZ = entryLoc.CenterZ
+				}
+			} else if d.timelineRepo != nil {
+				if destLoc, lErr := d.timelineRepo.ResolveOrCreateLocation(ctx, wp.ID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
+					rc.Scene.LocationID = destLoc.ID
+					rc.Scene.PosX = destLoc.CenterX
+					rc.Scene.PosY = destLoc.CenterY
+					rc.Scene.PosZ = destLoc.CenterZ
+					rc.Scene.LocationSubtitle = destLoc.Subtitle
+					rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
+					rc.Scene.MapIcon = destLoc.MapIcon
+				}
+			}
+			if characterID != "" && d.knowledgeRepo != nil {
+				_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, characterID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.LastHeading, rc.Scene.TravelMode)
+			}
 			rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
 			applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
 			stagedChanged = true
@@ -1538,6 +1613,26 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
+	spatialTravel := d.ProcessNarrativeSpatialTravel(ctx, &rc, speaker, effectiveStoryContent, intent, wp)
+	if spatialTravel.Moved || spatialTravel.TimeUpdated {
+		includeNarrator = true
+		if spatialTravel.TimeUpdated {
+			timeUpdated = true
+			if characterID != "" && d.knowledgeRepo != nil && rc.Scene.StarTime != nil {
+				if updated, err := d.knowledgeRepo.AdvanceCharacterStarTime(ctx, characterID, *rc.Scene.StarTime); err == nil && updated != nil {
+					speaker = updated
+				}
+			}
+		}
+		if spatialTravel.Moved {
+			d.LeaveCircle(ctx, roomID, characterID)
+			triggerReason = "長途跋涉抵達" + rc.Scene.Location
+		}
+		if spatialTravel.NarrativeHint != "" {
+			triggerReason = spatialTravel.NarrativeHint
+		}
+	}
+
 	// Layer 2 pre-filter: zero-cost rule fast-path -> Gemini Decision 2 -> transition/spawn extraction if needed
 	hasPassive := false
 	for _, npc := range rc.NPCs {
@@ -1593,9 +1688,27 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	)
 	if fastPlan == nil {
 		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
-		if hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput) {
+		if !spatialTravel.Moved && (hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput)) {
 			sceneChanged, npcChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
 		}
+	}
+	if spatialTravel.Moved {
+		sceneChanged = true
+		d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+		d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
+		d.scheduleLocationVisualCheck(ctx, rc, rc.Scene.LocationStatus, "", "", false, wp)
+		d.persistRoomContext(ctx, rc.Clone(), nil)
+		movedCopy := rc.Scene
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:             "scene.updated",
+			RoomID:           roomID,
+			CharacterID:      characterID,
+			Scene:            &movedCopy,
+			NPCs:             rc.ActiveNPCs(),
+			LocationHistory:  append([]string(nil), rc.LocationHistory...),
+			TransitionReason: triggerReason,
+			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		})
 	}
 	if sceneChanged || npcChanged || len(newlySpawned) > 0 {
 		if len(newlySpawned) > 0 {

@@ -261,6 +261,29 @@ func (r *MemoryMessageRepository) AdvanceCharacterStarTime(_ context.Context, ch
 	return &copyChar, nil
 }
 
+func (r *MemoryMessageRepository) UpdateCharacterPosition(_ context.Context, characterID string, posX, posY, posZ int64, heading, travelMode string) error {
+	if characterID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.characters[characterID]
+	if !ok {
+		return nil
+	}
+	c.PosX = posX
+	c.PosY = posY
+	c.PosZ = posZ
+	if strings.TrimSpace(heading) != "" {
+		c.LastHeading = strings.TrimSpace(heading)
+	}
+	if strings.TrimSpace(travelMode) != "" {
+		c.TravelMode = strings.TrimSpace(travelMode)
+	}
+	r.characters[characterID] = c
+	return nil
+}
+
 func (r *MemoryMessageRepository) AppendCharacterStoryFact(_ context.Context, characterID, field, value string, starTime domain.StarTime, suspected bool) error {
 	if characterID == "" || value == "" {
 		return nil

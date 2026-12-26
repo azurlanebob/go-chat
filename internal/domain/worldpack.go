@@ -23,6 +23,7 @@ type WorldRace struct {
 	VisualPromptEN       string            `json:"visual_prompt_en,omitempty"`
 	NaturalLifespanYears int               `json:"natural_lifespan_years,omitempty"`
 	LifespanVariancePct  int               `json:"lifespan_variance_pct,omitempty"`
+	MobilityDefaults     *MobilityProfile  `json:"mobility_defaults,omitempty"`
 }
 
 // IsPlayable reports whether players can select this race during character creation.
@@ -123,6 +124,7 @@ type WorldGenreRules struct {
 	RoleAliases                []RoleAliasRule     `json:"role_aliases"`
 	WeatherCatalog             []WeatherPreset     `json:"weather_catalog,omitempty"`
 	DefaultScene               WorldDefaultScene   `json:"default_scene"`
+	SpatialConfig              *SpatialConfig      `json:"spatial_config,omitempty"`
 	InitialResidents           []WorldDefaultNPC   `json:"initial_residents,omitempty"`
 	DefaultNPCs                []WorldDefaultNPC   `json:"default_npcs,omitempty"`
 }

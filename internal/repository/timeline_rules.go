@@ -71,7 +71,9 @@ func IsValidEntityStateTransition(entityType, current, target string) bool {
 	if tgt == "" {
 		return false
 	}
-	if entityType == domain.EntityTypeLocationWeather {
+	if entityType == domain.EntityTypeLocationWeather ||
+		entityType == domain.EntityTypeLocationTenancy ||
+		entityType == domain.EntityTypeMountCooldown {
 		return true
 	}
 	if entityType == domain.EntityTypeNPC {
