@@ -752,6 +752,7 @@ func (d *SceneDirector) hydrateSceneTimelineForViewer(
 	// and dead/lifespan causality without mutating npcs master rows.
 	if len(rc.NPCs) > 0 {
 		d.applyNPCTimelineAndSchedule(ctx, rc, worldID, asOfStarTs, nil, wp)
+		d.projectNPCIdentityAndAppearance(ctx, rc, worldID, asOfStarTs, viewerLocale)
 	}
 
 	if rc.Scene.LocationStatus != "" && rc.Scene.LocationStatus != domain.EntityStatusIntact {
@@ -888,6 +889,32 @@ func (d *SceneDirector) applyNPCTimelineAndSchedule(
 		}
 	}
 	return ApplyNPCScheduleAndLocationFilterWithTimeline(rc, asOfStarTs, rc.Scene.TimeOfDay, rels, wp, travelingElsewhere, locationOverrides)
+}
+
+func (d *SceneDirector) projectNPCIdentityAndAppearance(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	worldID string,
+	asOfStarTs int64,
+	viewerLocale string,
+) {
+	if d.timelineRepo == nil || rc == nil || len(rc.NPCs) == 0 {
+		return
+	}
+	if worldID == "" {
+		worldID = fallbackStr(rc.WorldID, domain.DefaultWorldID)
+	}
+	npcIDs := make([]string, 0, len(rc.NPCs))
+	for i := range rc.NPCs {
+		rc.NPCs[i].CaptureBaseIdentity()
+		npcIDs = append(npcIDs, rc.NPCs[i].ID)
+	}
+	idMap, _ := d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCIdentity, npcIDs, asOfStarTs)
+	appMap, _ := d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCAppearance, npcIDs, asOfStarTs)
+	for i := range rc.NPCs {
+		id := rc.NPCs[i].ID
+		ApplyNPCIdentityAndAppearanceProjection(&rc.NPCs[i], idMap[id], appMap[id], rc.CharacterID, viewerLocale)
+	}
 }
 
 // WeatherCommitOutcome describes the result of validating/committing a location_weather event.

@@ -220,15 +220,11 @@ func BuildDefaultAppearanceSeedPrompt(npc domain.NPC) string {
 func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldPack) string {
 	raceDesc := "humanoid"
 	prefix := "realistic portrait of a"
-	defaultAttire := "practical traveler attire, natural expression"
 	var traitPairs []domain.VisualKeywordPair
 	if wp != nil {
 		raceDesc = wp.RaceVisualPromptEN(npc.Race)
 		if p := strings.TrimSpace(wp.VisualPipeline.PortraitPrefixEN); p != "" {
 			prefix = p
-		}
-		if a := strings.TrimSpace(wp.VisualPipeline.DefaultAttireEN); a != "" {
-			defaultAttire = a
 		}
 		traitPairs = wp.VisualPipeline.AppearanceTraitKeywords
 	}
@@ -259,19 +255,19 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		}
 	}
 
-	if seed := strings.TrimSpace(npc.AppearanceSeedPrompt); seed != "" {
+	if seed := SanitizeImmutableSeedPrompt(npc.AppearanceSeedPrompt); seed != "" {
 		if !isCreature && !isNonHumanoid && genderCue != "" {
 			lowerSeed := strings.ToLower(seed)
 			hasFemaleWord := femaleGenderWordRE.MatchString(lowerSeed)
 			hasMaleWord := maleGenderWordRE.MatchString(lowerSeed)
 			if genderCue == "female" && !hasFemaleWord {
-				return "female " + raceDesc + " woman, " + seed
+				return SanitizeImmutableSeedPrompt("female " + raceDesc + " woman, " + seed)
 			}
 			if genderCue == "male" && !hasMaleWord {
-				return "male " + raceDesc + " man, " + seed
+				return SanitizeImmutableSeedPrompt("male " + raceDesc + " man, " + seed)
 			}
 			if genderCue == "androgynous" && !hasFemaleWord && !hasMaleWord && !strings.Contains(lowerSeed, "androgynous") {
-				return "androgynous " + raceDesc + ", " + seed
+				return SanitizeImmutableSeedPrompt("androgynous " + raceDesc + ", " + seed)
 			}
 		}
 		return seed
@@ -286,7 +282,9 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		}
 		for _, pair := range traitPairs {
 			if pair.Keyword != "" && strings.Contains(combined, pair.Keyword) {
-				cTraits = append(cTraits, pair.English)
+				if cleanTrait := SanitizeImmutableSeedPrompt(pair.English); cleanTrait != "" {
+					cTraits = append(cTraits, cleanTrait)
+				}
 			}
 		}
 		if strings.Contains(combined, "白") && !strings.Contains(strings.Join(cTraits, " "), "white") {
@@ -296,29 +294,32 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 			cTraits = append(cTraits, "black coat")
 		}
 		if isNonHumanoid {
-			return "raw photo, realistic medieval fantasy wildlife and spirit photograph of a " + strings.Join(cTraits, ", ")
+			return SanitizeImmutableSeedPrompt("raw photo, realistic medieval fantasy wildlife and spirit photograph of a " + strings.Join(cTraits, ", "))
 		}
-		return "raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", ")
+		return SanitizeImmutableSeedPrompt("raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", "))
 	}
 
 	var traits []string
-	if genderCue != "" {
-		traits = append(traits, genderCue+" "+raceDesc)
-	} else {
+	switch genderCue {
+	case "female":
+		traits = append(traits, "female "+raceDesc+" woman")
+	case "male":
+		traits = append(traits, "male "+raceDesc+" man")
+	case "androgynous":
+		traits = append(traits, "androgynous "+raceDesc)
+	default:
 		traits = append(traits, raceDesc)
 	}
 
 	for _, pair := range traitPairs {
 		if pair.Keyword != "" && strings.Contains(combined, pair.Keyword) {
-			traits = append(traits, pair.English)
+			if cleanTrait := SanitizeImmutableSeedPrompt(pair.English); cleanTrait != "" {
+				traits = append(traits, cleanTrait)
+			}
 		}
 	}
 
-	if len(traits) == 1 {
-		traits = append(traits, defaultAttire)
-	}
-
-	return prefix + " " + strings.Join(traits, ", ")
+	return SanitizeImmutableSeedPrompt(prefix + " " + strings.Join(traits, ", "))
 }
 
 var (
@@ -328,6 +329,75 @@ var (
 
 var forbiddenGearWordsRE = regexp.MustCompile(`(?i)\b(?:camera\s+equipment|photography\s+equipment|photographic\s+equipment|dslr|slr|cameras?|lenses|lens|tripods?)\b`)
 var forbiddenAgeWordsRE = regexp.MustCompile(`(?i)\b(?:\d{1,4}[\s-]*(?:years?[\s-]*old|yrs?[\s-]*old|yo)|age(?:d)?[\s:]+\d{1,4}|in\s+(?:his|her|their)\s+(?:early\s+|mid[\s-]+|late\s+)?(?:teens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties))\b`)
+
+var (
+	mutableActionClauseRE   = regexp.MustCompile(`(?i)\b(?:wearing|dressed\s+in|clothed\s+in|clad\s+in|equipped\s+with|carrying|wielding|holding|armed\s+with|wrapped\s+in|draped\s+in|slung\s+across)\b.*$`)
+	mutablePoseClauseRE     = regexp.MustCompile(`(?i)\b(?:crouching|kneeling|sitting|seated|huddled|curled\s+up|lying|leaning)\b(?:\s+(?:by|near|beside|against|on|under|behind|in)\b.*)?$`)
+	mutableTransientWordsRE = regexp.MustCompile(`(?i)\b(?:naked|nude|unclothed|undressed|bare-chested|bare\s+chest|shirtless|topless|no\s+shirt|no\s+clothes|without\s+clothes|unarmored|no\s+armor|tribal\s+warrior\s+attire|practical\s+traveler\s+attire|attire|garments?|outfits?|costumes?|uniforms?|cloaks?|mantles?|robes?|dresses?|tunics?|aprons?|shirts?|trousers|pants|boots|shoes|helmets?|helms?|hoods?|hooded|armour|armor|plate\s+armor|chainmail|brigandine|gambeson|loincloth|rags?|tattered\s+clothes|longswords?|swords?|daggers?|curved\s+blades?|blades?|axes?|bows?|longbows?|spears?|staffs?|staves|shields?|lanterns?|satchels?|pouches|backpacks?|bandages?|eyepatch|bloody|bloodstained|blood-stained|bleeding|tear-stained|tears(?:\s+on\s+[\w\s]+)?|crying|sobbing|weeping|bruises?(?:\s+and\s+\w+)?|scrapes?|scratches?|terrified(?:\s+expression)?|panicked|frightened|shivering|trembling|at\s+the\s+waist|over\s+her\s+shoulders?|over\s+his\s+shoulders?)\b`)
+	danglingConnectorRE     = regexp.MustCompile(`(?i)^(?:and|with|in|on|by|of|a|an|the|\s)+$`)
+	leadingTrailingPrepRE   = regexp.MustCompile(`(?i)(?:^\s*(?:and|with|in)\s+|\s+(?:and|with|in|of)\s*$)`)
+)
+
+// SanitizeImmutableSeedPrompt strips mutable clothing, armor, weapons, temporary nudity/injuries,
+// and one-off poses/expressions (as well as camera/age words) so appearance_seed_prompt retains
+// strictly immutable physical body traits and never fights future appearance_delta changes.
+func SanitizeImmutableSeedPrompt(raw string) string {
+	baseClean := SanitizeVisualPositivePrompt(raw)
+	if baseClean == "" {
+		return ""
+	}
+	parts := strings.Split(baseClean, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		seg := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "."))
+		if seg == "" {
+			continue
+		}
+		seg = mutableActionClauseRE.ReplaceAllString(seg, "")
+		seg = mutablePoseClauseRE.ReplaceAllString(seg, "")
+		seg = mutableTransientWordsRE.ReplaceAllString(seg, "")
+		seg = strings.Join(strings.Fields(strings.Trim(seg, " .;-")), " ")
+		seg = leadingTrailingPrepRE.ReplaceAllString(seg, "")
+		seg = strings.Join(strings.Fields(strings.Trim(seg, " .;-")), " ")
+		if seg == "" || danglingConnectorRE.MatchString(seg) {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, ", ")
+}
+
+// ExtractMutableVisualCues extracts mutable attire/nudity/pose clauses from a raw seed string
+// so they can be preserved into initial_attire_en before SanitizeImmutableSeedPrompt cleans the seed.
+func ExtractMutableVisualCues(raw string) string {
+	baseClean := SanitizeVisualPositivePrompt(raw)
+	if baseClean == "" {
+		return ""
+	}
+	parts := strings.Split(baseClean, ",")
+	var mutable []string
+	for _, p := range parts {
+		seg := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "."))
+		if seg == "" {
+			continue
+		}
+		immutableSeg := SanitizeImmutableSeedPrompt(seg)
+		if immutableSeg == "" {
+			mutable = append(mutable, seg)
+			continue
+		}
+		if !strings.EqualFold(immutableSeg, seg) {
+			if m := mutableActionClauseRE.FindString(seg); m != "" {
+				mutable = append(mutable, strings.TrimSpace(m))
+			} else if m := mutablePoseClauseRE.FindString(seg); m != "" {
+				mutable = append(mutable, strings.TrimSpace(m))
+			} else if matches := mutableTransientWordsRE.FindAllString(seg, -1); len(matches) > 0 {
+				mutable = append(mutable, strings.Join(matches, ", "))
+			}
+		}
+	}
+	return strings.Join(mutable, ", ")
+}
 
 // SanitizeVisualPositivePrompt removes camera/lens/DSLR equipment words and explicit age numbers/phrases
 // from positive prompts so image models render authentic in-world photography without leaking ages.
@@ -713,10 +783,12 @@ func BuildSceneVisualPromptWithWorld(scene domain.SceneSnapshot, wp *domain.Worl
 }
 
 type AvatarChangeDelta struct {
-	HasChange       bool   `json:"has_change"`
-	NPCName         string `json:"npc_name"`
-	TriggerReason   string `json:"trigger_reason"`   // equipment_changed | appearance_changed
-	AppearanceDelta string `json:"appearance_delta"` // strictly visible English description
+	HasChange           bool   `json:"has_change"`
+	NPCName             string `json:"npc_name"`
+	TriggerReason       string `json:"trigger_reason"`        // equipment_changed | appearance_changed
+	AppearanceDelta     string `json:"appearance_delta"`      // strictly visible English description for image gen
+	AppearanceSummaryEN string `json:"appearance_summary_en"` // concise visible English summary for sidebar projection
+	AppearanceSummaryZH string `json:"appearance_summary_zh"` // concise visible Traditional Chinese summary
 }
 
 var genericAvatarChangeVerbs = []string{
@@ -773,12 +845,17 @@ func BuildAvatarChangePromptsWithWorld(rc domain.RoomContext, roundText string, 
 2. 不可包含任何肉眼看不出來的資訊（姓名、真實年齡、隱藏職業、秘密能力、內心故事）。
 3. 每輪最多只回報 1 位最明顯的 NPC 變化。
 4. 此 appearance_delta 將直接送給「寫實攝影生圖模型（text-to-image）」產圖使用！角色的不可變身體特徵（性別、種族、身高體格、膚色、髮色、永久傷疤）已鎖定於 appearance_seed_prompt（不含服飾與武器）；appearance_delta 專責以簡潔英文描述「可變的當下穿著、裝備、武器與新增外顯傷勢」之具體可視畫面元素，嚴禁寫入年齡數字／歲數詞彙，也嚴禁自行腦補未提及的鎧甲或服飾！
-5. 只輸出純 JSON：
+5. 若 has_change 為 true，必須同時產出：
+   - appearance_summary_en：一句簡潔客觀的英文「當下公開可見外觀摘要」，整合該角色不變特徵與本輪後的新穿著／裝備／外顯狀態（嚴禁包含名字、真實年齡、隱藏職業或秘密）。
+   - appearance_summary_zh：對應的一句簡潔繁體中文「當下公開可見外觀摘要」（同樣嚴禁包含名字、真實年齡、隱藏職業或秘密）。
+6. 只輸出純 JSON：
 {
   "has_change": false,
   "npc_name": "",
   "trigger_reason": "equipment_changed",
-  "appearance_delta": ""
+  "appearance_delta": "",
+  "appearance_summary_en": "",
+  "appearance_summary_zh": ""
 }`, worldLabel)
 
 	var ub strings.Builder
@@ -813,13 +890,18 @@ func ParseAvatarChangeDelta(raw string) (*AvatarChangeDelta, error) {
 	}
 	delta.NPCName = strings.TrimSpace(delta.NPCName)
 	delta.AppearanceDelta = strings.TrimSpace(delta.AppearanceDelta)
+	delta.AppearanceSummaryEN = SanitizeVisualPositivePrompt(strings.TrimSpace(delta.AppearanceSummaryEN))
+	delta.AppearanceSummaryZH = strings.TrimSpace(delta.AppearanceSummaryZH)
 	switch strings.TrimSpace(delta.TriggerReason) {
 	case domain.AvatarTriggerEquipmentChanged, domain.AvatarTriggerAppearanceChanged:
 		delta.TriggerReason = strings.TrimSpace(delta.TriggerReason)
 	default:
 		delta.TriggerReason = domain.AvatarTriggerEquipmentChanged
 	}
-	if !delta.HasChange || delta.NPCName == "" || delta.AppearanceDelta == "" {
+	if delta.HasChange && delta.AppearanceSummaryEN == "" && delta.AppearanceDelta != "" {
+		delta.AppearanceSummaryEN = SanitizeVisualPositivePrompt(delta.AppearanceDelta)
+	}
+	if !delta.HasChange || delta.NPCName == "" || (delta.AppearanceDelta == "" && delta.AppearanceSummaryEN == "") {
 		delta.HasChange = false
 	}
 	return &delta, nil
@@ -867,10 +949,14 @@ func DetectAvatarChangeHeuristicWithWorld(rc domain.RoomContext, roundText strin
 	if wp != nil {
 		pairs = wp.VisualPipeline.AvatarChangeDeltas
 	}
+	var zhCues []string
 	for _, pair := range pairs {
 		kw := strings.ToLower(strings.TrimSpace(pair.Keyword))
 		if kw != "" && strings.Contains(lower, kw) {
 			deltas = append(deltas, pair.English)
+			if containsNonASCII(pair.Keyword) {
+				zhCues = append(zhCues, pair.Keyword)
+			}
 			if pair.Reason == domain.AvatarTriggerAppearanceChanged {
 				reason = domain.AvatarTriggerAppearanceChanged
 			}
@@ -880,11 +966,18 @@ func DetectAvatarChangeHeuristicWithWorld(rc domain.RoomContext, roundText strin
 		return &AvatarChangeDelta{HasChange: false}
 	}
 
+	deltaEN := strings.Join(deltas, ", ")
+	summaryZH := ""
+	if len(zhCues) > 0 {
+		summaryZH = "身上可見：" + strings.Join(zhCues, "、")
+	}
 	return &AvatarChangeDelta{
-		HasChange:       true,
-		NPCName:         matchedNPC.Name,
-		TriggerReason:   reason,
-		AppearanceDelta: strings.Join(deltas, ", "),
+		HasChange:           true,
+		NPCName:             matchedNPC.Name,
+		TriggerReason:       reason,
+		AppearanceDelta:     deltaEN,
+		AppearanceSummaryEN: deltaEN,
+		AppearanceSummaryZH: summaryZH,
 	}
 }
 
@@ -934,8 +1027,8 @@ var medievalEquipmentTagTable = []domain.VisualKeywordPair{
 // BuildCharacterAppearanceSeedPromptWithWorld builds the immutable, visible-only physical core prompt
 // for a player character (gender, race, build, innate facial/hair traits; never age, hidden name, or mutable gear).
 func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterContext, wp *domain.WorldPack) string {
-	if existing := strings.TrimSpace(char.AppearanceSeedPrompt); existing != "" {
-		return SanitizeVisualPositivePrompt(existing)
+	if existing := SanitizeImmutableSeedPrompt(char.AppearanceSeedPrompt); existing != "" {
+		return existing
 	}
 
 	raceDesc := "human"
@@ -967,8 +1060,8 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 		parts = append(parts, bodyDesc)
 	}
 
-	// Include innate visible traits from English appearance notes (filtered of age/camera words)
-	if notesEN := SanitizeVisualPositivePrompt(char.VisibilityProfile.AppearanceNotesEN); notesEN != "" {
+	// Include innate visible traits from English appearance notes (filtered of mutable gear/age/camera words)
+	if notesEN := SanitizeImmutableSeedPrompt(char.VisibilityProfile.AppearanceNotesEN); notesEN != "" {
 		lowerNotes := strings.ToLower(notesEN)
 		if lowerNotes != "ordinary medieval traveler appearance" && !containsNonASCII(notesEN) {
 			parts = append(parts, notesEN)
@@ -976,12 +1069,14 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 	} else if wp != nil {
 		for _, pair := range wp.VisualPipeline.AppearanceTraitKeywords {
 			if pair.Keyword != "" && strings.Contains(char.VisibilityProfile.AppearanceNotes, pair.Keyword) {
-				parts = append(parts, pair.English)
+				if cleanTrait := SanitizeImmutableSeedPrompt(pair.English); cleanTrait != "" {
+					parts = append(parts, cleanTrait)
+				}
 			}
 		}
 	}
 
-	return SanitizeVisualPositivePrompt(prefix + " " + strings.Join(parts, ", "))
+	return SanitizeImmutableSeedPrompt(prefix + " " + strings.Join(parts, ", "))
 }
 
 // BuildCharacterAppearanceDelta returns the current mutable clothing/equipment/visible-condition summary

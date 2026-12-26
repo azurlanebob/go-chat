@@ -971,7 +971,7 @@ func (d *SceneDirector) ResolveCharacterStarTimestamp(ctx context.Context, chara
 func (d *SceneDirector) ProjectSidebarNPCs(ctx context.Context, rc domain.RoomContext, asOfStarTimestamp int64) []domain.NPC {
 	history := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, rc.CharacterID, asOfStarTimestamp, 15)
 	projected := ProjectSidebarNPCList(rc, history, domain.DefaultFocusNPCsCap)
-	return d.ProjectRoomNPCsForViewer(ctx, projected, asOfStarTimestamp)
+	return d.ProjectRoomNPCsForViewerAt(ctx, rc.WorldID, rc.CharacterID, projected, asOfStarTimestamp, d.primaryRoomLocale(rc.RoomID))
 }
 
 // EngageNPC promotes an in-scene Nearby NPC to Focus immediately when selected from the
@@ -1017,24 +1017,53 @@ func (d *SceneDirector) EngageNPC(ctx context.Context, roomID, npcID, characterI
 // ProjectRoomNPCsForViewer strips internal hidden fields and strictly truncates each NPC's
 // avatar timeline to effective_star_timestamp <= asOfStarTimestamp (causality isolation).
 func (d *SceneDirector) ProjectRoomNPCsForViewer(ctx context.Context, npcs []domain.NPC, asOfStarTimestamp int64) []domain.NPC {
+	return d.ProjectRoomNPCsForViewerAt(ctx, domain.DefaultWorldID, "", npcs, asOfStarTimestamp, domain.DefaultLocale)
+}
+
+// ProjectRoomNPCsForViewerAt projects <= T witnessed npc_identity and <= T npc_appearance
+// timelines for a specific viewer character & locale, strips hidden fields, and truncates
+// actor_avatars strictly to effective_star_timestamp <= asOfStarTimestamp.
+func (d *SceneDirector) ProjectRoomNPCsForViewerAt(
+	ctx context.Context,
+	worldID string,
+	viewerCharID string,
+	npcs []domain.NPC,
+	asOfStarTimestamp int64,
+	viewerLocale string,
+) []domain.NPC {
 	if len(npcs) == 0 {
 		return nil
 	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	ids := make([]string, 0, len(npcs))
+	for _, n := range npcs {
+		ids = append(ids, n.ID)
+	}
 	var avatarMap map[string][]domain.NPCAvatar
 	if d.avatarRepo != nil {
-		ids := make([]string, 0, len(npcs))
-		for _, n := range npcs {
-			ids = append(ids, n.ID)
-		}
 		if loaded, err := d.avatarRepo.ListNPCAvatarsBatch(ctx, ids, -1); err == nil {
 			avatarMap = loaded
 		}
+	}
+	var (
+		identityMap   map[string][]domain.WorldEntityState
+		appearanceMap map[string][]domain.WorldEntityState
+	)
+	if d.timelineRepo != nil {
+		identityMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCIdentity, ids, asOfStarTimestamp)
+		appearanceMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCAppearance, ids, asOfStarTimestamp)
 	}
 
 	out := make([]domain.NPC, 0, len(npcs))
 	for _, npc := range npcs {
 		if asOfStarTimestamp > 0 && npc.IsDynamic && npc.DiscoveredStarTimestamp > asOfStarTimestamp {
 			continue
+		}
+		if d.timelineRepo != nil {
+			npc.CaptureBaseIdentity()
+			ApplyNPCIdentityAndAppearanceProjection(&npc, identityMap[npc.ID], appearanceMap[npc.ID], viewerCharID, viewerLocale)
 		}
 		timeline := avatarMap[npc.ID]
 		if len(timeline) == 0 {
@@ -3001,7 +3030,8 @@ func (d *SceneDirector) runRoundWithChoreography(
 		}
 	}
 	if len(layer1.AllowedBeats) == 0 {
-		// Valid 0-NPC / no_reply turn: skip narrator and NPC turns without blocking user input
+		// Valid 0-NPC / no_reply turn: still run Layer 4 appearance/identity checks without blocking user input
+		d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, nil, wp)
 		return nil, nil
 	}
 
@@ -5533,7 +5563,8 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 	gen := d.avatarGen
 	up := d.uploader
 	d.mu.RUnlock()
-	if gen == nil || up == nil || d.avatarRepo == nil {
+	canGenerateImages := gen != nil && up != nil && d.avatarRepo != nil
+	if !canGenerateImages && d.timelineRepo == nil {
 		return
 	}
 	pack := resolveWorldPackPtr(wp)
@@ -5569,111 +5600,8 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 	d.startBgTask()
 	go func() {
 		defer d.finishBgTask()
-		tCtx, cancel := context.WithTimeout(checkCtx, d.effectiveLLMTimeout(15*time.Second))
+		tCtx, cancel := context.WithTimeout(checkCtx, d.effectiveLLMTimeout(20*time.Second))
 		defer cancel()
-
-		// 0. Lazy backfill missing initial portrait for active player character (with high priority)
-		if rcCopy.CharacterID != "" && d.knowledgeRepo != nil {
-			if existingCharAvs, err := d.avatarRepo.ListActorAvatars(tCtx, domain.ActorTypeCharacter, rcCopy.CharacterID, -1); err == nil && len(existingCharAvs) == 0 {
-				if charCtx, cErr := d.knowledgeRepo.GetCharacterVisibility(tCtx, rcCopy.CharacterID); cErr == nil && charCtx != nil {
-					effTs := rcCopy.Scene.StarTimestamp
-					if effTs <= 0 {
-						effTs = charCtx.CurrentStarTimestamp
-					}
-					effST := domain.StarTimeFromTimestamp(effTs)
-					if charCtx.StartingStarTime != nil {
-						effST = charCtx.StartingStarTime.Normalize()
-						if effTs <= 0 {
-							effTs = effST.ToTimestamp()
-						}
-					}
-					d.enqueueAvatarJob(avatarJob{
-						Kind:                   "actor_avatar",
-						ActorType:              domain.ActorTypeCharacter,
-						ActorID:                charCtx.ID,
-						PriorityHigh:           true,
-						RoomID:                 rcCopy.RoomID,
-						WorldID:                packCopy.ID,
-						Character:              *charCtx,
-						TriggerReason:          domain.AvatarTriggerInitialSpawn,
-						AppearanceDelta:        BuildCharacterAppearanceDelta(*charCtx, &packCopy),
-						EffectiveStarTime:      effST,
-						EffectiveStarTimestamp: effTs,
-						SourceMessageID:        lastMsgID,
-						SceneSnapshot:          rcCopy.Scene,
-					})
-				}
-			}
-		}
-
-		// 1. Check all present NPCs for missing initial avatars (initial_spawn / lazy backfill)
-		active := rcCopy.ActiveNPCs()
-		initialQueued := make(map[string]bool)
-		for _, npc := range active {
-			existing, err := d.avatarRepo.ListNPCAvatars(tCtx, npc.ID, -1)
-			if err == nil && len(existing) == 0 {
-				effTs := npc.DiscoveredStarTimestamp
-				if effTs == 0 {
-					effTs = rcCopy.Scene.StarTimestamp
-				}
-				effST := domain.StarTimeFromTimestamp(effTs)
-				initialDelta := strings.TrimSpace(npc.InitialAttireEN)
-				if initialDelta == "" {
-					initialDelta = strings.TrimSpace(npc.AppearanceSummary)
-				}
-				if d.enqueueAvatarJob(avatarJob{
-					RoomID:                 rcCopy.RoomID,
-					WorldID:                packCopy.ID,
-					NPC:                    npc,
-					TriggerReason:          domain.AvatarTriggerInitialSpawn,
-					AppearanceDelta:        initialDelta,
-					EffectiveStarTime:      effST,
-					EffectiveStarTimestamp: effTs,
-					SourceMessageID:        lastMsgID,
-					SceneSnapshot:          rcCopy.Scene,
-				}) {
-					initialQueued[npc.ID] = true
-				}
-			}
-		}
-
-		// 2. Check at most 1 persistent external appearance/equipment change per round
-		if !ShouldEvaluateAvatarChangeWithWorld(roundText, &packCopy) {
-			return
-		}
-
-		var delta *AvatarChangeDelta
-		if d.completer == nil {
-			delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
-		} else {
-			sysPrompt, userPrompt := BuildAvatarChangePromptsWithWorld(rcCopy, roundText, &packCopy)
-			llmCtx, llmCancel := context.WithTimeout(tCtx, d.effectiveLLMTimeout(8*time.Second))
-			rawJSON, err := d.completer.Complete(WithOllamaFormat(llmCtx, "json"), sysPrompt, userPrompt)
-			llmCancel()
-			if err == nil {
-				if parsed, pErr := ParseAvatarChangeDelta(rawJSON); pErr == nil {
-					delta = parsed
-				}
-			}
-			if delta == nil {
-				delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
-			}
-		}
-
-		if delta == nil || !delta.HasChange || delta.NPCName == "" || delta.AppearanceDelta == "" {
-			return
-		}
-
-		var matched *domain.NPC
-		for i := range active {
-			if isNPCAliasInList(active[i], []string{delta.NPCName}) {
-				matched = &active[i]
-				break
-			}
-		}
-		if matched == nil || initialQueued[matched.ID] {
-			return
-		}
 
 		effTs := rcCopy.Scene.StarTimestamp
 		effST := packCopy.DefaultStartTime()
@@ -5686,18 +5614,519 @@ func (d *SceneDirector) scheduleRoundAvatarCheckWithWorld(
 			effST = domain.StarTimeFromTimestamp(effTs)
 		}
 
-		d.enqueueAvatarJob(avatarJob{
-			RoomID:                 rcCopy.RoomID,
-			WorldID:                packCopy.ID,
-			NPC:                    *matched,
-			TriggerReason:          delta.TriggerReason,
-			AppearanceDelta:        delta.AppearanceDelta,
-			EffectiveStarTime:      effST,
-			EffectiveStarTimestamp: effTs,
-			SourceMessageID:        lastMsgID,
-			SceneSnapshot:          rcCopy.Scene,
-		})
+		// 0. Lazy backfill missing initial portrait for active player character (with high priority)
+		if canGenerateImages && rcCopy.CharacterID != "" && d.knowledgeRepo != nil {
+			if existingCharAvs, err := d.avatarRepo.ListActorAvatars(tCtx, domain.ActorTypeCharacter, rcCopy.CharacterID, -1); err == nil && len(existingCharAvs) == 0 {
+				if charCtx, cErr := d.knowledgeRepo.GetCharacterVisibility(tCtx, rcCopy.CharacterID); cErr == nil && charCtx != nil {
+					charEffTs := rcCopy.Scene.StarTimestamp
+					if charEffTs <= 0 {
+						charEffTs = charCtx.CurrentStarTimestamp
+					}
+					charEffST := domain.StarTimeFromTimestamp(charEffTs)
+					if charCtx.StartingStarTime != nil {
+						charEffST = charCtx.StartingStarTime.Normalize()
+						if charEffTs <= 0 {
+							charEffTs = charEffST.ToTimestamp()
+						}
+					}
+					d.enqueueAvatarJob(avatarJob{
+						Kind:                   "actor_avatar",
+						ActorType:              domain.ActorTypeCharacter,
+						ActorID:                charCtx.ID,
+						PriorityHigh:           true,
+						RoomID:                 rcCopy.RoomID,
+						WorldID:                packCopy.ID,
+						Character:              *charCtx,
+						TriggerReason:          domain.AvatarTriggerInitialSpawn,
+						AppearanceDelta:        BuildCharacterAppearanceDelta(*charCtx, &packCopy),
+						EffectiveStarTime:      charEffST,
+						EffectiveStarTimestamp: charEffTs,
+						SourceMessageID:        lastMsgID,
+						SceneSnapshot:          rcCopy.Scene,
+					})
+				}
+			}
+		}
+
+		// 1. Check all present NPCs for missing initial avatars (initial_spawn / lazy backfill)
+		active := rcCopy.ActiveNPCs()
+		initialQueued := make(map[string]bool)
+		if canGenerateImages {
+			for _, npc := range active {
+				existing, err := d.avatarRepo.ListNPCAvatars(tCtx, npc.ID, -1)
+				if err == nil && len(existing) == 0 {
+					initTs := npc.DiscoveredStarTimestamp
+					if initTs == 0 {
+						initTs = rcCopy.Scene.StarTimestamp
+					}
+					initST := domain.StarTimeFromTimestamp(initTs)
+					initialDelta := strings.TrimSpace(npc.InitialAttireEN)
+					if initialDelta == "" {
+						initialDelta = strings.TrimSpace(npc.AppearanceSummary)
+					}
+					if d.enqueueAvatarJob(avatarJob{
+						RoomID:                 rcCopy.RoomID,
+						WorldID:                packCopy.ID,
+						NPC:                    npc,
+						TriggerReason:          domain.AvatarTriggerInitialSpawn,
+						AppearanceDelta:        initialDelta,
+						EffectiveStarTime:      initST,
+						EffectiveStarTimestamp: initTs,
+						SourceMessageID:        lastMsgID,
+						SceneSnapshot:          rcCopy.Scene,
+					}) {
+						initialQueued[npc.ID] = true
+					}
+				}
+			}
+		}
+
+		// 2. Check at most 1 persistent external appearance/equipment change per round
+		if ShouldEvaluateAvatarChangeWithWorld(roundText, &packCopy) {
+			var delta *AvatarChangeDelta
+			if d.completer == nil {
+				delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
+			} else {
+				sysPrompt, userPrompt := BuildAvatarChangePromptsWithWorld(rcCopy, roundText, &packCopy)
+				llmCtx, llmCancel := context.WithTimeout(tCtx, d.effectiveLLMTimeout(8*time.Second))
+				rawJSON, err := d.completer.Complete(WithOllamaFormat(llmCtx, "json"), sysPrompt, userPrompt)
+				llmCancel()
+				if err == nil {
+					if parsed, pErr := ParseAvatarChangeDelta(rawJSON); pErr == nil {
+						delta = parsed
+					}
+				}
+				if delta == nil {
+					delta = DetectAvatarChangeHeuristicWithWorld(rcCopy, roundText, &packCopy)
+				}
+			}
+
+			if delta != nil && delta.HasChange && delta.NPCName != "" {
+				var matched *domain.NPC
+				for i := range active {
+					if isNPCAliasInList(active[i], []string{delta.NPCName}) {
+						matched = &active[i]
+						break
+					}
+				}
+				if matched != nil {
+					// Immediately persist <= T npc_appearance summary & broadcast 0s update (decoupled from image queue/quota)
+					d.persistAndBroadcastNPCAppearance(tCtx, rcCopy, *matched, delta, effST, effTs, lastMsgID, &packCopy)
+
+					if canGenerateImages && !initialQueued[matched.ID] && delta.AppearanceDelta != "" {
+						d.enqueueAvatarJob(avatarJob{
+							RoomID:                 rcCopy.RoomID,
+							WorldID:                packCopy.ID,
+							NPC:                    *matched,
+							TriggerReason:          delta.TriggerReason,
+							AppearanceDelta:        delta.AppearanceDelta,
+							EffectiveStarTime:      effST,
+							EffectiveStarTimestamp: effTs,
+							SourceMessageID:        lastMsgID,
+							SceneSnapshot:          rcCopy.Scene,
+						})
+					}
+				}
+			}
+		}
+
+		// 3. Evaluate NPC dynamic naming / renaming / true-name revelation from full round context
+		d.evaluateAndPersistNPCIdentityChange(tCtx, rcCopy, roundText, effST, effTs, lastMsgID, &packCopy)
 	}()
+}
+
+func (d *SceneDirector) persistAndBroadcastNPCAppearance(
+	ctx context.Context,
+	rc domain.RoomContext,
+	npc domain.NPC,
+	delta *AvatarChangeDelta,
+	effST domain.StarTime,
+	effTs int64,
+	lastMsgID string,
+	wp *domain.WorldPack,
+) {
+	if delta == nil || !delta.HasChange {
+		return
+	}
+	summaryEN := SanitizeVisualPositivePrompt(strings.TrimSpace(delta.AppearanceSummaryEN))
+	if summaryEN == "" {
+		summaryEN = SanitizeVisualPositivePrompt(strings.TrimSpace(delta.AppearanceDelta))
+	}
+	summaryZH := strings.TrimSpace(delta.AppearanceSummaryZH)
+	if summaryEN == "" && summaryZH == "" {
+		return
+	}
+	if summaryEN == "" && summaryZH != "" {
+		if t := d.getTranslator(); t != nil {
+			tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
+			if tr, err := t.Translate(tCtx, summaryZH, "zh-TW", domain.DefaultLocale); err == nil && strings.TrimSpace(tr) != "" {
+				summaryEN = SanitizeVisualPositivePrompt(strings.TrimSpace(tr))
+			}
+			tCancel()
+		}
+		if summaryEN == "" {
+			summaryEN = summaryZH
+		}
+	}
+
+	translations := map[string]string{
+		domain.DefaultLocale: summaryEN,
+	}
+	if summaryZH != "" {
+		translations["zh-TW"] = summaryZH
+	}
+	activeLocales := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+	var toTranslate []string
+	for _, loc := range activeLocales {
+		if strings.TrimSpace(translations[loc]) == "" {
+			toTranslate = append(toTranslate, loc)
+		}
+	}
+	if t := d.getTranslator(); t != nil && len(toTranslate) > 0 && summaryEN != "" {
+		glossary := d.buildRoomGlossary(ctx, rc, nil, wp)
+		for loc, tr := range d.translateToLocalesWithWorldAndGlossary(ctx, t, summaryEN, domain.DefaultLocale, toTranslate, wp, glossary) {
+			if strings.TrimSpace(tr) != "" {
+				translations[loc] = strings.TrimSpace(tr)
+			}
+		}
+	}
+
+	srcLocale := domain.DefaultLocale
+	summaryOrig := summaryEN
+	if summaryZH != "" {
+		srcLocale = "zh-TW"
+		summaryOrig = summaryZH
+	}
+
+	worldID := fallbackStr(rc.WorldID, wp.ID)
+	if d.timelineRepo != nil {
+		_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+			WorldID:            worldID,
+			EntityType:         domain.EntityTypeNPCAppearance,
+			EntityID:           npc.ID,
+			TargetStatus:       domain.EntityStatusAppearanceUpdated,
+			PrerequisiteStatus: "",
+			StatePayload: map[string]any{
+				"appearance_summary_en": summaryEN,
+				"appearance_summary":    summaryOrig,
+				"translations":          translations,
+				"appearance_delta":      delta.AppearanceDelta,
+				"trigger_reason":        delta.TriggerReason,
+			},
+			SummaryEN:              summaryEN,
+			SummaryOriginal:        summaryOrig,
+			SummaryTranslations:    translations,
+			SourceLocale:           srcLocale,
+			IsMajorEvent:           false,
+			EffectiveStarTime:      &effST,
+			EffectiveStarTimestamp: effTs,
+			CausalCharacterID:      rc.CharacterID,
+			SourceMessageID:        lastMsgID,
+		})
+	}
+
+	roomLoc := d.primaryRoomLocale(rc.RoomID)
+	displaySummary := translations[domain.NormalizeLocale(roomLoc)]
+	if displaySummary == "" {
+		displaySummary = fallbackStr(summaryOrig, summaryEN)
+	}
+
+	d.mu.Lock()
+	d.updateRoomSessionsLocked(rc.RoomID, func(sess *domain.RoomContext) {
+		if sess.Scene.StarTimestamp > 0 && effTs > 0 && sess.Scene.StarTimestamp < effTs {
+			return
+		}
+		for i := range sess.NPCs {
+			if sess.NPCs[i].ID == npc.ID {
+				sess.NPCs[i].CaptureBaseIdentity()
+				sess.NPCs[i].AppearanceSummary = displaySummary
+				sess.NPCs[i].AppearanceTranslations = cloneStringMap(translations)
+			}
+		}
+	})
+	d.mu.Unlock()
+
+	if d.cache != nil {
+		_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
+	}
+
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:                   "npc.appearance.updated",
+		RoomID:                 rc.RoomID,
+		NPCID:                  npc.ID,
+		SenderID:               npc.ID,
+		AppearanceSummary:      displaySummary,
+		AppearanceTranslations: translations,
+		EffectiveStarTimestamp: effTs,
+		CreatedAt:              time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (d *SceneDirector) evaluateAndPersistNPCIdentityChange(
+	ctx context.Context,
+	rc domain.RoomContext,
+	roundText string,
+	effST domain.StarTime,
+	effTs int64,
+	lastMsgID string,
+	wp *domain.WorldPack,
+) {
+	active := rc.ActiveNPCs()
+	if !ShouldEvaluateNPCNaming(roundText, active) {
+		return
+	}
+
+	var idDelta *NPCIdentityChangeDelta
+	if d.completer == nil {
+		idDelta = DetectNPCIdentityChangeHeuristicWithWorld(rc, roundText, wp)
+	} else {
+		sysPrompt, userPrompt := BuildNPCIdentityChangePromptsWithWorld(rc, roundText, wp)
+		llmCtx, llmCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
+		rawJSON, err := d.completer.Complete(WithOllamaFormat(llmCtx, "json"), sysPrompt, userPrompt)
+		llmCancel()
+		if err == nil {
+			if parsed, pErr := ParseNPCIdentityDelta(rawJSON); pErr == nil {
+				idDelta = parsed
+			}
+		}
+		if idDelta == nil {
+			idDelta = DetectNPCIdentityChangeHeuristicWithWorld(rc, roundText, wp)
+		}
+	}
+
+	if idDelta == nil || !idDelta.HasChange || !idDelta.Accepted || idDelta.NewName == "" {
+		return
+	}
+
+	if IsOutOfWorldNPCName(idDelta.NewName, wp) || (idDelta.CanonicalName != "" && IsOutOfWorldNPCName(idDelta.CanonicalName, wp)) {
+		return
+	}
+
+	var target *domain.NPC
+	for i := range active {
+		if idDelta.TargetNPCID != "" && active[i].ID == idDelta.TargetNPCID {
+			target = &active[i]
+			break
+		}
+	}
+	if target == nil && idDelta.TargetNPCName != "" {
+		for i := range active {
+			if isNPCAliasInList(active[i], []string{idDelta.TargetNPCName}) {
+				target = &active[i]
+				break
+			}
+		}
+	}
+	if target == nil {
+		return
+	}
+
+	newName := strings.TrimSpace(idDelta.NewName)
+	if strings.EqualFold(newName, target.Name) {
+		return
+	}
+
+	canonicalName := strings.TrimSpace(idDelta.CanonicalName)
+	if canonicalName == "" {
+		if isPureASCII(newName) {
+			canonicalName = newName
+		} else if t := d.getTranslator(); t != nil {
+			tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(8*time.Second))
+			if tr, err := t.Translate(tCtx, newName, "zh-TW", domain.DefaultLocale); err == nil && strings.TrimSpace(tr) != "" {
+				canonicalName = strings.TrimSpace(tr)
+			}
+			tCancel()
+		}
+		if canonicalName == "" {
+			canonicalName = newName
+		}
+	}
+
+	translations := make(map[string]string, 12)
+	for k, v := range idDelta.Translations {
+		if strings.TrimSpace(v) != "" {
+			translations[domain.NormalizeLocale(k)] = strings.TrimSpace(v)
+		}
+	}
+	translations[domain.DefaultLocale] = canonicalName
+	roomLoc := domain.NormalizeLocale(d.primaryRoomLocale(rc.RoomID))
+	if !isPureASCII(newName) {
+		if roomLoc == "" || roomLoc == domain.DefaultLocale {
+			translations["zh-TW"] = newName
+		} else {
+			translations[roomLoc] = newName
+		}
+	}
+	activeLocales := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
+	var toTranslate []string
+	for _, loc := range activeLocales {
+		if strings.TrimSpace(translations[loc]) == "" {
+			toTranslate = append(toTranslate, loc)
+		}
+	}
+	if t := d.getTranslator(); t != nil && len(toTranslate) > 0 && canonicalName != "" {
+		for loc, tr := range d.translateToLocalesWithWorld(ctx, t, canonicalName, domain.DefaultLocale, toTranslate, wp) {
+			if strings.TrimSpace(tr) != "" {
+				translations[loc] = strings.TrimSpace(tr)
+			}
+		}
+	}
+
+	aliasSeen := make(map[string]struct{})
+	var aliases []string
+	addAlias := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		k := strings.ToLower(v)
+		if _, ok := aliasSeen[k]; ok {
+			return
+		}
+		aliasSeen[k] = struct{}{}
+		aliases = append(aliases, v)
+	}
+	target.CaptureBaseIdentity()
+	addAlias(target.BaseName)
+	addAlias(target.BaseCanonicalName)
+	for _, tr := range target.BaseTranslations {
+		addAlias(tr)
+	}
+	addAlias(target.Name)
+	addAlias(target.CanonicalName)
+	for _, tr := range target.Translations {
+		addAlias(tr)
+	}
+	for _, a := range target.Aliases {
+		addAlias(a)
+	}
+
+	witnessSeen := make(map[string]struct{})
+	var witnesses []string
+	addWitness := func(cid string) {
+		clean := strings.TrimSpace(cid)
+		if clean == "" {
+			return
+		}
+		if _, ok := witnessSeen[clean]; ok {
+			return
+		}
+		witnessSeen[clean] = struct{}{}
+		witnesses = append(witnesses, clean)
+	}
+	addWitness(rc.CharacterID)
+	if rc.CharacterID != "" {
+		if _, members := d.getCircleMembers(rc.RoomID, rc.CharacterID); len(members) > 0 {
+			for _, mid := range members {
+				addWitness(mid)
+			}
+		}
+	}
+
+	worldID := fallbackStr(rc.WorldID, wp.ID)
+	if d.timelineRepo != nil {
+		_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+			WorldID:            worldID,
+			EntityType:         domain.EntityTypeNPCIdentity,
+			EntityID:           target.ID,
+			TargetStatus:       domain.EntityStatusNamed,
+			PrerequisiteStatus: "",
+			StatePayload: map[string]any{
+				"name":                  newName,
+				"canonical_name":        canonicalName,
+				"translations":          translations,
+				"aliases":               aliases,
+				"naming_source":         idDelta.NamingSource,
+				"witness_character_ids": witnesses,
+			},
+			SummaryEN:              fmt.Sprintf("%s became known as %s.", target.DisplayCanonicalName(), canonicalName),
+			SummaryOriginal:        fmt.Sprintf("%s 被正式稱呼為「%s」。", target.Name, newName),
+			SourceLocale:           fallbackStr(roomLoc, "zh-TW"),
+			IsMajorEvent:           false,
+			EffectiveStarTime:      &effST,
+			EffectiveStarTimestamp: effTs,
+			CausalCharacterID:      rc.CharacterID,
+			SourceMessageID:        lastMsgID,
+		})
+	}
+
+	var updatedNameTimeline []domain.NPCIdentityTimelineEntry
+	d.mu.Lock()
+	d.updateRoomSessionsLocked(rc.RoomID, func(sess *domain.RoomContext) {
+		if len(witnesses) > 0 && !isViewerInWitnesses(sess.CharacterID, witnesses) {
+			return
+		}
+		if sess.Scene.StarTimestamp > 0 && effTs > 0 && sess.Scene.StarTimestamp < effTs {
+			return
+		}
+		for i := range sess.NPCs {
+			if sess.NPCs[i].ID == target.ID {
+				sess.NPCs[i].CaptureBaseIdentity()
+				if len(sess.NPCs[i].NameTimeline) == 0 {
+					sess.NPCs[i].NameTimeline = []domain.NPCIdentityTimelineEntry{
+						{
+							EffectiveStarTimestamp: 0,
+							Name:                   sess.NPCs[i].BaseName,
+							CanonicalName:          sess.NPCs[i].BaseCanonicalName,
+							Translations:           cloneStringMap(sess.NPCs[i].BaseTranslations),
+						},
+					}
+				}
+				sess.NPCs[i].NameTimeline = append(sess.NPCs[i].NameTimeline, domain.NPCIdentityTimelineEntry{
+					EffectiveStarTimestamp: effTs,
+					Name:                   newName,
+					CanonicalName:          canonicalName,
+					Translations:           cloneStringMap(translations),
+					Aliases:                append([]string(nil), aliases...),
+					SourceMessageID:        lastMsgID,
+				})
+				sess.NPCs[i].Name = newName
+				sess.NPCs[i].CanonicalName = canonicalName
+				sess.NPCs[i].Translations = cloneStringMap(translations)
+				sess.NPCs[i].Aliases = append([]string(nil), aliases...)
+				updatedNameTimeline = append([]domain.NPCIdentityTimelineEntry(nil), sess.NPCs[i].NameTimeline...)
+			}
+		}
+	})
+	d.mu.Unlock()
+
+	if len(updatedNameTimeline) == 0 {
+		updatedNameTimeline = []domain.NPCIdentityTimelineEntry{
+			{
+				EffectiveStarTimestamp: 0,
+				Name:                   target.BaseName,
+				CanonicalName:          target.BaseCanonicalName,
+				Translations:           cloneStringMap(target.BaseTranslations),
+			},
+			{
+				EffectiveStarTimestamp: effTs,
+				Name:                   newName,
+				CanonicalName:          canonicalName,
+				Translations:           cloneStringMap(translations),
+				Aliases:                append([]string(nil), aliases...),
+				SourceMessageID:        lastMsgID,
+			},
+		}
+	}
+
+	if d.cache != nil {
+		_ = d.cache.InvalidateRoom(ctx, rc.RoomID)
+	}
+
+	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
+		Type:                   "npc.identity.updated",
+		RoomID:                 rc.RoomID,
+		NPCID:                  target.ID,
+		SenderID:               target.ID,
+		SenderName:             newName,
+		CanonicalName:          canonicalName,
+		Translations:           translations,
+		Aliases:                aliases,
+		NameTimeline:           updatedNameTimeline,
+		WitnessCharacterIDs:    witnesses,
+		EffectiveStarTimestamp: effTs,
+		CreatedAt:              time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func hasCharacterVisualChange(changes []domain.CharacterCardChange) bool {

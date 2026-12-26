@@ -23,10 +23,10 @@ func DefaultMedievalWorldPack() WorldPack {
 			NarratorStyle:              "簡潔優美、富畫面感的奇幻小說旁白",
 			CausalityInterventionStyle: "突降傾盆大雨澆熄火把、巡邏衛兵及時制止、木頭受潮點不著等完全沉浸且無法反抗的世界規則自然阻擋",
 			ForbiddenConcepts: []string{
-				"機器人", "機械人", "賽博", "手機", "電腦", "駭客", "外星人", "太空船", "宇宙飛船",
+				"機器人", "機械人", "機甲", "高達", "鋼彈", "賽博", "手機", "電腦", "駭客", "外星人", "太空船", "宇宙飛船",
 				"雷射槍", "衝鋒槍", "手槍", "汽車", "飛機", "電視", "網路", "程式",
 				"坦克", "虎式坦克", "戰車", "重火砲", "榴彈砲", "核武", "核彈", "核武器",
-				"robot", "cyborg", "smartphone", "computer", "spaceship", "laser gun", "alien",
+				"robot", "mecha", "gundam", "cyborg", "smartphone", "computer", "spaceship", "laser gun", "alien",
 				"tank", "tiger tank", "panzer", "artillery", "nuclear weapon", "machine gun", "assault rifle", "handgun", "rifle",
 			},
 			NonLocationNouns: []string{

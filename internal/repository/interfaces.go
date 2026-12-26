@@ -182,6 +182,7 @@ type WorldTimelineRepository interface {
 	AppendLocationVisual(ctx context.Context, vis domain.LocationVisual) error
 	ListNPCGoalStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error)
 	ListNPCTimelineStatesAt(ctx context.Context, worldID string, npcIDs []string, asOfStarTs int64) (map[string]domain.WorldEntityState, error)
+	ListEntityTimelineStates(ctx context.Context, worldID, entityType string, entityIDs []string, maxStarTs int64) (map[string][]domain.WorldEntityState, error)
 }
 
 // LLMLogRepository persists 7-day retention LLM debug traces for prompt/raw JSON replay and latency diagnosis.

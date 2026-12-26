@@ -921,6 +921,64 @@ func (r *TiDBMessageRepository) ListNPCTimelineStatesAt(ctx context.Context, wor
 	return out, nil
 }
 
+func (r *TiDBMessageRepository) ListEntityTimelineStates(ctx context.Context, worldID, entityType string, entityIDs []string, maxStarTs int64) (map[string][]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	out := make(map[string][]domain.WorldEntityState)
+	cleanIDs := make([]string, 0, len(entityIDs))
+	seen := make(map[string]struct{}, len(entityIDs))
+	for _, id := range entityIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		cleanIDs = append(cleanIDs, trimmed)
+	}
+	if len(cleanIDs) == 0 || strings.TrimSpace(entityType) == "" {
+		return out, nil
+	}
+
+	placeholders := strings.Repeat("?,", len(cleanIDs)-1) + "?"
+	args := make([]any, 0, len(cleanIDs)+3)
+	args = append(args, worldID, entityType)
+	for _, id := range cleanIDs {
+		args = append(args, id)
+	}
+	timeClause := ""
+	if maxStarTs >= 0 {
+		timeClause = " AND effective_star_timestamp <= ?"
+		args = append(args, maxStarTs)
+	}
+
+	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, world_id, entity_type, entity_id, status, COALESCE(prerequisite_status, ''),
+		       state_payload, COALESCE(summary_en, ''), COALESCE(summary_original, ''), summary_translations,
+		       COALESCE(source_locale, 'en'), is_major_event, effective_star_time, effective_star_timestamp,
+		       COALESCE(causal_character_id, ''), COALESCE(source_message_id, ''), created_at
+		FROM world_entity_states
+		WHERE world_id = ? AND entity_type = ? AND entity_id IN (%s)%s
+		ORDER BY effective_star_timestamp ASC, id ASC
+	`, placeholders, timeClause), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		st, scanErr := scanEntityStateRow(rows)
+		if scanErr != nil {
+			continue
+		}
+		out[st.EntityID] = append(out[st.EntityID], st)
+	}
+	return out, rows.Err()
+}
+
 func scanLocationRow(scanner interface{ Scan(dest ...any) error }) (domain.Location, error) {
 	var (
 		loc      domain.Location

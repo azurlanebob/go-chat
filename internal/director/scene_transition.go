@@ -1142,6 +1142,13 @@ func ApplySceneTransitionToRoomWithWorld(
 				mobProfile = domain.RollCreatureMobilityProfile(resolvedRace, name+" "+spec.AppearanceSummary, npcID, wp)
 			}
 
+			rawSeedEN := strings.TrimSpace(spec.AppearanceSeedEN)
+			initAttireEN := strings.TrimSpace(spec.InitialAttireEN)
+			if initAttireEN == "" && rawSeedEN != "" {
+				initAttireEN = ExtractMutableVisualCues(rawSeedEN)
+			}
+			cleanSeedEN := SanitizeImmutableSeedPrompt(rawSeedEN)
+
 			newNPC := domain.NPC{
 				ID:                        npcID,
 				WorldID:                   worldID,
@@ -1168,8 +1175,8 @@ func ApplySceneTransitionToRoomWithWorld(
 				ActiveUntilStarTimestamp:  activeUntilTs,
 				HomeLocation:              targetLoc,
 				AppearanceSummary:         fallbackStr(spec.AppearanceSummary, fmt.Sprintf("出現在%s的%s", targetLoc, name)),
-				AppearanceSeedPrompt:      strings.TrimSpace(spec.AppearanceSeedEN),
-				InitialAttireEN:           strings.TrimSpace(spec.InitialAttireEN),
+				AppearanceSeedPrompt:      cleanSeedEN,
+				InitialAttireEN:           initAttireEN,
 				VisualSeed:                DeriveVisualSeed(npcID),
 				IsDynamic:                 true,
 				SpawnedRoomID:             rc.RoomID,
@@ -1191,6 +1198,8 @@ func ApplySceneTransitionToRoomWithWorld(
 				}
 			}
 			if newNPC.AppearanceSeedPrompt == "" {
+				newNPC.AppearanceSeedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(newNPC, wp)
+			} else {
 				newNPC.AppearanceSeedPrompt = BuildDefaultAppearanceSeedPromptWithWorld(newNPC, wp)
 			}
 			rc.NPCs = append(rc.NPCs, newNPC)

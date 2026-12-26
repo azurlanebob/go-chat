@@ -73,7 +73,9 @@ func IsValidEntityStateTransition(entityType, current, target string) bool {
 	}
 	if entityType == domain.EntityTypeLocationWeather ||
 		entityType == domain.EntityTypeLocationTenancy ||
-		entityType == domain.EntityTypeMountCooldown {
+		entityType == domain.EntityTypeMountCooldown ||
+		entityType == domain.EntityTypeNPCIdentity ||
+		entityType == domain.EntityTypeNPCAppearance {
 		return true
 	}
 	if entityType == domain.EntityTypeNPC {
@@ -246,6 +248,13 @@ func EvaluateBidirectionalTransition(
 			PastContradiction: true,
 			CurrentStatusAtT:  currentStatus,
 			ConflictingState:  pastState,
+		}
+	}
+
+	if req.EntityType == domain.EntityTypeNPCIdentity || req.EntityType == domain.EntityTypeNPCAppearance {
+		return EntityStateTransitionResult{
+			Approved:         true,
+			CurrentStatusAtT: currentStatus,
 		}
 	}
 

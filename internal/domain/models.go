@@ -366,13 +366,24 @@ func NormalizeSizeTier(raw string) string {
 	}
 }
 
+type NPCIdentityTimelineEntry struct {
+	EffectiveStarTimestamp int64             `json:"effective_star_timestamp"`
+	Name                   string            `json:"name"`
+	CanonicalName          string            `json:"canonical_name,omitempty"`
+	Translations           map[string]string `json:"translations,omitempty"`
+	Aliases                []string          `json:"aliases,omitempty"`
+	SourceMessageID        string            `json:"source_message_id,omitempty"`
+}
+
 type NPC struct {
-	ID                         string                 `json:"id"`
-	WorldID                    string                 `json:"world_id,omitempty"`
-	CanonicalName              string                 `json:"canonical_name,omitempty"`
-	Name                       string                 `json:"name"`
-	Translations               map[string]string      `json:"translations,omitempty"`
-	Race                       string                 `json:"race,omitempty"`
+	ID                         string                     `json:"id"`
+	WorldID                    string                     `json:"world_id,omitempty"`
+	CanonicalName              string                     `json:"canonical_name,omitempty"`
+	Name                       string                     `json:"name"`
+	Translations               map[string]string          `json:"translations,omitempty"`
+	Aliases                    []string                   `json:"aliases,omitempty"`
+	NameTimeline               []NPCIdentityTimelineEntry `json:"name_timeline,omitempty"`
+	Race                       string                     `json:"race,omitempty"`
 	Gender                     string                 `json:"gender,omitempty"`
 	BodyType                   string                 `json:"body_type,omitempty"`
 	SizeTier                   string                 `json:"size_tier,omitempty"`
@@ -402,6 +413,7 @@ type NPC struct {
 	ActiveUntilStarTimestamp   int64                  `json:"active_until_star_timestamp,omitempty"`
 	HomeLocation               string                 `json:"home_location,omitempty"`
 	AppearanceSummary          string                 `json:"appearance_summary,omitempty"`
+	AppearanceTranslations     map[string]string      `json:"appearance_translations,omitempty"`
 	AppearanceSeedPrompt       string                 `json:"appearance_seed_prompt,omitempty"`
 	InitialAttireEN            string                 `json:"initial_attire_en,omitempty"`
 	VisualSeed                 int64                  `json:"visual_seed,omitempty"`
@@ -423,6 +435,44 @@ type NPC struct {
 	EngagedOrder              int64  `json:"-"`
 	DepartedFromLocation      string `json:"-"`
 	DepartedToLocation        string `json:"-"`
+
+	// Immutable baseline snapshot captured prior to <= T timeline projection so re-projection
+	// across different viewer timestamps/locales never mutates or leaks future identity/appearance.
+	BaseIdentityCaptured  bool              `json:"-"`
+	BaseName              string            `json:"-"`
+	BaseCanonicalName     string            `json:"-"`
+	BaseTranslations      map[string]string `json:"-"`
+	BaseAppearanceSummary string            `json:"-"`
+}
+
+// CaptureBaseIdentity freezes the NPC's immutable initial identity and appearance baseline once
+// before any <= T projection overrides are applied.
+func (n *NPC) CaptureBaseIdentity() {
+	if n == nil || n.BaseIdentityCaptured {
+		return
+	}
+	n.BaseIdentityCaptured = true
+	if len(n.NameTimeline) > 0 && n.NameTimeline[0].EffectiveStarTimestamp == 0 && strings.TrimSpace(n.NameTimeline[0].Name) != "" {
+		n.BaseName = n.NameTimeline[0].Name
+		n.BaseCanonicalName = n.NameTimeline[0].CanonicalName
+		n.BaseAppearanceSummary = n.AppearanceSummary
+		if len(n.NameTimeline[0].Translations) > 0 {
+			n.BaseTranslations = make(map[string]string, len(n.NameTimeline[0].Translations))
+			for k, v := range n.NameTimeline[0].Translations {
+				n.BaseTranslations[k] = v
+			}
+		}
+		return
+	}
+	n.BaseName = n.Name
+	n.BaseCanonicalName = n.CanonicalName
+	n.BaseAppearanceSummary = n.AppearanceSummary
+	if len(n.Translations) > 0 {
+		n.BaseTranslations = make(map[string]string, len(n.Translations))
+		for k, v := range n.Translations {
+			n.BaseTranslations[k] = v
+		}
+	}
 }
 
 // ResolveAvatarAt filters an actor's append-only avatar timeline strictly to
@@ -852,6 +902,10 @@ func (n NPC) AllNames() []string {
 		add(tr)
 		add(extractShortNPCName(tr))
 	}
+	for _, al := range n.Aliases {
+		add(al)
+		add(extractShortNPCName(al))
+	}
 	return out
 }
 
@@ -1198,6 +1252,40 @@ func (rc RoomContext) Clone() RoomContext {
 			}
 			copied.Translations = trCopy
 		}
+		if len(npc.BaseTranslations) > 0 {
+			btrCopy := make(map[string]string, len(npc.BaseTranslations))
+			for k, v := range npc.BaseTranslations {
+				btrCopy[k] = v
+			}
+			copied.BaseTranslations = btrCopy
+		}
+		if len(npc.AppearanceTranslations) > 0 {
+			atrCopy := make(map[string]string, len(npc.AppearanceTranslations))
+			for k, v := range npc.AppearanceTranslations {
+				atrCopy[k] = v
+			}
+			copied.AppearanceTranslations = atrCopy
+		}
+		if len(npc.Aliases) > 0 {
+			copied.Aliases = append([]string(nil), npc.Aliases...)
+		}
+		if len(npc.NameTimeline) > 0 {
+			ntCopy := make([]NPCIdentityTimelineEntry, len(npc.NameTimeline))
+			for idx, ent := range npc.NameTimeline {
+				ntCopy[idx] = ent
+				if len(ent.Translations) > 0 {
+					tCopy := make(map[string]string, len(ent.Translations))
+					for k, v := range ent.Translations {
+						tCopy[k] = v
+					}
+					ntCopy[idx].Translations = tCopy
+				}
+				if len(ent.Aliases) > 0 {
+					ntCopy[idx].Aliases = append([]string(nil), ent.Aliases...)
+				}
+			}
+			copied.NameTimeline = ntCopy
+		}
 		if len(npc.Avatars) > 0 {
 			copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
 		}
@@ -1319,8 +1407,14 @@ type WSEvent struct {
 	SenderAvatarURL        string                   `json:"sender_avatar_url,omitempty"`
 	ActorType              string                   `json:"actor_type,omitempty"`
 	ActorID                string                   `json:"actor_id,omitempty"`
-	NPCID                  string                   `json:"npc_id,omitempty"`
-	Avatar                 *ActorAvatar             `json:"avatar,omitempty"`
+	NPCID                  string                     `json:"npc_id,omitempty"`
+	CanonicalName          string                     `json:"canonical_name,omitempty"`
+	Aliases                []string                   `json:"aliases,omitempty"`
+	NameTimeline           []NPCIdentityTimelineEntry `json:"name_timeline,omitempty"`
+	AppearanceSummary      string                     `json:"appearance_summary,omitempty"`
+	AppearanceTranslations map[string]string          `json:"appearance_translations,omitempty"`
+	WitnessCharacterIDs    []string                   `json:"witness_character_ids,omitempty"`
+	Avatar                 *ActorAvatar               `json:"avatar,omitempty"`
 	AvatarURL              string                   `json:"avatar_url,omitempty"`
 	LocationID             string                   `json:"location_id,omitempty"`
 	LocationVisual         *LocationVisual          `json:"location_visual,omitempty"`
