@@ -26,6 +26,8 @@ type SpawnedNPCSpec struct {
 	InitialAttireEN   string   `json:"initial_attire_en,omitempty"`
 	PersonaPrompt     string   `json:"persona_prompt"`
 	SpeakingStyle     string   `json:"speaking_style"`
+	OutwardDemeanor   string   `json:"outward_demeanor,omitempty"`
+	InnerMotivation   string   `json:"inner_motivation,omitempty"`
 	LifeGoal          string   `json:"life_goal"`
 	SuspicionLevel    int      `json:"suspicion_level"`
 	Traits            []string `json:"traits"`
@@ -240,7 +242,9 @@ func BuildSceneTransitionPromptsWithWorld(
    - 先檢查「同區近期互動或暫時離場的 NPC」名單：若玩家描述的對象（如「精靈依然在門口等」）其實是名單中既有的 NPC（例如「美麗的精靈」），**嚴禁建立重複新角**，請將該既有 NPC 的 id 填入 reactivated_npc_ids（若玩家有對話或等候回應，亦將其名稱填入 engaged_npc_names / responding_npc_names），spawned_npcs 留空 []！
    - 只有在確認該人物／生物尚未存在於「目前在場 NPC」與「暫時離場 NPC」名單時，才建立新項目填入 spawned_npcs！
    - **重要補建規則**：即使某位人物在前幾輪「最近對話」中已經被提及過、但尚未列於「目前在場／暫時離場」名單中，只要本輪玩家對其打招呼、搭話、互動或等待回應，都**必須**立即為其建立 spawned_npcs，並將其名稱填入 engaged_npc_names！
-   - **智慧角色 vs 非人生物（creature）**：若登場對象是動物、寵物、坐騎或野獸（如狗、馬、狼等），必須設 entity_kind="creature"、can_speak=false、race 填入對應生物種族（「狗」／「馬」／「野獸」），rpg_class 留空 ""，絕不可填「人類」！
+   - **智慧能力 vs 外觀形態（徹底解耦）**：
+     - **凡俗非智慧生物／動物（creature）**：若登場對象是無智慧的普通動物、寵物、坐騎或野獸（如狗、馬、普通野狼），必須設 entity_kind="creature"、can_speak=false、race 填入對應生物種族（「狗」／「馬」／「野獸」），rpg_class 留空 ""，絕不可填「人類」！outward_demeanor 填純感官外在習性（如「豎耳低鳴、夾尾警戒」），inner_motivation 填極簡非擬人化動物本能（如 "guarded of unfamiliar scent; seeks food"）。
+     - **非人形智慧存在（sentient + can_speak=true）**：若登場對象外貌非人形（如狼形風精靈、會說話的元素靈體或奇幻異獸），但具備智慧與說話能力，必須設 entity_kind="sentient"、can_speak=true、race 填入其真實奇幻種族（如「風精靈」），不可誤設為啞巴 creature，且 appearance_seed_en 與 initial_attire_en 必須忠實描寫其非人形／靈體形態，嚴禁硬塞 "humanoid"、"woman/man" 或人類服飾！
    - **常駐居民 vs 流動過客（mobility）**：動態登場的酒客、路人、旅人、街頭動物一律設 mobility="transient"，並依情境填入 active_time_slots（例如酒客主要活躍於 ["黃昏","深夜"]，日常路人或動物可填 ["清晨","正午","黃昏","深夜"]）；僅與特定據點永久綁定的核心店主／鐵匠等設 "anchored"。
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
    - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力。
@@ -271,12 +275,14 @@ func BuildSceneTransitionPromptsWithWorld(
       "active_time_slots": ["黃昏", "深夜"],
       "age": 28,
       "rpg_class": "%s",
-      "appearance_summary": "肉眼可見外觀簡述（含膚色、體格、服飾或未著衣狀態、隨身武器與族群風格）",
-      "appearance_seed_en": "TEXT-TO-IMAGE PHOTOGRAPHY PROMPT — IMMUTABLE physical body traits ONLY for face/body consistency: MUST begin with explicit gender and race (e.g. 'female human woman' or 'male half-elf man'), then height/build, skin tone, facial features, eye color, hair color/style, permanent scars/tattoos. STRICTLY NO age numbers or age phrases (no '28-year-old', 'in her thirties', etc.), NO abstract prose, and STRICTLY NO clothing, armor, robes, cloaks, or weapons (those belong in initial_attire_en)!",
-      "initial_attire_en": "TEXT-TO-IMAGE PHOTOGRAPHY PROMPT — MUTABLE current attire, carried weapons/gear, and expression ONLY: concrete visible English visual tags faithfully translating what they are wearing (or bare-chested/unarmored if stated) and carrying right now. STRICTLY NO age numbers/phrases, and NEVER invent unmentioned armor, plate, leather armor, or clothing!",
+      "appearance_summary": "肉眼可見外觀簡述（含膚色／毛色、體格、服飾或非人形形態、隨身武器與族群風格）",
+      "appearance_seed_en": "TEXT-TO-IMAGE PHOTOGRAPHY PROMPT — IMMUTABLE physical body traits ONLY for face/body consistency: for humanoid characters begin with explicit gender and race (e.g. 'female human woman' or 'male half-elf man'); for non-humanoid sentient beings or animals describe ONLY their actual creature/elemental form (NEVER force 'humanoid', 'woman/man', or human clothes). Include height/build, skin/fur/scale tone, facial/muzzle features, eye color, hair/mane, permanent scars/markings. STRICTLY NO age numbers or age phrases, and STRICTLY NO mutable clothing/armor/weapons (those belong in initial_attire_en)!",
+      "initial_attire_en": "TEXT-TO-IMAGE PHOTOGRAPHY PROMPT — MUTABLE current attire, carried weapons/gear, or natural aura/collar ONLY (leave empty string for bare wild animals/spirits without gear). STRICTLY NO age numbers/phrases, and NEVER invent unmentioned armor or clothing!",
       "persona_prompt": "角色背景與當下情境",
-      "speaking_style": "說話語氣",
-      "life_goal": "短期或人生目標",
+      "speaking_style": "說話語氣（非智慧生物留空）",
+      "outward_demeanor": "外在習慣表現與肉眼可見／可聽見的感官特徵（例如「總是微笑擦杯、眼神微眯」或動物「低鳴警告、夾尾警戒、毛髮易豎」）",
+      "inner_motivation": "深層內在動機或動物本能驅力（後端專用，嚴格隱藏不對玩家顯示；如「打探北境密信下落」或「guarded of unfamiliar scent; seeks food」）",
+      "life_goal": "短期或人生目標（非智慧生物留空）",
       "suspicion_level": 40,
       "traits": ["沉穩", "謹慎"]
     }
@@ -1000,6 +1006,8 @@ func ApplySceneTransitionToRoomWithWorld(
 				surfacePersona  string
 				lifeGoal        string
 				speakingStyle   string
+				outwardDemeanor string
+				innerMotivation string
 				entityKind      = domain.NPCEntityKindSentient
 				canSpeak        = true
 				personalitySeed = DerivePersonalitySeed(npcID)
@@ -1009,7 +1017,9 @@ func ApplySceneTransitionToRoomWithWorld(
 				entityKind = domain.NPCEntityKindCreature
 				canSpeak = false
 				rpgClass = ""
-				speakingStyle = "非智慧生物，僅以肢體動作與自然鳴叫回應"
+				speakingStyle = ""
+				outwardDemeanor = fallbackStr(strings.TrimSpace(spec.OutwardDemeanor), fallbackStr(strings.TrimSpace(spec.AppearanceSummary), "警戒時毛髮微豎、夾尾低鳴，透過肢體與聲音反應"))
+				innerMotivation = fallbackStr(strings.TrimSpace(spec.InnerMotivation), "guarded around unfamiliar scents; seeks safety or food")
 				prof = &domain.NPCPersonalityProfile{
 					Courage: 45, Suspicion: 50, Proactivity: 55, Altruism: 50, Extroversion: 40, Directness: 90,
 					SuspicionLevel: 50, Warmth: 45, Curiosity: 60,
@@ -1023,6 +1033,8 @@ func ApplySceneTransitionToRoomWithWorld(
 				surfacePersona = prof.SurfacePersona
 				lifeGoal = strings.TrimSpace(spec.LifeGoal)
 				speakingStyle = fallbackStr(spec.SpeakingStyle, "自然親切")
+				outwardDemeanor = strings.TrimSpace(spec.OutwardDemeanor)
+				innerMotivation = fallbackStr(strings.TrimSpace(spec.InnerMotivation), lifeGoal)
 			}
 
 			mobility := resolveSpawnedMobility(spec.Mobility)
@@ -1071,6 +1083,8 @@ func ApplySceneTransitionToRoomWithWorld(
 				RPGClass:                 rpgClass,
 				PersonaPrompt:            fallbackStr(spec.PersonaPrompt, fmt.Sprintf("在%s活動的%s。", targetLoc, name)),
 				SpeakingStyle:            speakingStyle,
+				OutwardDemeanor:          outwardDemeanor,
+				InnerMotivation:          innerMotivation,
 				LifeGoal:                 lifeGoal,
 				SurfacePersona:           surfacePersona,
 				Anomalies:                anomalies,
@@ -1474,7 +1488,9 @@ func buildHeuristicSpawnedNPCWithWorld(role, loc string, wp *domain.WorldPack) S
 			RPGClass:          "",
 			AppearanceSummary: fmt.Sprintf("出現在%s的%s", loc, role),
 			PersonaPrompt:     fmt.Sprintf("在%s活動的動物%s，依動物本能與周遭互動，不通人語。", loc, role),
-			SpeakingStyle:     "非智慧生物，僅以肢體動作與自然鳴叫回應",
+			SpeakingStyle:     "",
+			OutwardDemeanor:   "豎耳嗅聞、以肢體姿態與低鳴吠聲反應",
+			InnerMotivation:   "guarded around unfamiliar scents; seeks safety or food",
 			SuspicionLevel:    50,
 		}
 	}
@@ -1596,6 +1612,11 @@ func resolveCreatureSpecWithWorld(name string, spec SpawnedNPCSpec, wp *domain.W
 			}
 		}
 		return true, "野獸"
+	}
+	// Respect explicit sentient + speaking designations (e.g. a talking wolf-form wind spirit)
+	// so animal-appearance keywords never strip their intelligence or speech capability.
+	if strings.EqualFold(strings.TrimSpace(spec.EntityKind), domain.NPCEntityKindSentient) && spec.CanSpeak != nil && *spec.CanSpeak {
+		return false, strings.TrimSpace(spec.Race)
 	}
 	if wp != nil && wp.IsCreatureRace(spec.Race) {
 		if r, ok := wp.FindRace(spec.Race); ok {

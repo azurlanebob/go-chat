@@ -196,12 +196,14 @@ func TestOneOnOneSettlementAffinityClampThoughtWindowAndIsolation(t *testing.T) 
 
 func TestViewerSanitizationInsightCheckerAndWorldKnowledgeQuery(t *testing.T) {
 	npc := domain.NPC{
-		ID:             "npc-secret-1",
-		Name:           "微笑商販",
-		Race:           "人類",
-		RPGClass:       "盜賊公會眼線",
-		PersonaPrompt:  "暗中替公會打聽消息",
-		LifeGoal:       "掌控港口情報網",
+		ID:              "npc-secret-1",
+		Name:            "微笑商販",
+		Race:            "人類",
+		RPGClass:        "盜賊公會眼線",
+		PersonaPrompt:   "暗中替公會打聽消息",
+		OutwardDemeanor: "總是雙手籠袖、微笑打量過客行囊",
+		InnerMotivation: "尋找攜帶王室密信的北境旅人",
+		LifeGoal:        "掌控港口情報網",
 		ShortTermGoal:  "查明旅人的來歷",
 		SurfacePersona: "笑面虎",
 		Anomalies: []domain.NPCAnomaly{
@@ -214,7 +216,8 @@ func TestViewerSanitizationInsightCheckerAndWorldKnowledgeQuery(t *testing.T) {
 	}
 
 	sanitized := domain.SanitizeNPCForViewer(npc, nil, 0)
-	if sanitized.RPGClass != "" || sanitized.PersonaPrompt != "" || sanitized.LifeGoal != "" ||
+	if sanitized.RPGClass != "" || sanitized.PersonaPrompt != "" || sanitized.OutwardDemeanor != "" ||
+		sanitized.InnerMotivation != "" || sanitized.LifeGoal != "" ||
 		sanitized.ShortTermGoal != "" || sanitized.SurfacePersona != "" ||
 		len(sanitized.Anomalies) != 0 || sanitized.PersonalityProfile != nil {
 		t.Fatalf("SanitizeNPCForViewer leaked internal attributes: %+v", sanitized)

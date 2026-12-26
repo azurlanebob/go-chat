@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -13,13 +14,14 @@ import (
 
 // SceneBeatOutput represents a single rendered beat returned by Layer 3 JSON scene_beats.
 type SceneBeatOutput struct {
-	BeatType        BeatType `json:"beat_type"`
-	SpeakerID       string   `json:"speaker_id"`
-	Action          string   `json:"action,omitempty"`
-	Dialogue        *string  `json:"dialogue"`
-	InternalThought string   `json:"internal_thought,omitempty"`
-	AffinityDelta   int      `json:"affinity_delta,omitempty"`
-	ImpressionTags  []string `json:"impression_tags,omitempty"`
+	BeatType           BeatType `json:"beat_type"`
+	SpeakerID          string   `json:"speaker_id"`
+	Action             string   `json:"action,omitempty"`
+	Dialogue           *string  `json:"dialogue"`
+	InternalThought    string   `json:"internal_thought,omitempty"`
+	AffinityDelta      int      `json:"affinity_delta,omitempty"`
+	ImpressionTags     []string `json:"impression_tags,omitempty"`
+	AcquaintanceStatus string   `json:"acquaintance_status,omitempty"`
 }
 
 // SceneBeatsPayload wraps the structured Layer 3 multi-beat JSON array.
@@ -410,8 +412,9 @@ func buildSceneBeatsJSONSchema(planned []BeatPlan) map[string]any {
 				"speaker_id":       speakerProp,
 				"action":           map[string]any{"type": "string"},
 				"dialogue":         map[string]any{"type": []string{"string", "null"}},
-				"internal_thought": map[string]any{"type": "string"},
-				"affinity_delta":   map[string]any{"type": "integer"},
+				"internal_thought":    map[string]any{"type": "string"},
+				"affinity_delta":      map[string]any{"type": "integer"},
+				"acquaintance_status": map[string]any{"type": "string"},
 				"impression_tags": map[string]any{
 					"type":  "array",
 					"items": map[string]any{"type": "string"},
@@ -490,6 +493,12 @@ func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutp
 				return nil, fmt.Errorf("beat[%d] requires dialogue or action", i)
 			}
 		}
+		switch strings.TrimSpace(b.AcquaintanceStatus) {
+		case domain.AcquaintanceStranger, domain.AcquaintanceAcquainted, domain.AcquaintanceFamiliar, domain.AcquaintanceTrusted, domain.AcquaintanceHostile:
+			b.AcquaintanceStatus = strings.TrimSpace(b.AcquaintanceStatus)
+		default:
+			b.AcquaintanceStatus = ""
+		}
 		out = append(out, b)
 	}
 	return out, nil
@@ -542,7 +551,7 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	if pack.Genre != "" && pack.Genre != "medieval_fantasy" {
 		roleplayStyle = "寫實沉浸式世界觀風格"
 	}
-	sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；依多語系英語基準規則以自然英文撰寫 action 與 dialogue。\n", roleplayStyle))
+	sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；依多語系英語基準規則以自然英文撰寫 action 與 dialogue。\n[Show, Don't Tell — STRICT SEPARATION]\n- Put ONLY externally observable physical expressions, gaze, posture, gestures, or audible sounds in \"action\". NEVER put inner thoughts, hidden motives, suspicions, or mental calculations inside \"action\" or \"dialogue\".\n- Put spoken words ONLY in \"dialogue\" (or null for action_only).\n- Put 1 brief private sentence of inner motive/thought (for sentient NPCs) or 1 short non-anthropomorphic animal instinct phrase (for creatures) in \"internal_thought\". It stays strictly backend-only and is NEVER shown to players or storybooks.\n", roleplayStyle))
 	if len(beats) == 1 {
 		sb.WriteString("\n[STRICT BEAT COUNT]\nOutput EXACTLY 1 beat in the \"beats\" array matching Planned Beat #1 (exact speaker_id and beat_type). Do NOT add extra beats, do NOT write actions or dialogue for the player or any other character, and do NOT repeat events already performed in earlier beats.\n")
 	} else {
@@ -565,29 +574,47 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		if shortName != "" && shortName != displayName {
 			nameLabel = fmt.Sprintf("%q (short_name=%q)", displayName, shortName)
 		}
-		sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s persona=%q style=%q goal=%q\n",
-			i+1, b.BeatType, npc.ID, nameLabel, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
-		if strings.TrimSpace(npc.ShortTermGoal) != "" {
-			sb.WriteString("   Short-term goal: " + npc.ShortTermGoal + "\n")
-		}
-		if npc.PersonalityProfile != nil {
-			prof := *npc.PersonalityProfile
-			if npc.SurfacePersona != "" && prof.SurfacePersona == "" {
-				prof.SurfacePersona = npc.SurfacePersona
+		isCreature := !npc.CanSpeakDialogue()
+		if isCreature {
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s entity_kind=\"creature\" can_speak=false\n",
+				i+1, b.BeatType, npc.ID, nameLabel))
+			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
+				sb.WriteString("   Outward sensory demeanor (visible/audible habits ONLY): " + npc.OutwardDemeanor + "\n")
 			}
-			sb.WriteString("   Personality: " + formatNPCPersonality(&prof) + "\n")
-		} else if strings.TrimSpace(npc.SurfacePersona) != "" {
-			sb.WriteString("   Surface mask (maintain aloud, hide true motives in internal_thought): " + npc.SurfacePersona + "\n")
-		}
-		if len(npc.Anomalies) > 0 {
-			var anchors []string
-			for _, a := range npc.Anomalies {
-				if strings.TrimSpace(a.BackstoryEN) != "" {
-					anchors = append(anchors, fmt.Sprintf("%s=%d (%s)", a.Dimension, a.Value, a.BackstoryEN))
+			if strings.TrimSpace(npc.InnerMotivation) != "" {
+				sb.WriteString("   Hidden animal instinct drive (backend-only, NEVER expose in action): " + npc.InnerMotivation + "\n")
+			}
+		} else {
+			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s persona=%q style=%q goal=%q\n",
+				i+1, b.BeatType, npc.ID, nameLabel, npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
+				sb.WriteString("   Outward demeanor (observable habits/mannerisms): " + npc.OutwardDemeanor + "\n")
+			}
+			if strings.TrimSpace(npc.InnerMotivation) != "" {
+				sb.WriteString("   Hidden inner motivation (keep private in internal_thought, NEVER state directly in action): " + npc.InnerMotivation + "\n")
+			}
+			if strings.TrimSpace(npc.ShortTermGoal) != "" {
+				sb.WriteString("   Short-term goal: " + npc.ShortTermGoal + "\n")
+			}
+			if npc.PersonalityProfile != nil {
+				prof := *npc.PersonalityProfile
+				if npc.SurfacePersona != "" && prof.SurfacePersona == "" {
+					prof.SurfacePersona = npc.SurfacePersona
 				}
+				sb.WriteString("   Personality: " + formatNPCPersonality(&prof) + "\n")
+			} else if strings.TrimSpace(npc.SurfacePersona) != "" {
+				sb.WriteString("   Surface mask (maintain aloud, hide true motives in internal_thought): " + npc.SurfacePersona + "\n")
 			}
-			if len(anchors) > 0 {
-				sb.WriteString("   Backstory anchors: " + strings.Join(anchors, "; ") + "\n")
+			if len(npc.Anomalies) > 0 {
+				var anchors []string
+				for _, a := range npc.Anomalies {
+					if strings.TrimSpace(a.BackstoryEN) != "" {
+						anchors = append(anchors, fmt.Sprintf("%s=%d (%s)", a.Dimension, a.Value, a.BackstoryEN))
+					}
+				}
+				if len(anchors) > 0 {
+					sb.WriteString("   Backstory anchors: " + strings.Join(anchors, "; ") + "\n")
+				}
 			}
 		}
 		if rel := npcRels[npc.ID]; rel != nil {
@@ -597,7 +624,7 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			sb.WriteString("   " + formatNPCMemoryPromptNote(mem) + "\n")
 		}
 		if thoughts := d.recentInternalThoughtsScoped(ctx, pack.ID, rc.RoomID, npc.ID, charID); len(thoughts) > 0 {
-			sb.WriteString("   Recent private internal thoughts (backend-only continuity, NEVER speak aloud): " + strings.Join(thoughts, " | ") + "\n")
+			sb.WriteString("   Recent outward & private inner motive continuity (backend-only, NEVER expose motives aloud): " + strings.Join(thoughts, " | ") + "\n")
 		}
 		if speaker != nil {
 			facts := domain.SelectTieredNPCKnowledge(npcFacts[npc.ID], 10, 8)
@@ -611,12 +638,12 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				sb.WriteString(fmt.Sprintf("   Known facts about %s: %s\n", actorLabel, strings.Join(factStrs, "; ")))
 			}
 		}
-		if !npc.CanSpeakDialogue() {
-			sb.WriteString("   Constraint: NON-SPEAKING CREATURE (entity_kind=\"creature\", can_speak=false) -> set \"dialogue\": null, leave \"internal_thought\": \"\", and write ONLY natural animal body language/sounds in \"action\" (NEVER speak human words).\n")
+		if isCreature {
+			sb.WriteString("   Constraint: NON-SPEAKING CREATURE (entity_kind=\"creature\", can_speak=false) -> set \"beat_type\": \"action_only\", \"dialogue\": null. Write \"action\" STRICTLY in third-person pure external sensory observation ONLY (visible posture, fur/ears/tail/eyes, movement, and natural animal sounds like low bark, growl, whine, hiss). ABSOLUTELY FORBIDDEN in \"action\": first-person pronouns (\"I\", \"me\", \"my\", \"mine\", \"myself\"), human speech, or anthropomorphized thoughts/guesses (\"unsure whether\", \"wondering\", \"deciding\", \"suspecting\", \"thinking\"). Put ONLY 1 concise non-anthropomorphic animal instinct/vigilance phrase (e.g. \"guarded of unfamiliar scent; seeks food\") in \"internal_thought\".\n")
 		} else if b.BeatType == BeatTypeActionOnly {
-			sb.WriteString("   Constraint: beat_type is \"action_only\" -> set \"dialogue\": null and write ONLY a vivid physical action in \"action\" (no spoken words).\n")
+			sb.WriteString("   Constraint: beat_type is \"action_only\" -> set \"dialogue\": null and write ONLY a vivid observable physical action in \"action\" (no spoken words, no inner monologue in \"action\").\n")
 		} else if b.BeatType == BeatTypeInterrupt {
-			sb.WriteString("   Constraint: beat_type is \"interrupt\" -> sharp immediate reaction/interruption grounded in character motivation.\n")
+			sb.WriteString("   Constraint: beat_type is \"interrupt\" -> sharp immediate observable reaction/interruption grounded in character motivation.\n")
 		}
 	}
 
@@ -628,10 +655,11 @@ Output ONLY valid JSON:
     {
       "beat_type": "narrator" | "dialogue" | "action_only" | "interrupt",
       "speaker_id": "narrator" | "<exact npc speaker_id>",
-      "action": "optional brief English physical action without asterisks",
+      "action": "optional brief English externally observable physical action without asterisks (for creatures: strict third-person sensory observation ONLY)",
       "dialogue": "spoken English dialogue (1-3 sentences), OR null when beat_type is action_only",
-      "internal_thought": "optional brief private inner thought (never shown to players)",
+      "internal_thought": "1 concise backend-only sentence of private inner motive (or non-anthropomorphic animal instinct drive for creatures; NEVER shown to players)",
       "affinity_delta": 0,
+      "acquaintance_status": "optional: stranger|acquainted|familiar|trusted|hostile",
       "impression_tags": ["optional concise English impression tags"]
     }
   ]
@@ -655,4 +683,47 @@ func (d *SceneDirector) recordInternalThought(roomID, npcID, thought string) {
 
 func (d *SceneDirector) recentInternalThoughts(roomID, npcID string) []string {
 	return d.recentInternalThoughtsScoped(context.Background(), domain.DefaultWorldID, roomID, npcID, "")
+}
+
+var (
+	creatureFirstPersonMyRE = regexp.MustCompile(`(?i)\bmy\b`)
+	creatureFirstPersonIRE  = regexp.MustCompile(`(?i)\b(?:i|me|myself)\b`)
+	creatureInnerVerbRE     = regexp.MustCompile(`(?i)(?:,\s*|\s+)(?:unsure whether|not sure whether|wondering (?:if|whether)|suspecting|deciding whether|thinking about)\b[^.!?]*[.!?]?`)
+)
+
+// sanitizeCreatureAction enforces strict third-person sensory observation on non-speaking
+// creature outputs, stripping accidental first-person pronouns or anthropomorphized inner guesses.
+func sanitizeCreatureAction(action, displayName string) string {
+	cleaned := strings.TrimSpace(action)
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = strings.TrimSpace(strings.Trim(cleaned, "*"))
+	cleaned = creatureInnerVerbRE.ReplaceAllString(cleaned, "")
+	cleaned = creatureFirstPersonMyRE.ReplaceAllString(cleaned, "its")
+	subject := strings.TrimSpace(displayName)
+	if subject == "" {
+		subject = "the creature"
+	}
+	cleaned = creatureFirstPersonIRE.ReplaceAllString(cleaned, subject)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = strings.TrimSpace(strings.TrimRight(cleaned, ",;"))
+	if cleaned != "" && !strings.HasSuffix(cleaned, ".") && !strings.HasSuffix(cleaned, "!") && !strings.HasSuffix(cleaned, "?") {
+		cleaned += "."
+	}
+	return cleaned
+}
+
+// formatDualTrackThoughtEntry pairs the NPC/creature's outward expression with its private
+// inner motive for backend-only AI context continuity across 1-3 rounds.
+func formatDualTrackThoughtEntry(outward, thought string) string {
+	t := strings.TrimSpace(thought)
+	if t == "" {
+		return ""
+	}
+	o := strings.TrimSpace(outward)
+	if o == "" {
+		return t
+	}
+	return fmt.Sprintf("[Outward: %s] -> [Inner motive: %s]", truncateRunes(o, 140), truncateRunes(t, 160))
 }

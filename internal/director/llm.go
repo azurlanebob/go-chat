@@ -329,38 +329,55 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	if worldIntro != "" {
 		sb.WriteString(worldIntro)
 	}
-	sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
-		speakerLabel, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
-	if !turn.NPC.CanSpeakDialogue() {
-		sb.WriteString("\n【非智慧生物鐵則】你扮演的是不會說人話的動物／生物，嚴禁開口說任何人類語言或文字台詞，只能透過簡短、生動的第三人稱動物動作與自然神態反應（例如嗅聞、搖尾、低鳴、甩尾走開）回應場景。")
-	} else if turn.NPC.EffectiveMobility() == domain.NPCMobilityAnchored && strings.TrimSpace(room.Scene.TimeOfDay) != "" {
-		sb.WriteString(fmt.Sprintf("\n【時辰作息狀態】目前正值「%s」，請讓你的神態、手邊事務與對旅人的開場語氣自然貼合此時辰的據點日常。", room.Scene.TimeOfDay))
-	}
+	isCreature := !turn.NPC.CanSpeakDialogue()
+	if isCreature {
+		sb.WriteString(fmt.Sprintf("你正在描寫一隻名為「%s」的非智慧生物／動物。背景特徵：%s。當前場景：%s",
+			speakerLabel, turn.NPC.PersonaPrompt, sceneDesc))
+		if strings.TrimSpace(turn.NPC.OutwardDemeanor) != "" {
+			sb.WriteString(fmt.Sprintf("\n外在感官習性（僅寫肉眼可見與可聽見的反應）：%s。", turn.NPC.OutwardDemeanor))
+		}
+		if strings.TrimSpace(turn.NPC.InnerMotivation) != "" {
+			sb.WriteString(fmt.Sprintf("\n隱藏動物本能驅力（100%% 隱藏於後端，嚴禁寫成心理獨白或內心推測）：%s。", turn.NPC.InnerMotivation))
+		}
+		sb.WriteString("\n【非智慧生物鐵則】你描寫的是不會說人話的動物／生物，嚴禁開口說任何人類語言，也絕對禁止出現第一人稱（「我／我的／I／my」）或任何擬人化心理活動（「不確定／懷疑／心想／盤算／決定／以為」）。只能用第三人稱客觀感官觀察描寫外在動作、姿態、毛髮耳朵尾巴與動物鳴叫（例如：*壓低身軀、毛髮微豎，發出低沉而戒備的吠聲，尾巴向下縮著直視旅人。*）。")
+	} else {
+		sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
+			speakerLabel, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
+		if strings.TrimSpace(turn.NPC.OutwardDemeanor) != "" {
+			sb.WriteString(fmt.Sprintf("\n你的外在習慣表現（僅呈現肉眼可見的神情與肢體細節）：%s。", turn.NPC.OutwardDemeanor))
+		}
+		if strings.TrimSpace(turn.NPC.InnerMotivation) != "" {
+			sb.WriteString(fmt.Sprintf("\n你的深層內在動機（藏在心裡指導行動，嚴禁直接說出口或寫成可見心理獨白）：%s。", turn.NPC.InnerMotivation))
+		}
+		if turn.NPC.EffectiveMobility() == domain.NPCMobilityAnchored && strings.TrimSpace(room.Scene.TimeOfDay) != "" {
+			sb.WriteString(fmt.Sprintf("\n【時辰作息狀態】目前正值「%s」，請讓你的神態、手邊事務與對旅人的開場語氣自然貼合此時辰的據點日常。", room.Scene.TimeOfDay))
+		}
 
-	if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
-		sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
-	}
-	if strings.TrimSpace(turn.NPC.ShortTermGoal) != "" {
-		sb.WriteString(fmt.Sprintf("\n你目前的短期目標：%s。", turn.NPC.ShortTermGoal))
-	}
-	if turn.NPC.PersonalityProfile != nil {
-		prof := *turn.NPC.PersonalityProfile
-		if turn.NPC.SurfacePersona != "" && prof.SurfacePersona == "" {
-			prof.SurfacePersona = turn.NPC.SurfacePersona
+		if strings.TrimSpace(turn.NPC.LifeGoal) != "" {
+			sb.WriteString(fmt.Sprintf("\n你的人生目標：%s（若對話提及相關領域，請自然流露熱情或共鳴）。", turn.NPC.LifeGoal))
 		}
-		sb.WriteString("\n" + formatNPCPersonality(&prof))
-	} else if strings.TrimSpace(turn.NPC.SurfacePersona) != "" {
-		sb.WriteString(fmt.Sprintf("\n外顯面具：對外維持「%s」形象，真實算計深藏心底。", turn.NPC.SurfacePersona))
-	}
-	if len(turn.NPC.Anomalies) > 0 {
-		var anchors []string
-		for _, a := range turn.NPC.Anomalies {
-			if strings.TrimSpace(a.BackstoryEN) != "" {
-				anchors = append(anchors, fmt.Sprintf("%s (%s): %s", a.Dimension, a.Direction, a.BackstoryEN))
+		if strings.TrimSpace(turn.NPC.ShortTermGoal) != "" {
+			sb.WriteString(fmt.Sprintf("\n你目前的短期目標：%s。", turn.NPC.ShortTermGoal))
+		}
+		if turn.NPC.PersonalityProfile != nil {
+			prof := *turn.NPC.PersonalityProfile
+			if turn.NPC.SurfacePersona != "" && prof.SurfacePersona == "" {
+				prof.SurfacePersona = turn.NPC.SurfacePersona
 			}
+			sb.WriteString("\n" + formatNPCPersonality(&prof))
+		} else if strings.TrimSpace(turn.NPC.SurfacePersona) != "" {
+			sb.WriteString(fmt.Sprintf("\n外顯面具：對外維持「%s」形象，真實算計深藏心底。", turn.NPC.SurfacePersona))
 		}
-		if len(anchors) > 0 {
-			sb.WriteString("\n性格異常錨點與過往經歷（影響你潛意識反應，勿直接背誦）：" + strings.Join(anchors, " | "))
+		if len(turn.NPC.Anomalies) > 0 {
+			var anchors []string
+			for _, a := range turn.NPC.Anomalies {
+				if strings.TrimSpace(a.BackstoryEN) != "" {
+					anchors = append(anchors, fmt.Sprintf("%s (%s): %s", a.Dimension, a.Direction, a.BackstoryEN))
+				}
+			}
+			if len(anchors) > 0 {
+				sb.WriteString("\n性格異常錨點與過往經歷（影響你潛意識反應，勿直接背誦）：" + strings.Join(anchors, " | "))
+			}
 		}
 	}
 	if relNote := formatNPCRelationshipPromptNote(turn.Relationship); relNote != "" {
@@ -370,7 +387,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		sb.WriteString("\n" + memNote)
 	}
 	if len(turn.RecentThoughts) > 0 {
-		sb.WriteString("\n近期私密內心獨白（僅供後端連貫心機，嚴禁直接說出口）：" + strings.Join(turn.RecentThoughts, " | "))
+		sb.WriteString("\n近期「外在表現＋隱藏內在動機」連續脈絡（僅供後端連貫行為，嚴禁說出口或寫進可見動作）：" + strings.Join(turn.RecentThoughts, " | "))
 	}
 
 	if turn.Speaker != nil {
@@ -420,10 +437,16 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		sb.WriteString("\n\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
 	}
 
-	sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。")
+	if !isCreature {
+		sb.WriteString("\n\n【對話聚焦與劇情推進鐵則】\n1. 必須優先正面回答最後一句向你提出具體問題、請求或邀請的人（例如對方詢問是否同行、事件真相或物品下落時，必須給出明確立場、答案、條件或下一步行動），嚴禁無視提問、自說自話或跳回無關日常（如重複推銷食物與熱湯）。\n2. 每次發言必須推進一個具體事實、線索、決定或明確選項，讓當前情節自然往前推進並能收束，不可原地打轉或只發空泛感嘆。\n3. 除非劇情確實需要請另一位在場角色補充，否則不要隨意把問題丟給無關的第三者，請直接回應正在與你交談的對象。\n4. 【Show, Don't Tell】可見動作只能寫肉眼看得到的神情、眼神與肢體舉動，禁止將「心想／盤算／懷疑」等心理獨白寫進可見文字。")
+	}
 
 	if !turn.NPC.CanSpeakDialogue() || turn.BeatType == BeatTypeActionOnly {
-		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s sniffs near your boots, flicks its tail, and trots away*), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+		if !turn.NPC.CanSpeakDialogue() {
+			sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】Output ONLY 1-2 brief third-person English physical/sensory sentences for %s wrapped in asterisks (e.g. *%s raises its hackles, lets out a low, wary bark, and tucks its tail low while fixing its eyes on you.*), with ZERO spoken dialogue and ZERO inner thoughts.", npcSpeakerName, roleplayStyle, npcSpeakerName, npcSpeakerName))
+			return sb.String()
+		}
+		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s glances toward the door and wipes the counter slowly.*), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
 		return sb.String()
 	}
 	if turn.BeatType == BeatTypeInterrupt {

@@ -235,9 +235,10 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 
 	combined := npc.Name + " " + npc.AppearanceSummary
 	isCreature := npc.EffectiveEntityKind() == domain.NPCEntityKindCreature || (wp != nil && wp.IsCreatureRace(npc.Race))
+	isNonHumanoid := !isCreature && isNonHumanoidSentientNPC(npc, wp)
 
 	genderCue := ""
-	if !isCreature {
+	if !isCreature && !isNonHumanoid {
 		lowerCombined := strings.ToLower(combined)
 		switch {
 		case strings.Contains(combined, "女") || strings.Contains(combined, "小姐") || strings.Contains(combined, "少女") || strings.Contains(combined, "老闆娘") || strings.Contains(lowerCombined, "female") || strings.Contains(lowerCombined, "woman"):
@@ -248,7 +249,7 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 	}
 
 	if seed := strings.TrimSpace(npc.AppearanceSeedPrompt); seed != "" {
-		if !isCreature && genderCue != "" {
+		if !isCreature && !isNonHumanoid && genderCue != "" {
 			lowerSeed := strings.ToLower(seed)
 			hasFemaleWord := strings.Contains(lowerSeed, "female") || strings.Contains(lowerSeed, "woman") || strings.Contains(lowerSeed, "girl") || strings.Contains(lowerSeed, "lady")
 			hasMaleWord := regexp.MustCompile(`\b(?:male|man|boy|gentleman)\b`).MatchString(lowerSeed)
@@ -262,9 +263,13 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		return seed
 	}
 
-	if isCreature {
+	if isCreature || isNonHumanoid {
 		var cTraits []string
-		cTraits = append(cTraits, raceDesc)
+		if isCreature {
+			cTraits = append(cTraits, raceDesc)
+		} else {
+			cTraits = append(cTraits, buildNonHumanoidSentientVisualSubject(npc, wp))
+		}
 		for _, pair := range traitPairs {
 			if pair.Keyword != "" && strings.Contains(combined, pair.Keyword) {
 				cTraits = append(cTraits, pair.English)
@@ -275,6 +280,9 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		}
 		if strings.Contains(combined, "黑") && !strings.Contains(strings.Join(cTraits, " "), "black") {
 			cTraits = append(cTraits, "black coat")
+		}
+		if isNonHumanoid {
+			return "raw photo, realistic medieval fantasy wildlife and spirit photograph of a " + strings.Join(cTraits, ", ")
 		}
 		return "raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", ")
 	}
@@ -498,10 +506,67 @@ func containsNonASCII(s string) bool {
 	return false
 }
 
+func isNonHumanoidSentientNPC(npc domain.NPC, wp *domain.WorldPack) bool {
+	if npc.EffectiveEntityKind() == domain.NPCEntityKindCreature {
+		return false
+	}
+	if wp != nil && npc.Race != "" {
+		if r, ok := wp.FindRace(npc.Race); ok && !r.IsCreature() {
+			// Known sentient race from WorldPack (e.g. elf, half-elf, dragonborn, cyborg) is humanoid
+			// unless the appearance explicitly describes an animal/quadruped transformation.
+			lowApp := strings.ToLower(npc.AppearanceSummary + " " + npc.AppearanceSeedPrompt)
+			if !strings.Contains(lowApp, "wolf form") && !strings.Contains(lowApp, "狼形") && !strings.Contains(lowApp, "獸形") && !strings.Contains(lowApp, "quadruped") {
+				return false
+			}
+		}
+	}
+	combined := strings.ToLower(strings.Join([]string{npc.Name, npc.Race, npc.AppearanceSummary, npc.AppearanceSeedPrompt}, " "))
+	for _, kw := range []string{
+		"狼形", "獸形", "狼", "狐形", "龍形", "鷹形", "風精靈", "元素靈", "精靈狼", "靈獸",
+		"wolf", "direwolf", "wind spirit", "elemental spirit", "animal form", "quadruped", "four-legged",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildNonHumanoidSentientVisualSubject(npc domain.NPC, wp *domain.WorldPack) string {
+	combined := strings.ToLower(strings.Join([]string{npc.Name, npc.Race, npc.AppearanceSummary}, " "))
+	var subjectParts []string
+	switch {
+	case strings.Contains(combined, "狼") || strings.Contains(combined, "wolf"):
+		subjectParts = append(subjectParts, "noble wolf-shaped spirit")
+	case strings.Contains(combined, "狐") || strings.Contains(combined, "fox"):
+		subjectParts = append(subjectParts, "ethereal fox spirit")
+	case strings.Contains(combined, "鷹") || strings.Contains(combined, "hawk") || strings.Contains(combined, "raven") || strings.Contains(combined, "烏鴉"):
+		subjectParts = append(subjectParts, "mystical bird spirit")
+	default:
+		subjectParts = append(subjectParts, "ethereal elemental spirit creature")
+	}
+	if strings.Contains(combined, "風") || strings.Contains(combined, "wind") || strings.Contains(combined, "gale") {
+		subjectParts = append(subjectParts, "swirling faint emerald wind mist around sleek coat")
+	}
+	if wp != nil {
+		if r, ok := wp.FindRace(npc.Race); ok && !r.IsCreature() && strings.TrimSpace(r.VisualPromptEN) != "" {
+			subjectParts = append(subjectParts, strings.TrimSpace(r.VisualPromptEN))
+		}
+	}
+	return strings.Join(subjectParts, ", ")
+}
+
 func isCreatureVisualPrompt(seedPrompt string, wp *domain.WorldPack) bool {
 	lower := strings.ToLower(seedPrompt)
-	if strings.Contains(lower, "animal photograph") || strings.Contains(lower, "village dog") || strings.Contains(lower, "medieval horse") || strings.Contains(lower, "wild animal") {
+	if strings.Contains(lower, "animal photograph") || strings.Contains(lower, "spirit photograph") || strings.Contains(lower, "village dog") || strings.Contains(lower, "medieval horse") || strings.Contains(lower, "wild animal") || strings.Contains(lower, "wolf-shaped spirit") || strings.Contains(lower, "quadruped") {
 		return true
+	}
+	if !strings.Contains(lower, "humanoid") && !strings.Contains(lower, "woman") && !regexp.MustCompile(`\bman\b`).MatchString(lower) {
+		for _, kw := range []string{"wolf", "fox spirit", "elemental spirit", "hound", "stag", "direwolf"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
 	}
 	if wp != nil {
 		for _, r := range wp.Races {
