@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,6 +190,28 @@ func TestLocationVisualPromptNeverIncludesPortraitKeywordsAndCompanionCanDepart(
 	}
 	if !containsSubstring(visPrompt, "uninhabited scenery") {
 		t.Fatalf("expected location visual prompt to enforce uninhabited scenery, got %q", visPrompt)
+	}
+	if containsSubstring(visPrompt, "candid") {
+		t.Fatalf("location visual prompt must NOT contain portrait-biasing keyword 'candid', got %q", visPrompt)
+	}
+
+	// Dynamic wilderness location (e.g. 黑暗森林) must include forest tags, omit architecture/candid, and deduplicate weather
+	forestLoc := &domain.Location{
+		ID:   "loc-dark-forest",
+		Name: "黑暗森林",
+	}
+	forestScene := domain.SceneSnapshot{Location: "黑暗森林", Weather: "晴朗微風", TimeOfDay: "正午"}
+	forestPrompt := director.BuildSceneStateVisualPromptWithWorld(forestLoc, domain.EntityStatusIntact, forestScene, &wp)
+	if !containsSubstring(forestPrompt, "dark forest") {
+		t.Fatalf("expected 黑暗森林 prompt to include dark forest visual tags, got %q", forestPrompt)
+	}
+	for _, bad := range []string{"candid", "architectural", "historical architecture"} {
+		if containsSubstring(forestPrompt, bad) {
+			t.Fatalf("wilderness location visual prompt must NOT contain %q, got %q", bad, forestPrompt)
+		}
+	}
+	if strings.Count(forestPrompt, "clear crisp natural daylight") != 1 {
+		t.Fatalf("expected weather tag to appear exactly once, got %q", forestPrompt)
 	}
 
 	// Verify companion NPC can be dismissed via departed_npc_ids and stops following on transition
