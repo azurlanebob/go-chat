@@ -496,6 +496,81 @@ func (d *SceneDirector) resolveDestinationLocationWithMacroCheck(
 	return d.timelineRepo.ResolveOrCreateLocation(ctx, worldID, cleanName, regionID, starTs, wp)
 }
 
+func (d *SceneDirector) resolveDestinationLocationWithID(
+	ctx context.Context,
+	worldID, targetLocID, targetName, regionID string,
+	curX, curY, curZ, starTs int64,
+	wp *domain.WorldPack,
+) (*domain.Location, error) {
+	if d.timelineRepo == nil {
+		return nil, nil
+	}
+	if id := strings.TrimSpace(targetLocID); id != "" {
+		if loc, err := d.timelineRepo.GetLocationByID(ctx, worldID, id); err == nil && loc != nil {
+			return loc, nil
+		}
+	}
+	return d.resolveDestinationLocationWithMacroCheck(ctx, worldID, targetName, regionID, curX, curY, curZ, starTs, wp)
+}
+
+// applyDestinationTravelTime calculates 3D distance, effective speed, rest breaks, and overnight camping
+// when jumping directly to a destination location (e.g. clicking a landmark on the World Atlas or /move),
+// and advances currentST accordingly unless the caller explicitly specified a different star time.
+func (d *SceneDirector) applyDestinationTravelTime(
+	ctx context.Context,
+	originRC domain.RoomContext,
+	rc *domain.RoomContext,
+	characterID string,
+	explicitTravelMode string,
+	explicitStarTimeOverride bool,
+	currentST *domain.StarTime,
+	wp *domain.WorldPack,
+) (travelMinutes int64, overnightCamps int, heading string) {
+	if rc == nil || currentST == nil {
+		return 0, 0, ""
+	}
+	prevX, prevY, prevZ := originRC.Scene.PosX, originRC.Scene.PosY, originRC.Scene.PosZ
+	if prevX == 0 && prevY == 0 && prevZ == 0 && originRC.Scene.LocationID != "" && d.timelineRepo != nil {
+		if origLoc, err := d.timelineRepo.GetLocationByID(ctx, fallbackStr(rc.WorldID, domain.DefaultWorldID), originRC.Scene.LocationID); err == nil && origLoc != nil {
+			prevX, prevY, prevZ = origLoc.CenterX, origLoc.CenterY, origLoc.CenterZ
+		}
+	}
+	dist := domain.Distance3DMeters(prevX, prevY, prevZ, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ)
+	if dist <= 10 {
+		return 0, 0, rc.Scene.LastHeading
+	}
+	heading = domain.NormalizeHeading(float64(rc.Scene.PosX-prevX), float64(rc.Scene.PosY-prevY))
+	rc.Scene.LastHeading = heading
+	if explicitStarTimeOverride {
+		return 0, 0, heading
+	}
+	mode, mountNPC, vehicleItem := d.ResolveEffectiveTravelMode(ctx, originRC, characterID, explicitTravelMode, wp)
+	baseSpeed := 0
+	if mountNPC != nil && mountNPC.MobilityProfile != nil {
+		baseSpeed = mountNPC.MobilityProfile.BaseSpeedMPerMin
+	}
+	vehicleMax := 0
+	if vehicleItem != nil {
+		if v, ok := vehicleItem.BaseStats["max_safe_speed_m_per_min"]; ok {
+			vehicleMax = int(payloadInt64FromAny(v))
+		}
+	}
+	plan := domain.CalculateTravelPlan(domain.TravelCalculationRequest{
+		DistanceMeters:        dist,
+		TravelMode:            mode,
+		BaseSpeedMPerMin:      baseSpeed,
+		VehicleMaxSafeMPerMin: vehicleMax,
+		TerrainType:           domain.EnvOutdoorMild,
+		HasVehicle:            vehicleItem != nil,
+		WorldPack:             wp,
+	})
+	if plan.TotalMinutes > 0 {
+		*currentST = currentST.Advance(0, 0, 0, int(plan.TotalMinutes))
+		rc.Scene.TravelMode = plan.TravelMode
+	}
+	return plan.TotalMinutes, plan.OvernightCampCount, heading
+}
+
 func (d *SceneDirector) resolveOrCreateMacroRegionOutskirts(
 	ctx context.Context,
 	worldID, macroRegion string,
