@@ -973,6 +973,8 @@ func (r *TiDBMessageRepository) SaveRoomScene(ctx context.Context, roomID string
 func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string) ([]domain.NPC, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), COALESCE(n.canonical_name, ''), n.name, n.translations, COALESCE(n.race, ''),
+		       COALESCE(n.gender, ''), COALESCE(n.body_type, ''), COALESCE(n.size_tier, 'medium'),
+		       COALESCE(n.base_allure, 0), COALESCE(n.base_presence, 0), COALESCE(n.base_threat, 0),
 		       COALESCE(n.entity_kind, 'sentient'), COALESCE(n.can_speak, 1),
 		       COALESCE(n.age_at_spawn, 0), COALESCE(n.birth_star_timestamp, 0), COALESCE(n.natural_lifespan_years, 0),
 		       COALESCE(n.expected_death_star_timestamp, 0), COALESCE(n.death_star_timestamp, 0),
@@ -1008,6 +1010,9 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			timeSlotsRaw    []byte
 			profileRaw      []byte
 			anomaliesRaw    []byte
+			baseAllure      int
+			basePresence    int
+			baseThreat      int
 		)
 		if err := rows.Scan(
 			&npc.ID,
@@ -1016,6 +1021,12 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.Name,
 			&translationsRaw,
 			&npc.Race,
+			&npc.Gender,
+			&npc.BodyType,
+			&npc.SizeTier,
+			&baseAllure,
+			&basePresence,
+			&baseThreat,
 			&npc.EntityKind,
 			&canSpeakFlag,
 			&npc.AgeAtSpawn,
@@ -1055,6 +1066,13 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			canSpeakFlag = false
 		}
 		npc.CanSpeak = domain.BoolPtr(canSpeakFlag)
+		if baseAllure > 0 || basePresence > 0 || baseThreat > 0 {
+			npc.CharmProfile = &domain.NPCCharmProfile{
+				BaseAllure:   domain.ClampScore0To100(baseAllure),
+				BasePresence: domain.ClampScore0To100(basePresence),
+				BaseThreat:   domain.ClampScore0To100(baseThreat),
+			}
+		}
 		if len(translationsRaw) > 0 {
 			var trMap map[string]string
 			if json.Unmarshal(translationsRaw, &trMap) == nil && len(trMap) > 0 {
@@ -1188,20 +1206,37 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	entityKind := npc.EffectiveEntityKind()
 	canSpeak := npc.CanSpeakDialogue()
 
+	var baseAllure, basePresence, baseThreat any
+	if npc.CharmProfile != nil {
+		baseAllure = domain.ClampScore0To100(npc.CharmProfile.BaseAllure)
+		basePresence = domain.ClampScore0To100(npc.CharmProfile.BasePresence)
+		baseThreat = domain.ClampScore0To100(npc.CharmProfile.BaseThreat)
+	}
+	sizeTier := strings.TrimSpace(npc.SizeTier)
+	if sizeTier != "" {
+		sizeTier = domain.NormalizeSizeTier(sizeTier)
+	}
+
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
-			id, world_id, canonical_name, name, translations, race, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
+			id, world_id, canonical_name, name, translations, race, gender, body_type, size_tier, base_allure, base_presence, base_threat, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
 			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, short_term_goal,
 			personality_profile, surface_persona, anomalies, mobility, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			canonical_name = COALESCE(NULLIF(VALUES(canonical_name), ''), canonical_name),
 			name = VALUES(name),
 			translations = COALESCE(VALUES(translations), translations),
 			race = VALUES(race),
+			gender = COALESCE(NULLIF(VALUES(gender), ''), gender),
+			body_type = COALESCE(NULLIF(VALUES(body_type), ''), body_type),
+			size_tier = COALESCE(NULLIF(VALUES(size_tier), ''), size_tier),
+			base_allure = COALESCE(VALUES(base_allure), base_allure),
+			base_presence = COALESCE(VALUES(base_presence), base_presence),
+			base_threat = COALESCE(VALUES(base_threat), base_threat),
 			entity_kind = VALUES(entity_kind),
 			can_speak = VALUES(can_speak),
 			age_at_spawn = COALESCE(age_at_spawn, VALUES(age_at_spawn)),
@@ -1227,7 +1262,9 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			appearance_seed_prompt = COALESCE(NULLIF(appearance_seed_prompt, ''), VALUES(appearance_seed_prompt)),
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
-	`, npc.ID, worldID, nullableStr(npc.CanonicalName), npc.Name, nullableBytes(translationsBytes), race, entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
+	`, npc.ID, worldID, nullableStr(npc.CanonicalName), npc.Name, nullableBytes(translationsBytes), race,
+		nullableStr(npc.Gender), nullableStr(npc.BodyType), nullableStr(sizeTier), baseAllure, basePresence, baseThreat,
+		entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
 		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
 		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,

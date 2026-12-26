@@ -13,6 +13,10 @@ type WorldRace struct {
 	Label                string            `json:"label"`
 	Playable             *bool             `json:"playable,omitempty"`
 	EntityKind           string            `json:"entity_kind,omitempty"` // "sentient" (default) | "creature"
+	SizeTier             string            `json:"size_tier,omitempty"`   // "tiny" | "small" | "medium" | "large" | "huge" | "colossal"
+	BaseAllure           int               `json:"base_allure,omitempty"`
+	BasePresence         int               `json:"base_presence,omitempty"`
+	BaseThreat           int               `json:"base_threat,omitempty"`
 	Translations         map[string]string `json:"translations,omitempty"`
 	PublicDescription    string            `json:"public_description,omitempty"`
 	VisualTraits         string            `json:"visual_traits,omitempty"`
@@ -85,6 +89,9 @@ type WorldDefaultNPC struct {
 	Name                 string                  `json:"name"`
 	Translations         map[string]string       `json:"translations,omitempty"`
 	Race                 string                  `json:"race"`
+	Gender               string                  `json:"gender,omitempty"`
+	BodyType             string                  `json:"body_type,omitempty"`
+	SizeTier             string                  `json:"size_tier,omitempty"`
 	AgeAtSpawn           int                     `json:"age_at_spawn,omitempty"`
 	NaturalLifespanYears int                     `json:"natural_lifespan_years,omitempty"`
 	RPGClass             string                  `json:"rpg_class"`
@@ -101,6 +108,7 @@ type WorldDefaultNPC struct {
 	VisualSeed           int64                   `json:"visual_seed"`
 	Mood                 string                  `json:"mood"`
 	PersonalityProfile   *NPCPersonalityProfile  `json:"personality_profile,omitempty"`
+	CharmProfile         *NPCCharmProfile        `json:"charm_profile,omitempty"`
 }
 
 // WorldGenreRules holds genre-specific storytelling rules, guardrails, and baseline scene/NPCs.
@@ -559,6 +567,23 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 				trMap[k] = v
 			}
 		}
+		var charm *NPCCharmProfile
+		if tpl.CharmProfile != nil {
+			cp := *tpl.CharmProfile
+			charm = &cp
+		} else if matchedRace, ok := w.FindRace(race); ok {
+			charm = &NPCCharmProfile{
+				BaseAllure:   ClampScore0To100(matchedRace.BaseAllure),
+				BasePresence: ClampScore0To100(matchedRace.BasePresence),
+				BaseThreat:   ClampScore0To100(matchedRace.BaseThreat),
+			}
+		}
+		sizeTier := NormalizeSizeTier(tpl.SizeTier)
+		if strings.TrimSpace(tpl.SizeTier) == "" {
+			if matchedRace, ok := w.FindRace(race); ok && strings.TrimSpace(matchedRace.SizeTier) != "" {
+				sizeTier = NormalizeSizeTier(matchedRace.SizeTier)
+			}
+		}
 		out = append(out, NPC{
 			ID:                         tpl.ID,
 			WorldID:                    w.ID,
@@ -566,6 +591,9 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			Name:                       tpl.Name,
 			Translations:               trMap,
 			Race:                       race,
+			Gender:                     tpl.Gender,
+			BodyType:                   tpl.BodyType,
+			SizeTier:                   sizeTier,
 			AgeAtSpawn:                 age,
 			BirthStarTimestamp:         birthTs,
 			NaturalLifespanYears:       lifespan,
@@ -587,6 +615,7 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			IsEngaged:                  present,
 			Mood:                       fallbackNonEmpty(tpl.Mood, "平靜"),
 			PersonalityProfile:         prof,
+			CharmProfile:               charm,
 		})
 	}
 	return out

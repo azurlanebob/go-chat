@@ -374,7 +374,10 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 	}
 	locName := fallbackStrRepo(locationName, locationID)
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, world_id, name, COALESCE(race, ''), COALESCE(entity_kind, 'sentient'), COALESCE(can_speak, 1),
+		SELECT id, world_id, name, COALESCE(race, ''),
+		       COALESCE(gender, ''), COALESCE(body_type, ''), COALESCE(size_tier, 'medium'),
+		       COALESCE(base_allure, 0), COALESCE(base_presence, 0), COALESCE(base_threat, 0),
+		       COALESCE(entity_kind, 'sentient'), COALESCE(can_speak, 1),
 		       COALESCE(age_at_spawn, 0), COALESCE(birth_star_timestamp, 0),
 		       COALESCE(natural_lifespan_years, 0), COALESCE(expected_death_star_timestamp, 0), COALESCE(death_star_timestamp, 0),
 		       COALESCE(rpg_class, ''), COALESCE(avatar_url, ''), COALESCE(persona_prompt, ''), COALESCE(speaking_style, ''),
@@ -400,9 +403,15 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 			timeSlotsRaw []byte
 			profileRaw   []byte
 			anomaliesRaw []byte
+			baseAllure   int
+			basePresence int
+			baseThreat   int
 		)
 		if err := rows.Scan(
-			&npc.ID, &npc.WorldID, &npc.Name, &npc.Race, &npc.EntityKind, &canSpeakFlag,
+			&npc.ID, &npc.WorldID, &npc.Name, &npc.Race,
+			&npc.Gender, &npc.BodyType, &npc.SizeTier,
+			&baseAllure, &basePresence, &baseThreat,
+			&npc.EntityKind, &canSpeakFlag,
 			&npc.AgeAtSpawn, &npc.BirthStarTimestamp,
 			&npc.NaturalLifespanYears, &npc.ExpectedDeathStarTimestamp, &npc.DeathStarTimestamp,
 			&npc.RPGClass, &npc.AvatarURL, &npc.PersonaPrompt, &npc.SpeakingStyle,
@@ -418,6 +427,13 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 			canSpeakFlag = false
 		}
 		npc.CanSpeak = domain.BoolPtr(canSpeakFlag)
+		if baseAllure > 0 || basePresence > 0 || baseThreat > 0 {
+			npc.CharmProfile = &domain.NPCCharmProfile{
+				BaseAllure:   domain.ClampScore0To100(baseAllure),
+				BasePresence: domain.ClampScore0To100(basePresence),
+				BaseThreat:   domain.ClampScore0To100(baseThreat),
+			}
+		}
 		if len(timeSlotsRaw) > 0 {
 			var slots []string
 			if json.Unmarshal(timeSlotsRaw, &slots) == nil {
