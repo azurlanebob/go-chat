@@ -360,6 +360,18 @@ func (r *TiDBMessageRepository) SaveTranslation(ctx context.Context, messageID, 
 	return err
 }
 
+func (r *TiDBMessageRepository) UpdateCanonicalContent(ctx context.Context, messageID, canonicalContent string) error {
+	if messageID == "" || strings.TrimSpace(canonicalContent) == "" {
+		return nil
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE chat_messages
+		SET content = ?
+		WHERE id = ? AND (content = '' OR content IS NULL)
+	`, canonicalContent, messageID)
+	return err
+}
+
 func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 	var result []domain.Message
 	for rows.Next() {

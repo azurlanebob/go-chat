@@ -279,7 +279,8 @@ func (d *SceneDirector) scheduleMemoryCompression(
 
 	newEvents := make([]domain.NPCMemoryEvent, 0, len(roundMessages))
 	for _, m := range roundMessages {
-		if strings.TrimSpace(m.Content) == "" {
+		text := strings.TrimSpace(m.EffectiveText())
+		if text == "" {
 			continue
 		}
 		name := m.SenderID
@@ -292,7 +293,7 @@ func (d *SceneDirector) scheduleMemoryCompression(
 			MessageID:     m.ID,
 			SenderType:    string(m.SenderType),
 			SenderName:    name,
-			Content:       truncateRunes(m.Content, 240),
+			Content:       truncateRunes(text, 240),
 			StarTimestamp: m.StarTimestamp,
 		})
 	}

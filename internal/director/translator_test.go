@@ -142,4 +142,25 @@ func TestLocaleNormalizationAndMessageResolution(t *testing.T) {
 	if legacyReady.TranslationPending || !legacyReady.IsTranslated || legacyReady.Content != "Welcome to Harbor Tavern." {
 		t.Fatalf("expected legacy non-English row to resolve once en translation cached, got %+v", legacyReady)
 	}
+
+	// BOB-50: native non-English message before async English canonical backfill completes
+	nativeOrig := "今晚的月色真冷清。"
+	nativeTW := domain.Message{
+		ID:              "msg-bob50-1",
+		SourceLocale:    "zh-TW",
+		Content:         "",
+		OriginalContent: &nativeOrig,
+	}
+	twSame := domain.ResolveMessageForLocale(nativeTW, "zh-TW", "")
+	if twSame.Content != nativeOrig || twSame.IsTranslated || twSame.TranslationPending || twSame.Locale != "zh-TW" {
+		t.Fatalf("expected same-locale zh-TW to resolve immediately without pending, got %+v", twSame)
+	}
+	enPending := domain.ResolveMessageForLocale(nativeTW, "en", "")
+	if !enPending.TranslationPending || enPending.IsTranslated || enPending.Content != nativeOrig {
+		t.Fatalf("expected en viewer before backfill to see fallback original with translation_pending=true, got %+v", enPending)
+	}
+	enReady := domain.ResolveMessageForLocale(nativeTW, "en", "The moonlight feels chilly tonight.")
+	if enReady.TranslationPending || !enReady.IsTranslated || enReady.Content != "The moonlight feels chilly tonight." || enReady.CanonicalContent != "The moonlight feels chilly tonight." {
+		t.Fatalf("expected en viewer once English backfill cached to resolve cleanly, got %+v", enReady)
+	}
 }

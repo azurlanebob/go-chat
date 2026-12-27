@@ -295,7 +295,7 @@ func (d *SceneDirector) generateChapterTitleEN(ctx context.Context, ch domain.Ch
 	}
 	var excerpt strings.Builder
 	for _, m := range msgs {
-		line := strings.TrimSpace(m.Content)
+		line := strings.TrimSpace(m.EffectiveText())
 		if line == "" {
 			continue
 		}

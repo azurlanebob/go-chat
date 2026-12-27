@@ -615,7 +615,7 @@ func buildDecisionInput(req DecisionRequest) string {
 			start = len(req.History) - 5
 		}
 		for _, m := range req.History[start:] {
-			sb.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, m.SenderID, truncateRunes(m.Content, 120)))
+			sb.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, m.SenderID, truncateRunes(m.EffectiveText(), 120)))
 		}
 	}
 

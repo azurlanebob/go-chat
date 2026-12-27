@@ -838,6 +838,25 @@ func (r *MemoryMessageRepository) SaveTranslation(_ context.Context, messageID, 
 	return nil
 }
 
+func (r *MemoryMessageRepository) UpdateCanonicalContent(_ context.Context, messageID, canonicalContent string) error {
+	if messageID == "" || strings.TrimSpace(canonicalContent) == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for roomID, list := range r.messages {
+		for i := range list {
+			if list[i].ID == messageID && strings.TrimSpace(list[i].Content) == "" {
+				list[i].Content = canonicalContent
+				list[i].CanonicalContent = canonicalContent
+				r.messages[roomID] = list
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
 func (r *MemoryMessageRepository) GetMessagesByIDs(_ context.Context, messageIDs []string) ([]domain.Message, error) {
 	if len(messageIDs) == 0 {
 		return nil, nil

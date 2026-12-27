@@ -193,9 +193,9 @@ func computeRecentMentionSets(npcs []domain.NPC, history []domain.Message) (rece
 				recent3[m.SenderID] = true
 			}
 		}
-		if m.Content != "" {
+		if txt := m.EffectiveText(); txt != "" {
 			for _, npc := range npcs {
-				if isNPCMentionedInText(npc, m.Content) {
+				if isNPCMentionedInText(npc, txt) {
 					recent5[npc.ID] = true
 					if in3 {
 						recent3[npc.ID] = true
@@ -358,8 +358,8 @@ func CollectNotPresentMentionedNPCs(
 		start = len(history) - 10
 	}
 	for _, m := range history[start:] {
-		if strings.TrimSpace(m.Content) != "" {
-			textPool = append(textPool, m.Content)
+		if txt := strings.TrimSpace(m.EffectiveText()); txt != "" {
+			textPool = append(textPool, txt)
 		}
 	}
 	for _, mem := range npcMems {

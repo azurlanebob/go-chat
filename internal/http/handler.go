@@ -862,9 +862,13 @@ func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, boo
 
 	switch evt.Type {
 	case "message.stream.delta":
-		// Translated sentence-level chunk for non-English connections
+		// Translated sentence-level chunk for non-source-locale connections
 		if evt.ChunkTranslations != nil {
-			if viewer == domain.DefaultLocale {
+			src := domain.DefaultLocale
+			if evt.SourceLocale != "" {
+				src = domain.NormalizeLocale(evt.SourceLocale)
+			}
+			if viewer == src {
 				return out, false
 			}
 			tr, ok := evt.ChunkTranslations[viewer]
@@ -877,8 +881,8 @@ func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, boo
 			out.ChunkTranslations = nil
 			return out, true
 		}
-		// Raw English chunk when sentence-translation pipeline is active for non-English connections
-		if evt.Locale == domain.DefaultLocale && viewer != domain.DefaultLocale {
+		// Raw streamed chunk: forward ONLY to connections whose viewer locale matches the stream's native locale
+		if evt.Locale != "" && domain.NormalizeLocale(evt.Locale) != viewer {
 			return out, false
 		}
 		out.ChunkTranslations = nil
@@ -890,31 +894,55 @@ func localizeWSEvent(evt domain.WSEvent, connLocale string) (domain.WSEvent, boo
 			src = domain.DefaultLocale
 		}
 		canonical := evt.CanonicalContent
-		if canonical == "" {
+		if canonical == "" && evt.Content != "" && src == domain.DefaultLocale {
 			canonical = evt.Content
 		}
 		out.SourceLocale = src
 		out.CanonicalContent = canonical
 		out.Translations = nil
 		out.ChunkTranslations = nil
+		out.TranslationPending = false
 
 		switch {
 		case src == viewer && evt.OriginalContent != "":
 			out.Content = evt.OriginalContent
 			out.Locale = viewer
 			out.IsTranslated = false
-		case viewer == domain.DefaultLocale:
+		case src == viewer && canonical != "":
 			out.Content = canonical
-			out.Locale = domain.DefaultLocale
-			out.IsTranslated = src != domain.DefaultLocale
+			out.Locale = viewer
+			out.IsTranslated = false
+		case viewer == domain.DefaultLocale:
+			if canonical != "" {
+				out.Content = canonical
+				out.Locale = domain.DefaultLocale
+				out.IsTranslated = src != domain.DefaultLocale
+			} else if evt.Translations != nil && evt.Translations[domain.DefaultLocale] != "" {
+				out.Content = evt.Translations[domain.DefaultLocale]
+				out.CanonicalContent = out.Content
+				out.Locale = domain.DefaultLocale
+				out.IsTranslated = true
+			} else {
+				out.Content = evt.OriginalContent
+				out.Locale = src
+				out.IsTranslated = false
+				out.TranslationPending = evt.OriginalContent != ""
+			}
 		case evt.Translations != nil && evt.Translations[viewer] != "":
 			out.Content = evt.Translations[viewer]
 			out.Locale = viewer
 			out.IsTranslated = true
 		default:
-			out.Content = canonical
-			out.Locale = domain.DefaultLocale
-			out.IsTranslated = src != domain.DefaultLocale
+			if canonical != "" {
+				out.Content = canonical
+				out.Locale = domain.DefaultLocale
+				out.IsTranslated = false
+			} else {
+				out.Content = evt.OriginalContent
+				out.Locale = src
+				out.IsTranslated = false
+			}
+			out.TranslationPending = out.Content != ""
 		}
 		return out, true
 

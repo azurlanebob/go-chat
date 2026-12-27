@@ -678,6 +678,17 @@ func (s *stubTranslator) Translate(_ context.Context, text, src, dst string) (st
 type englishSentenceStreamer struct{}
 
 func (e *englishSentenceStreamer) StreamTurn(_ context.Context, _ domain.RoomContext, _ []domain.Message, turn director.TurnSpec, _ string, onChunk func(string) error) (string, error) {
+	if turn.TargetLocale == "ja" {
+		s1 := "酒場へようこそ。"
+		s2 := "温かいシチューができていますよ！"
+		if turn.SenderID == "npc-knight" {
+			s1 = "外の霧に気をつけろ。"
+			s2 = "油断するな。"
+		}
+		_ = onChunk(s1)
+		_ = onChunk(s2)
+		return s1 + s2, nil
+	}
 	s1 := "Welcome to the tavern. "
 	s2 := "Warm stew is ready!"
 	if turn.SenderID == "npc-knight" {
@@ -725,7 +736,7 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 		t.Fatalf("unexpected tw snapshot: %+v err=%v", snapTW, err)
 	}
 
-	// Player A speaks Japanese
+	// Player A speaks Japanese -> generated natively in Japanese with async English & zh-TW backfill
 	if err := connJA.WriteJSON(domain.WSEvent{
 		Type:       "user.message",
 		SenderID:   "player-ja",
@@ -735,11 +746,11 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 		t.Fatalf("write ja message: %v", err)
 	}
 
-	readEvents := func(c *websocket.Conn) ([]domain.WSEvent, error) {
+	readEvents := func(c *websocket.Conn, waitTransReady bool) ([]domain.WSEvent, error) {
 		var out []domain.WSEvent
-		var npcEnds int
+		var npcEnds, transReady int
 		dl := time.Now().Add(5 * time.Second)
-		for time.Now().Before(dl) && npcEnds < 2 {
+		for time.Now().Before(dl) && (npcEnds < 2 || (waitTransReady && transReady < 3)) {
 			_ = c.SetReadDeadline(dl)
 			var evt domain.WSEvent
 			if err := c.ReadJSON(&evt); err != nil {
@@ -749,61 +760,73 @@ func TestWebSocketCrossLocalePlayerAndSentenceStreaming(t *testing.T) {
 			if evt.Type == "message.stream.end" {
 				npcEnds++
 			}
+			if evt.Type == "message.translation.ready" {
+				transReady++
+			}
 		}
 		return out, nil
 	}
 
-	evtsJA, err := readEvents(connJA)
+	evtsJA, err := readEvents(connJA, false)
 	if err != nil {
 		t.Fatalf("read ja events: %v", err)
 	}
-	evtsTW, err := readEvents(connTW)
+	sceneDir.WaitBackgroundTasks()
+	evtsTW, err := readEvents(connTW, true)
 	if err != nil {
 		t.Fatalf("read tw events: %v", err)
 	}
 
-	// Player A sees their own Japanese original; Player B sees zh-TW translation with Japanese original preserved
-	var msgCreatedJA, msgCreatedTW *domain.WSEvent
-	var twDeltas []string
-	var npcEndTW *domain.WSEvent
+	// Player A sees their own Japanese original AND native Japanese NPC replies with zero round-trip translation;
+	// Player B receives message.translation.ready events in zh-TW.
+	var msgCreatedJA, msgCreatedTW, npcEndJA, npcTransTW *domain.WSEvent
+	var jaDeltas []string
 	for i := range evtsJA {
-		if evtsJA[i].Type == "message.created" {
+		switch evtsJA[i].Type {
+		case "message.created":
 			msgCreatedJA = &evtsJA[i]
+		case "message.stream.delta":
+			jaDeltas = append(jaDeltas, evtsJA[i].Chunk)
+		case "message.stream.end":
+			if npcEndJA == nil {
+				npcEndJA = &evtsJA[i]
+			}
 		}
 	}
 	for i := range evtsTW {
 		switch evtsTW[i].Type {
 		case "message.created":
 			msgCreatedTW = &evtsTW[i]
-		case "message.stream.delta":
-			twDeltas = append(twDeltas, evtsTW[i].Chunk)
-		case "message.stream.end":
-			if npcEndTW == nil {
-				npcEndTW = &evtsTW[i]
+		case "message.translation.ready":
+			if evtsTW[i].Locale == "zh-TW" && npcTransTW == nil && msgCreatedTW != nil && evtsTW[i].MessageID != msgCreatedTW.MessageID {
+				npcTransTW = &evtsTW[i]
 			}
 		}
 	}
 
 	if msgCreatedJA == nil || msgCreatedJA.Content != "こんばんは、皆さん！" || msgCreatedJA.IsTranslated {
-		t.Fatalf("Player A should see original Japanese, got %+v", msgCreatedJA)
+		t.Fatalf("Player A should see original Japanese immediately, got %+v", msgCreatedJA)
 	}
-	if msgCreatedTW == nil || msgCreatedTW.Content != "[zh-TW] Good evening, everyone!" || !msgCreatedTW.IsTranslated || msgCreatedTW.OriginalContent != "こんばんは、皆さん！" || msgCreatedTW.CanonicalContent != "Good evening, everyone!" {
-		t.Fatalf("Player B should see zh-TW translation with canonical/original metadata, got %+v", msgCreatedTW)
+	if len(jaDeltas) < 2 || !strings.Contains(strings.Join(jaDeltas, ""), "酒場へようこそ。") {
+		t.Fatalf("expected native Japanese streaming deltas for Player A, got %+v", jaDeltas)
 	}
-	if len(twDeltas) < 2 || !strings.Contains(strings.Join(twDeltas, " "), "[zh-TW] Welcome to the tavern.") {
-		t.Fatalf("expected sentence-by-sentence zh-TW deltas, got %+v", twDeltas)
+	if npcEndJA == nil || npcEndJA.SourceLocale != "ja" || npcEndJA.IsTranslated || !strings.Contains(npcEndJA.Content, "酒場へようこそ。") {
+		t.Fatalf("expected native ja NPC stream end with IsTranslated=false, got %+v", npcEndJA)
 	}
-	if npcEndTW == nil || !strings.Contains(npcEndTW.Content, "[zh-TW]") || npcEndTW.CanonicalContent != "Welcome to the tavern. Warm stew is ready!" {
-		t.Fatalf("expected zh-TW NPC end with Canonical English preserved, got %+v", npcEndTW)
+	if msgCreatedTW == nil || !msgCreatedTW.TranslationPending || msgCreatedTW.OriginalContent != "こんばんは、皆さん！" {
+		t.Fatalf("Player B should initially see translation_pending=true before async backfill, got %+v", msgCreatedTW)
+	}
+	if npcTransTW == nil || !strings.Contains(npcTransTW.Content, "[zh-TW]") || !npcTransTW.IsTranslated {
+		t.Fatalf("expected async zh-TW translation.ready for Player B, got %+v", npcTransTW)
 	}
 
-	// History API returns Canonical English in DB, Japanese original for ja, cached zh-TW for zh-TW, and triggers async backfill for fr
+	// History API returns asynchronously backfilled Canonical English in DB, Japanese original for ja, cached zh-TW for zh-TW, and triggers async backfill for fr
 	recEN := httptest.NewRecorder()
 	h.Routes().ServeHTTP(recEN, httptest.NewRequest(http.MethodGet, "/v1/rooms/tavern-1/messages?locale=en", nil))
 	var enResp domain.MessagesResponse
 	_ = json.Unmarshal(recEN.Body.Bytes(), &enResp)
-	if len(enResp.Data) < 3 || enResp.Data[len(enResp.Data)-1].Content != "Good evening, everyone!" {
-		t.Fatalf("expected Canonical English stored in repository, got %+v", enResp.Data)
+	if len(enResp.Data) < 3 || enResp.Data[len(enResp.Data)-1].Content != "Good evening, everyone!" || !strings.HasPrefix(enResp.Data[0].Content, "[en]") || !enResp.Data[len(enResp.Data)-1].IsTranslated {
+		t.Fatalf("expected asynchronously backfilled English canonical content in repository, got %+v", enResp.Data)
 	}
 
 	recFR := httptest.NewRecorder()

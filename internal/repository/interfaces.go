@@ -25,6 +25,11 @@ type MessageTranslationRepository interface {
 	GetMessagesByIDs(ctx context.Context, messageIDs []string) ([]domain.Message, error)
 }
 
+// CanonicalContentUpdater persists asynchronously backfilled Canonical English text onto chat_messages.content.
+type CanonicalContentUpdater interface {
+	UpdateCanonicalContent(ctx context.Context, messageID, canonicalContent string) error
+}
+
 // CharacterKnowledgeRepository retrieves and persists a character's public appearance, identity card,
 // timeline state, per-NPC isolated knowledge, and causality-filtered room traces.
 type CharacterKnowledgeRepository interface {
