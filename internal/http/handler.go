@@ -553,11 +553,31 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			return connStarTs, true
 		}
-		// Unscoped events (e.g., npc.avatar.updated, location.visual.updated, or legacy tests)
+		// Unscoped events (e.g., npc.avatar.updated, npc.appearance.updated, location.visual.updated, or legacy tests)
 		if evt.Type == "assets_updated" {
 			return 0, false
 		}
-		if len(subscribedChars) > 0 && (evt.Type == "npc.avatar.updated" || evt.Type == "location.visual.updated") {
+		if evt.Type == "npc.identity.updated" && len(evt.WitnessCharacterIDs) > 0 {
+			if len(subscribedChars) > 0 {
+				var bestTs int64 = -1
+				for _, wid := range evt.WitnessCharacterIDs {
+					if ts, ok := subscribedChars[wid]; ok && ts > bestTs {
+						bestTs = ts
+					}
+				}
+				if bestTs >= 0 {
+					return bestTs, true
+				}
+				return 0, false
+			}
+			for _, wid := range evt.WitnessCharacterIDs {
+				if connCharID != "" && wid == connCharID {
+					return connStarTs, true
+				}
+			}
+			return 0, false
+		}
+		if len(subscribedChars) > 0 && (evt.Type == "npc.avatar.updated" || evt.Type == "npc.appearance.updated" || evt.Type == "location.visual.updated") {
 			var maxTs int64
 			for _, ts := range subscribedChars {
 				if ts > maxTs {
@@ -787,6 +807,12 @@ func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt 
 		}
 		return out, true
 
+	case "npc.identity.updated", "npc.appearance.updated":
+		if viewerStarTs > 0 && evt.EffectiveStarTimestamp > viewerStarTs {
+			return out, false
+		}
+		return out, true
+
 	case "location.visual.updated":
 		if viewerStarTs > 0 && evt.EffectiveStarTimestamp > viewerStarTs {
 			return out, false
@@ -810,7 +836,11 @@ func filterCausalityWSEvent(ctx context.Context, d *director.SceneDirector, evt 
 				out.Scene = &hydrated
 			}
 			if len(evt.NPCs) > 0 {
-				out.NPCs = d.ProjectRoomNPCsForViewer(ctx, evt.NPCs, effectiveTs)
+				worldForProj := domain.DefaultWorldID
+				if out.Scene != nil && out.Scene.WorldID != "" {
+					worldForProj = out.Scene.WorldID
+				}
+				out.NPCs = d.ProjectRoomNPCsForViewerAt(ctx, worldForProj, evt.CharacterID, evt.NPCs, effectiveTs, loc)
 			}
 		}
 		return out, true

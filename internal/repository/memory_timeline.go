@@ -643,6 +643,44 @@ func (r *MemoryMessageRepository) ListNPCTimelineStatesAt(_ context.Context, wor
 	return out, nil
 }
 
+func (r *MemoryMessageRepository) ListEntityTimelineStates(_ context.Context, worldID, entityType string, entityIDs []string, maxStarTs int64) (map[string][]domain.WorldEntityState, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	out := make(map[string][]domain.WorldEntityState)
+	if len(entityIDs) == 0 || strings.TrimSpace(entityType) == "" {
+		return out, nil
+	}
+	want := make(map[string]bool, len(entityIDs))
+	for _, id := range entityIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			want[trimmed] = true
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, st := range r.entityStates {
+		if st.WorldID != worldID || st.EntityType != entityType || !want[st.EntityID] {
+			continue
+		}
+		if maxStarTs >= 0 && st.EffectiveStarTimestamp > maxStarTs {
+			continue
+		}
+		out[st.EntityID] = append(out[st.EntityID], st)
+	}
+	for id := range out {
+		list := out[id]
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].EffectiveStarTimestamp != list[j].EffectiveStarTimestamp {
+				return list[i].EffectiveStarTimestamp < list[j].EffectiveStarTimestamp
+			}
+			return list[i].ID < list[j].ID
+		})
+		out[id] = list
+	}
+	return out, nil
+}
+
 func inferLocationDefaults(name, regionID string) (security, traffic, env string) {
 	lower := strings.ToLower(name)
 	security = domain.SecurityNormal
