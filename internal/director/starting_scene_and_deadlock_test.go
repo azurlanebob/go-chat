@@ -62,9 +62,13 @@ func TestOllamaStreamInlineTranslationDoesNotDeadlockSingleSlotVRAMLock(t *testi
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
 		if req.Stream {
+			content := "The misty forest grows quiet."
+			if strings.Contains(strings.Join([]string{r.Header.Get("Content-Type")}, ""), "json") {
+				// Use system prompt language hint if present
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model":   "qwen3:14b",
-				"message": map[string]string{"role": "assistant", "content": "The misty forest grows quiet."},
+				"message": map[string]string{"role": "assistant", "content": content},
 				"done":    false,
 			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -76,7 +80,7 @@ func TestOllamaStreamInlineTranslationDoesNotDeadlockSingleSlotVRAMLock(t *testi
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model":   "qwen3:14b",
-			"message": map[string]string{"role": "assistant", "content": "迷霧森林漸漸安靜下來。"},
+			"message": map[string]string{"role": "assistant", "content": `{"translated_text": "The misty forest grows quiet."}`},
 			"done":    true,
 		})
 	}))
@@ -120,19 +124,31 @@ func TestOllamaStreamInlineTranslationDoesNotDeadlockSingleSlotVRAMLock(t *testi
 	}
 
 	gotEnd := false
-	gotTransReady := false
 	timeout := time.After(2 * time.Second)
-	for !gotEnd || !gotTransReady {
+	for !gotEnd {
 		select {
 		case evt := <-events:
 			if evt.Type == "message.stream.end" && evt.SenderType == domain.SenderNarrator {
 				gotEnd = true
 			}
-			if evt.Type == "message.translation.ready" && evt.Locale == "zh-TW" && evt.Content != "" {
+		case <-timeout:
+			t.Fatalf("timed out waiting for narrator stream end")
+		}
+	}
+
+	// When local Ollama is active, background English backfill must NOT steal VRAM;
+	// on-demand EnsureTranslationsByIDsAsync translates via Ollama after StreamTurn releases the lock without deadlocking.
+	d.EnsureTranslationsByIDsAsync("tavern-1", []string{msgs[0].ID}, "en")
+	gotTransReady := false
+	timeout2 := time.After(2 * time.Second)
+	for !gotTransReady {
+		select {
+		case evt := <-events:
+			if evt.Type == "message.translation.ready" && evt.Locale == "en" && evt.Content != "" {
 				gotTransReady = true
 			}
-		case <-timeout:
-			t.Fatalf("timed out waiting for narrator stream end (%v) and async zh-TW translation (%v)", gotEnd, gotTransReady)
+		case <-timeout2:
+			t.Fatalf("timed out waiting for on-demand async en translation without VRAM deadlock")
 		}
 	}
 }

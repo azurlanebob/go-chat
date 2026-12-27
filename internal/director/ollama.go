@@ -351,8 +351,10 @@ func (o *OllamaProvider) StreamTurn(ctx context.Context, room domain.RoomContext
 	started := time.Now()
 	think := o.effectiveThink(ctx)
 	wp := WorldPackFromContext(ctx)
+	targetLoc := resolveTurnTargetLocale(ctx, turn)
+	turn.TargetLocale = targetLoc
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
+	userPrompt := buildHistoryPromptForLocale(history, wp, room.NPCs, targetLoc, TurnHistoryTranslationsFromContext(ctx))
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	release, err := o.acquireVRAM(ctx)

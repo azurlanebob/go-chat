@@ -188,6 +188,10 @@ func buildPublicBeatContext(prior []SceneBeatOutput, beatNames map[string]string
 }
 
 func formatBeatCanonicalContent(b SceneBeatOutput) string {
+	return formatBeatContentForLocale(b, domain.DefaultLocale)
+}
+
+func formatBeatContentForLocale(b SceneBeatOutput, targetLocale string) string {
 	action := strings.TrimSpace(b.Action)
 	dialogue := ""
 	if b.Dialogue != nil {
@@ -195,7 +199,18 @@ func formatBeatCanonicalContent(b SceneBeatOutput) string {
 	}
 	if b.BeatType == BeatTypeActionOnly || dialogue == "" {
 		if action == "" {
-			return "*watches silently*"
+			switch domain.NormalizeLocale(targetLocale) {
+			case "zh-TW":
+				return "*靜靜注視著現場*"
+			case "zh-CN":
+				return "*静静注视着现场*"
+			case "ja":
+				return "*静かに様子を見つめている*"
+			case "ko":
+				return "*조용히 상황을 지켜본다*"
+			default:
+				return "*watches silently*"
+			}
 		}
 		if strings.HasPrefix(action, "*") && strings.HasSuffix(action, "*") {
 			return action
@@ -219,6 +234,69 @@ func sanitizeSecretLeakage(
 	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 ) (string, bool) {
+	return sanitizeSecretLeakageForLocale(text, facts, speaker, wp, domain.DefaultLocale)
+}
+
+func localizedActorReplacement(targetLocale string, wp *domain.WorldPack) string {
+	loc := domain.NormalizeLocale(targetLocale)
+	switch loc {
+	case "zh-TW", "zh-CN":
+		if wp != nil && strings.TrimSpace(wp.ActorFallbackLabel()) != "" {
+			return wp.ActorFallbackLabel()
+		}
+		if loc == "zh-CN" {
+			return "无名旅人"
+		}
+		return "無名旅人"
+	case "ja":
+		return "旅人"
+	case "ko":
+		return "나그네"
+	default:
+		if wp != nil && strings.TrimSpace(wp.DefaultOriginLabelEN) != "" {
+			return strings.ToLower(wp.DefaultOriginLabelEN)
+		}
+		return "traveler"
+	}
+}
+
+func localizedCraftReplacement(targetLocale string) string {
+	switch domain.NormalizeLocale(targetLocale) {
+	case "zh-TW":
+		return "某項不為人知的技藝"
+	case "zh-CN":
+		return "某项不为人知的技艺"
+	case "ja":
+		return "秘めた技"
+	case "ko":
+		return "숨겨진 재주"
+	default:
+		return "a hidden craft"
+	}
+}
+
+func localizedTraitReplacement(targetLocale string) string {
+	switch domain.NormalizeLocale(targetLocale) {
+	case "zh-TW":
+		return "某種隱密的特質"
+	case "zh-CN":
+		return "某种隐秘的特质"
+	case "ja":
+		return "秘めた気質"
+	case "ko":
+		return "숨겨진 기질"
+	default:
+		return "a quiet trait"
+	}
+}
+
+func sanitizeSecretLeakageForLocale(
+	text string,
+	facts []domain.NPCKnowledgeFact,
+	speaker *domain.PlayerCharacterContext,
+	wp *domain.WorldPack,
+	targetLocale string,
+) (string, bool) {
 	if speaker == nil || strings.TrimSpace(text) == "" {
 		return text, false
 	}
@@ -234,6 +312,12 @@ func sanitizeSecretLeakage(
 			defaultOriginEN = strings.ToLower(wp.DefaultOriginLabelEN)
 		}
 	}
+	actorReplacement := actorLabelEN
+	if domain.NormalizeLocale(targetLocale) != domain.DefaultLocale {
+		actorReplacement = localizedActorReplacement(targetLocale, wp)
+	}
+	craftReplacement := localizedCraftReplacement(targetLocale)
+	traitReplacement := localizedTraitReplacement(targetLocale)
 
 	out := text
 	leaked := false
@@ -267,7 +351,7 @@ func sanitizeSecretLeakage(
 		}
 		if !isKnown(candidate) && containsTermSafe(strings.ToLower(out), strings.ToLower(candidate)) {
 			leaked = true
-			out = replaceCaseInsensitive(out, candidate, actorLabelEN)
+			out = replaceCaseInsensitive(out, candidate, actorReplacement)
 		}
 	}
 
@@ -287,10 +371,10 @@ func sanitizeSecretLeakage(
 			}
 		}
 	}
-	maskSecrets(speaker.IdentityCard.Skills, "a hidden craft", false)
-	maskSecrets(speaker.IdentityCard.Passives, "a quiet trait", false)
-	maskSecrets(speaker.IdentityCard.Titles, actorLabelEN, false)
-	maskSecrets(speaker.IdentityCard.Origins, actorLabelEN, true)
+	maskSecrets(speaker.IdentityCard.Skills, craftReplacement, false)
+	maskSecrets(speaker.IdentityCard.Passives, traitReplacement, false)
+	maskSecrets(speaker.IdentityCard.Titles, actorReplacement, false)
+	maskSecrets(speaker.IdentityCard.Origins, actorReplacement, true)
 
 	return out, leaked
 }
@@ -335,10 +419,11 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 		return nil, fmt.Errorf("completer unavailable")
 	}
 
+	targetLoc := TurnTargetLocaleFromContext(ctx)
 	beatNames := make(map[string]string, len(rc.NPCs)+1)
 	beatNames["narrator"] = "Narrator"
 	for _, npc := range rc.NPCs {
-		beatNames[npc.ID] = npc.DisplayCanonicalName()
+		beatNames[npc.ID] = npcPromptDisplayName(npc, targetLoc)
 	}
 
 	sysPrompt, userPrompt := d.buildLayer3SceneBeatsPrompts(ctx, rc, history, beats, speaker, npcFacts, npcRels, npcMems, playerInv, layer1, priorPublic, beatNames, triggerReason, wp)
@@ -556,7 +641,13 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	if pack.Genre != "" && pack.Genre != "medieval_fantasy" {
 		roleplayStyle = "寫實沉浸式世界觀風格"
 	}
-	sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；依多語系英語基準規則以自然英文撰寫 action 與 dialogue。\n[Show, Don't Tell — STRICT SEPARATION]\n- Put ONLY externally observable physical expressions, gaze, posture, gestures, or audible sounds in \"action\". NEVER put inner thoughts, hidden motives, suspicions, or mental calculations inside \"action\" or \"dialogue\".\n- Put spoken words ONLY in \"dialogue\" (or null for action_only).\n- Put 1 brief private sentence of inner motive/thought (for sentient NPCs) or 1 short non-anthropomorphic animal instinct phrase (for creatures) in \"internal_thought\". It stays strictly backend-only and is NEVER shown to players or storybooks.\n", roleplayStyle))
+	targetLoc := TurnTargetLocaleFromContext(ctx)
+	langRule := buildOutputLanguageRule(targetLoc)
+	if targetLoc == domain.DefaultLocale {
+		sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；以自然英文撰寫 action 與 dialogue。\n[Show, Don't Tell — STRICT SEPARATION]\n- Put ONLY externally observable physical expressions, gaze, posture, gestures, or audible sounds in \"action\". NEVER put inner thoughts, hidden motives, suspicions, or mental calculations inside \"action\" or \"dialogue\".\n- Put spoken words ONLY in \"dialogue\" (or null for action_only).\n- Put 1 brief private sentence of inner motive/thought (for sentient NPCs) or 1 short non-anthropomorphic animal instinct phrase (for creatures) in \"internal_thought\". It stays strictly backend-only and is NEVER shown to players or storybooks.\n", roleplayStyle))
+	} else {
+		sb.WriteString(fmt.Sprintf("\n[風格與原生語系直出鐵則]\n依%s扮演角色，不進行道德說教；請直接以「%s」撰寫 \"action\" 與 \"dialogue\"（完整保留該語系自然語感、語氣與敘事韻味，禁止先翻寫英文）。\n[Show, Don't Tell — STRICT SEPARATION]\n- Put ONLY externally observable physical expressions, gaze, posture, gestures, or audible sounds in \"action\". NEVER put inner thoughts, hidden motives, suspicions, or mental calculations inside \"action\" or \"dialogue\".\n- Put spoken words ONLY in \"dialogue\" (or null for action_only).\n- Put 1 brief private sentence of inner motive/thought (for sentient NPCs) or 1 short non-anthropomorphic animal instinct phrase (for creatures) in \"internal_thought\" (concise English or %s). It stays strictly backend-only and is NEVER shown to players or storybooks.\n", roleplayStyle, langRule, targetLoc))
+	}
 	if len(beats) == 1 {
 		sb.WriteString("\n[STRICT BEAT COUNT]\nOutput EXACTLY 1 beat in the \"beats\" array matching Planned Beat #1 (exact speaker_id and beat_type). Do NOT add extra beats, do NOT write actions or dialogue for the player or any other character, and do NOT repeat events already performed in earlier beats.\n")
 	} else {
@@ -565,18 +656,23 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	sb.WriteString("\n[Planned Beats & Per-Character Constraints]\n")
 	for i, b := range beats {
 		if b.BeatType == BeatTypeNarrator {
-			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write 1-2 sentences of concise evocative English environment/atmosphere narration ONLY in %s without moral lecturing; NEVER speak dialogue for any character, NEVER narrate multi-turn NPC exchanges or player reactions, and NEVER leak hidden player names/traits.)\n",
-				i+1, b.BeatType, b.Cue, roleplayStyle))
+			if targetLoc == domain.DefaultLocale {
+				sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (Write 1-2 sentences of concise evocative English environment/atmosphere narration ONLY in %s without moral lecturing; NEVER speak dialogue for any character, NEVER narrate multi-turn NPC exchanges or player reactions, and NEVER leak hidden player names/traits.)\n",
+					i+1, b.BeatType, b.Cue, roleplayStyle))
+			} else {
+				sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (直接以「%s」撰寫 1-2 句具臨場感的環境／氛圍旁白，依%s表現，不進行道德說教；嚴禁替任何角色說台詞、嚴禁包辦多輪對話或玩家反應，亦嚴禁洩漏玩家未公開的姓名或隱藏設定。)\n",
+					i+1, b.BeatType, b.Cue, langRule, roleplayStyle))
+			}
 			continue
 		}
 		npc := b.NPC
 		if npc == nil {
 			continue
 		}
-		displayName := npc.DisplayCanonicalName()
+		displayName := npcPromptDisplayName(*npc, targetLoc)
 		shortName := npc.ShortCanonicalName()
 		nameLabel := fmt.Sprintf("%q", displayName)
-		if shortName != "" && shortName != displayName {
+		if shortName != "" && shortName != displayName && targetLoc == domain.DefaultLocale {
 			nameLabel = fmt.Sprintf("%q (short_name=%q)", displayName, shortName)
 		}
 		isCreature := !npc.CanSpeakDialogue()
@@ -659,7 +755,8 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		}
 	}
 
-	sb.WriteString(`
+	if targetLoc == domain.DefaultLocale {
+		sb.WriteString(`
 [Output Format — Strict JSON ONLY, Canonical English]
 Output ONLY valid JSON:
 {
@@ -677,10 +774,30 @@ Output ONLY valid JSON:
   ]
 }
 All "action" and "dialogue" text MUST be in natural, evocative Canonical English. Keep affinity_delta in [-20, 20].`)
+	} else {
+		sb.WriteString(fmt.Sprintf(`
+[Output Format — Strict JSON ONLY, Native %s]
+Output ONLY valid JSON:
+{
+  "beats": [
+    {
+      "beat_type": "narrator" | "dialogue" | "action_only" | "interrupt",
+      "speaker_id": "narrator" | "<exact npc speaker_id>",
+      "action": "以「%s」撰寫的簡短外在可見肢體動作（不加星號；非智慧生物僅限第三人稱純感官觀察）",
+      "dialogue": "以「%s」撰寫的角色口語台詞（1-3 句），若 beat_type 為 action_only 則填 null",
+      "internal_thought": "1 concise backend-only sentence of private inner motive (or non-anthropomorphic animal instinct drive for creatures; NEVER shown to players)",
+      "affinity_delta": 0,
+      "acquaintance_status": "optional: stranger|acquainted|familiar|trusted|hostile",
+      "impression_tags": ["optional concise English impression tags"]
+    }
+  ]
+}
+All "action" and "dialogue" text MUST be written directly in %s (NEVER translate through English first). Keep JSON keys and enum values exact, and keep affinity_delta in [-20, 20].`, targetLoc, langRule, langRule, langRule))
+	}
 
 	var ub strings.Builder
 	if len(history) > 0 {
-		ub.WriteString(buildHistoryPromptWithWorldAndNPCs(history, &pack, rc.NPCs))
+		ub.WriteString(buildHistoryPromptForLocale(history, &pack, rc.NPCs, targetLoc, TurnHistoryTranslationsFromContext(ctx)))
 	}
 	if pub := buildPublicBeatContext(priorPublic, beatNames); pub != "" {
 		ub.WriteString("\n" + pub)

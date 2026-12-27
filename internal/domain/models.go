@@ -99,7 +99,39 @@ type Message struct {
 	CreatedAt          string         `json:"created_at"`
 }
 
-// ResolveMessageForLocale projects a stored Message (Canonical English + optional original_content)
+// EffectiveText returns Content when populated, falling back to OriginalContent
+// for native non-English messages whose async Canonical English backfill is pending.
+func (m Message) EffectiveText() string {
+	if strings.TrimSpace(m.Content) != "" {
+		return m.Content
+	}
+	if m.OriginalContent != nil {
+		return *m.OriginalContent
+	}
+	return ""
+}
+
+// DisplayContentForLocale returns the best available text for targetLocale without
+// triggering a remote translation call.
+func (m Message) DisplayContentForLocale(targetLocale string) string {
+	target := NormalizeLocale(targetLocale)
+	source := NormalizeLocale(m.SourceLocale)
+	if m.SourceLocale == "" {
+		source = DefaultLocale
+	}
+	if source == target && m.OriginalContent != nil && strings.TrimSpace(*m.OriginalContent) != "" {
+		return *m.OriginalContent
+	}
+	if strings.TrimSpace(m.Content) != "" {
+		return m.Content
+	}
+	if m.OriginalContent != nil {
+		return *m.OriginalContent
+	}
+	return ""
+}
+
+// ResolveMessageForLocale projects a stored Message (Canonical English and/or original_content)
 // into the viewer's target locale without mutating the underlying DB record.
 func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string) Message {
 	viewer := NormalizeLocale(viewerLocale)
@@ -111,6 +143,10 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 	if msg.CanonicalContent != "" {
 		canonical = msg.CanonicalContent
 	}
+	orig := ""
+	if msg.OriginalContent != nil {
+		orig = *msg.OriginalContent
+	}
 
 	resolved := msg
 	resolved.SourceLocale = source
@@ -119,11 +155,11 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 	resolved.TranslationPending = false
 
 	switch {
-	case source == viewer && msg.OriginalContent != nil && *msg.OriginalContent != "":
-		resolved.Content = *msg.OriginalContent
+	case source == viewer && orig != "":
+		resolved.Content = orig
 		resolved.Locale = viewer
 	case viewer == DefaultLocale:
-		if source == DefaultLocale && (msg.OriginalContent == nil || *msg.OriginalContent == "") && ContainsNonEnglishScript(canonical) {
+		if source == DefaultLocale && orig == "" && ContainsNonEnglishScript(canonical) {
 			resolved.OriginalContent = StrPtr(canonical)
 			if translatedContent != "" {
 				resolved.Content = translatedContent
@@ -132,6 +168,17 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 			} else {
 				resolved.Content = canonical
 				resolved.Locale = DefaultLocale
+				resolved.TranslationPending = true
+			}
+		} else if canonical == "" && orig != "" && source != DefaultLocale {
+			if translatedContent != "" {
+				resolved.Content = translatedContent
+				resolved.CanonicalContent = translatedContent
+				resolved.Locale = DefaultLocale
+				resolved.IsTranslated = true
+			} else {
+				resolved.Content = orig
+				resolved.Locale = source
 				resolved.TranslationPending = true
 			}
 		} else {
@@ -147,8 +194,13 @@ func ResolveMessageForLocale(msg Message, viewerLocale, translatedContent string
 		resolved.Content = canonical
 		resolved.Locale = viewer
 	default:
-		resolved.Content = canonical
-		resolved.Locale = DefaultLocale
+		if canonical != "" {
+			resolved.Content = canonical
+			resolved.Locale = DefaultLocale
+		} else {
+			resolved.Content = orig
+			resolved.Locale = source
+		}
 		resolved.TranslationPending = true
 	}
 
@@ -1440,10 +1492,11 @@ type WSEvent struct {
 	Content           string                   `json:"content,omitempty"`
 	OriginalContent   string                   `json:"original_content,omitempty"`
 	CanonicalContent  string                   `json:"canonical_content,omitempty"`
-	SourceLocale      string                   `json:"source_locale,omitempty"`
-	Locale            string                   `json:"locale,omitempty"`
-	IsTranslated      bool                     `json:"is_translated,omitempty"`
-	Translations      map[string]string        `json:"translations,omitempty"`
+	SourceLocale       string                   `json:"source_locale,omitempty"`
+	Locale             string                   `json:"locale,omitempty"`
+	IsTranslated       bool                     `json:"is_translated,omitempty"`
+	TranslationPending bool                     `json:"translation_pending,omitempty"`
+	Translations       map[string]string        `json:"translations,omitempty"`
 	Chunk             string                   `json:"chunk,omitempty"`
 	ChunkTranslations map[string]string        `json:"chunk_translations,omitempty"`
 	Scene             *SceneSnapshot           `json:"scene,omitempty"`

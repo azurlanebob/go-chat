@@ -152,7 +152,8 @@ func (s *HotPathService) ListMessagesForViewerCharacter(ctx context.Context, roo
 		needTranslations := locale != domain.DefaultLocale
 		if !needTranslations {
 			for _, r := range rows {
-				if r.OriginalContent == nil && (r.SourceLocale == "" || r.SourceLocale == domain.DefaultLocale) && domain.ContainsNonEnglishScript(r.Content) {
+				if (r.OriginalContent == nil && (r.SourceLocale == "" || r.SourceLocale == domain.DefaultLocale) && domain.ContainsNonEnglishScript(r.Content)) ||
+					(r.SourceLocale != "" && r.SourceLocale != domain.DefaultLocale && strings.TrimSpace(r.Content) == "") {
 					needTranslations = true
 					break
 				}

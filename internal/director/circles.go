@@ -1315,6 +1315,9 @@ func (d *SceneDirector) mirrorCircleUserMessageToPeers(
 		if d.cache != nil {
 			_ = d.cache.InvalidateRoom(ctx, roomID)
 		}
+		if srcLocale != domain.DefaultLocale && strings.TrimSpace(peerMsg.Content) == "" {
+			d.EnsureMessageBackfillAsync(roomID, []string{peerMsg.ID}, srcLocale, d.otherActiveRoomLocales(ctx, roomID, srcLocale))
+		}
 		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
 			Type:             "message.created",
 			RoomID:           roomID,

@@ -28,6 +28,75 @@ type TurnSpec struct {
 	MemorySummary   *domain.NPCMemorySummary
 	RecentThoughts  []string
 	PlayerInventory []domain.InventoryItem
+	TargetLocale    string
+}
+
+type turnTargetLocaleContextKey struct{}
+type turnHistoryTranslationsContextKey struct{}
+
+// WithTurnTargetLocale attaches the round's native output locale to ctx.
+func WithTurnTargetLocale(ctx context.Context, locale string) context.Context {
+	norm := domain.NormalizeLocale(locale)
+	return context.WithValue(ctx, turnTargetLocaleContextKey{}, norm)
+}
+
+// TurnTargetLocaleFromContext retrieves the round's target locale (defaults to "en").
+func TurnTargetLocaleFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(turnTargetLocaleContextKey{}).(string); ok && v != "" {
+		return domain.NormalizeLocale(v)
+	}
+	return domain.DefaultLocale
+}
+
+// WithTurnHistoryTranslations attaches preloaded message translations for the active target locale.
+func WithTurnHistoryTranslations(ctx context.Context, translations map[string]string) context.Context {
+	if len(translations) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, turnHistoryTranslationsContextKey{}, translations)
+}
+
+// TurnHistoryTranslationsFromContext retrieves preloaded history translations for the target locale.
+func TurnHistoryTranslationsFromContext(ctx context.Context) map[string]string {
+	if v, ok := ctx.Value(turnHistoryTranslationsContextKey{}).(map[string]string); ok {
+		return v
+	}
+	return nil
+}
+
+func resolveTurnTargetLocale(ctx context.Context, turn TurnSpec) string {
+	if strings.TrimSpace(turn.TargetLocale) != "" {
+		return domain.NormalizeLocale(turn.TargetLocale)
+	}
+	return TurnTargetLocaleFromContext(ctx)
+}
+
+func buildOutputLanguageRule(targetLocale string) string {
+	loc := domain.NormalizeLocale(targetLocale)
+	switch loc {
+	case "zh-TW":
+		return "繁體中文（台灣正體漢字與「」『』標點；嚴禁混用簡體字或無故夾雜英文詞彙）"
+	case "zh-CN":
+		return "簡體中文（简体中文，避免混用繁體字）"
+	case domain.DefaultLocale:
+		return "natural, evocative English"
+	default:
+		return fmt.Sprintf("natural, evocative %s (%s)", domain.LocaleDisplayName(loc), loc)
+	}
+}
+
+func npcPromptDisplayName(n domain.NPC, targetLocale string) string {
+	loc := domain.NormalizeLocale(targetLocale)
+	canonical := n.DisplayCanonicalName()
+	if loc != domain.DefaultLocale {
+		if localized := strings.TrimSpace(n.LocalizedName(loc)); localized != "" && !strings.EqualFold(localized, canonical) {
+			if canonical != "" {
+				return fmt.Sprintf("%s (%s)", localized, canonical)
+			}
+			return localized
+		}
+	}
+	return canonical
 }
 
 type worldPackContextKey struct{}
@@ -167,8 +236,10 @@ func (g *GeminiStreamer) Complete(ctx context.Context, systemPrompt, userPrompt 
 func (g *GeminiStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	started := time.Now()
 	wp := WorldPackFromContext(ctx)
+	targetLoc := resolveTurnTargetLocale(ctx, turn)
+	turn.TargetLocale = targetLoc
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
+	userPrompt := buildHistoryPromptForLocale(history, wp, room.NPCs, targetLoc, TurnHistoryTranslationsFromContext(ctx))
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{
@@ -279,6 +350,11 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	if wp != nil && wp.Genre != "" && wp.Genre != "medieval_fantasy" {
 		roleplayStyle = "寫實沉浸式世界觀風格"
 	}
+	targetLoc := domain.DefaultLocale
+	if strings.TrimSpace(turn.TargetLocale) != "" {
+		targetLoc = domain.NormalizeLocale(turn.TargetLocale)
+	}
+	langRule := buildOutputLanguageRule(targetLoc)
 
 	if turn.SenderType == domain.SenderNarrator {
 		var nsb strings.Builder
@@ -293,7 +369,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if len(turn.PassiveNPCs) > 0 {
 			var pNames []string
 			for _, p := range turn.PassiveNPCs {
-				desc := p.DisplayCanonicalName()
+				desc := npcPromptDisplayName(p, targetLoc)
 				if p.AppearanceSummary != "" {
 					desc += "（" + p.AppearanceSummary + "）"
 				}
@@ -310,14 +386,24 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if notPresent := CollectNotPresentMentionedNPCs(room, nil, nil); len(notPresent) > 0 {
 			nsb.WriteString(FormatNotPresentConstraintBlock(room.Scene.Location, notPresent))
 		}
-		nsb.WriteString(fmt.Sprintf("\n\n【風格與輸出語言鐵則】依%s描寫場景與氛圍，不進行道德說教，嚴禁跳出旁白視角。\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.", roleplayStyle))
+		if targetLoc == domain.DefaultLocale {
+			nsb.WriteString(fmt.Sprintf("\n\n【風格與輸出語言鐵則】依%s描寫場景與氛圍，不進行道德說教，嚴禁跳出旁白視角。\n【Output Language】Write the narration strictly in natural, evocative English (1 to 2 sentences), regardless of the language of the scene notes above.", roleplayStyle))
+		} else {
+			nsb.WriteString(fmt.Sprintf("\n\n【風格與輸出語言鐵則】依%s描寫場景與氛圍，不進行道德說教，嚴禁跳出旁白視角。\n【Output Language】請嚴格直接以「%s」撰寫 1 到 2 句自然且具臨場感的旁白，直接貼合該語系語感與文風（不先翻寫英文）。", roleplayStyle, langRule))
+		}
 		return nsb.String()
 	}
 
 	npcSpeakerName := turn.SenderName
 	npcShortName := ""
 	if turn.NPC != nil {
-		if c := turn.NPC.DisplayCanonicalName(); c != "" {
+		if targetLoc != domain.DefaultLocale {
+			if localized := strings.TrimSpace(turn.NPC.LocalizedName(targetLoc)); localized != "" {
+				npcSpeakerName = localized
+			} else if c := turn.NPC.DisplayCanonicalName(); c != "" {
+				npcSpeakerName = c
+			}
+		} else if c := turn.NPC.DisplayCanonicalName(); c != "" {
 			npcSpeakerName = c
 		}
 		if s := turn.NPC.ShortCanonicalName(); s != "" && s != npcSpeakerName {
@@ -326,7 +412,11 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	}
 	speakerLabel := npcSpeakerName
 	if npcShortName != "" {
-		speakerLabel = fmt.Sprintf("%s (short name: %s)", npcSpeakerName, npcShortName)
+		if targetLoc == domain.DefaultLocale {
+			speakerLabel = fmt.Sprintf("%s (short name: %s)", npcSpeakerName, npcShortName)
+		} else if can := turn.NPC.DisplayCanonicalName(); can != "" && can != npcSpeakerName {
+			speakerLabel = fmt.Sprintf("%s (canonical: %s)", npcSpeakerName, can)
+		}
 	}
 
 	var sb strings.Builder
@@ -431,7 +521,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	var otherNames []string
 	for _, other := range room.NPCs {
 		if other.ID != turn.SenderID && other.IsPresentInScene() {
-			otherNames = append(otherNames, other.DisplayCanonicalName())
+			otherNames = append(otherNames, npcPromptDisplayName(other, targetLoc))
 		}
 	}
 	if len(otherNames) > 0 {
@@ -460,18 +550,34 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 
 	if !turn.NPC.CanSpeakDialogue() || turn.BeatType == BeatTypeActionOnly {
 		if !turn.NPC.CanSpeakDialogue() {
-			sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】Output ONLY 1-2 brief third-person English physical/sensory sentences for %s wrapped in asterisks (e.g. *%s raises its hackles, lets out a low, wary bark, and tucks its tail low while fixing its eyes on you.*), with ZERO spoken dialogue and ZERO inner thoughts.", npcSpeakerName, roleplayStyle, npcSpeakerName, npcSpeakerName))
+			if targetLoc == domain.DefaultLocale {
+				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】Output ONLY 1-2 brief third-person English physical/sensory sentences for %s wrapped in asterisks (e.g. *%s raises its hackles, lets out a low, wary bark, and tucks its tail low while fixing its eyes on you.*), with ZERO spoken dialogue and ZERO inner thoughts.", npcSpeakerName, roleplayStyle, npcSpeakerName, npcSpeakerName))
+			} else {
+				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出 1 到 2 句第三人稱純外部感官觀察動作（前後以 * 星號包覆），嚴禁出現人類台詞與任何心理活動。", npcSpeakerName, roleplayStyle, langRule))
+			}
 			return sb.String()
 		}
-		sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s glances toward the door and wipes the counter slowly.*), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+		if targetLoc == domain.DefaultLocale {
+			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s glances toward the door and wipes the counter slowly.*), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+		} else {
+			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出簡短第三人稱肢體反應動作（前後以 * 星號包覆），嚴禁輸出任何說話台詞。", roleplayStyle, langRule))
+		}
 		return sb.String()
 	}
 	if turn.BeatType == BeatTypeInterrupt {
-		sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+		if targetLoc == domain.DefaultLocale {
+			sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Write %s's immediate, urgent in-character English interruption (1 to 2 sentences). Speak and act ONLY as %s.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+		} else {
+			sb.WriteString(fmt.Sprintf("\n\n【情緒插話節拍（interrupt）】你因自身性格或目標忍不住立即插話或搶先表態。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】請嚴格直接以「%s」寫出 %s 當下急切插話的反應與台詞（1 到 2 句）。只扮演 %s 本人，嚴禁替其他角色發言。", roleplayStyle, langRule, npcSpeakerName, npcSpeakerName))
+		}
 		return sb.String()
 	}
 
-	sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+	if targetLoc == domain.DefaultLocale {
+		sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Write your character's spoken dialogue strictly in natural, in-character English (1 to 3 sentences), regardless of the language of the lore or knowledge notes above. Directly answer the latest question or invitation addressed to %s and advance the scene with a concrete reaction, answer, clue, or decision. Speak and act ONLY as %s; NEVER narrate actions or write dialogue for any other character or NPC.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+	} else {
+		sb.WriteString(fmt.Sprintf("\n\n請根據最近對話與前一位角色的發言自然接話（1 到 3 句），嚴禁跳出角色。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】請嚴格直接以「%s」自然寫出符合角色神韻的動作與台詞（1 到 3 句），完整保留原文語感與氛圍；正面回應向 %s 提出的最新問題或邀請並推進劇情。只扮演 %s 本人，嚴禁替其他角色或旁白發言。", roleplayStyle, langRule, npcSpeakerName, npcSpeakerName))
+	}
 	return sb.String()
 }
 
@@ -635,14 +741,23 @@ func buildHistoryPromptWithWorld(history []domain.Message, wp *domain.WorldPack)
 }
 
 func buildHistoryPromptWithWorldAndNPCs(history []domain.Message, wp *domain.WorldPack, npcs []domain.NPC) string {
+	return buildHistoryPromptForLocale(history, wp, npcs, domain.DefaultLocale, nil)
+}
+
+func buildHistoryPromptForLocale(history []domain.Message, wp *domain.WorldPack, npcs []domain.NPC, targetLocale string, translations map[string]string) string {
+	loc := domain.NormalizeLocale(targetLocale)
 	actorLabel := "旅人"
 	if wp != nil {
 		actorLabel = wp.ActorFallbackLabel()
 	}
-	npcCanonicalByID := make(map[string]string, len(npcs))
+	npcLabelByID := make(map[string]string, len(npcs))
 	for _, n := range npcs {
 		if n.ID != "" {
-			npcCanonicalByID[n.ID] = n.DisplayCanonicalName()
+			if loc != domain.DefaultLocale {
+				npcLabelByID[n.ID] = n.LocalizedName(loc)
+			} else {
+				npcLabelByID[n.ID] = n.DisplayCanonicalName()
+			}
 		}
 	}
 	var sb strings.Builder
@@ -652,8 +767,8 @@ func buildHistoryPromptWithWorldAndNPCs(history []domain.Message, wp *domain.Wor
 		if m.SenderType == domain.SenderUser {
 			// Avoid leaking unrevealed character names/titles via sender_name metadata
 			name = actorLabel
-		} else if m.SenderType == domain.SenderNPC && npcCanonicalByID[m.SenderID] != "" {
-			name = npcCanonicalByID[m.SenderID]
+		} else if m.SenderType == domain.SenderNPC && npcLabelByID[m.SenderID] != "" {
+			name = npcLabelByID[m.SenderID]
 		} else if m.SenderName != nil && *m.SenderName != "" {
 			name = *m.SenderName
 		}
@@ -665,7 +780,17 @@ func buildHistoryPromptWithWorldAndNPCs(history []domain.Message, wp *domain.Wor
 				timePrefix = domain.FormatStarTimeShort(*m.SceneSnapshot.StarTime) + " "
 			}
 		}
-		sb.WriteString(fmt.Sprintf("[%s%s/%s]: %s\n", timePrefix, m.SenderType, name, m.Content))
+		msgText := m.DisplayContentForLocale(loc)
+		if loc != domain.DefaultLocale {
+			src := domain.NormalizeLocale(m.SourceLocale)
+			if m.SourceLocale == "" {
+				src = domain.DefaultLocale
+			}
+			if src != loc && translations != nil && strings.TrimSpace(translations[m.ID]) != "" {
+				msgText = translations[m.ID]
+			}
+		}
+		sb.WriteString(fmt.Sprintf("[%s%s/%s]: %s\n", timePrefix, m.SenderType, name, msgText))
 	}
 	return sb.String()
 }
@@ -770,8 +895,10 @@ func (o *OpenAICompatibleStreamer) Complete(ctx context.Context, systemPrompt, u
 func (o *OpenAICompatibleStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, history []domain.Message, turn TurnSpec, triggerReason string, onChunk func(string) error) (string, error) {
 	started := time.Now()
 	wp := WorldPackFromContext(ctx)
+	targetLoc := resolveTurnTargetLocale(ctx, turn)
+	turn.TargetLocale = targetLoc
 	systemPrompt := BuildSystemPromptWithWorld(room, turn, triggerReason, wp)
-	userPrompt := buildHistoryPromptWithWorldAndNPCs(history, wp, room.NPCs)
+	userPrompt := buildHistoryPromptForLocale(history, wp, room.NPCs, targetLoc, TurnHistoryTranslationsFromContext(ctx))
 	recordLLMCallPrompt(ctx, systemPrompt+"\n\n"+userPrompt)
 
 	payload := map[string]any{
@@ -907,7 +1034,7 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 		}
 		lastLine := ""
 		if len(history) > 0 {
-			lastLine = history[len(history)-1].Content
+			lastLine = history[len(history)-1].EffectiveText()
 		}
 		text = fmt.Sprintf("Looking out at the %s sky, %s speaks calmly: \"Hearing '%s', it seems our tale has only just begun.\"",
 			season,

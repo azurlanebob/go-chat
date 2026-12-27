@@ -181,7 +181,7 @@ func BuildExtractionPromptsWithWorld(
 		start = len(history) - 6
 	}
 	for _, m := range history[start:] {
-		ub.WriteString(fmt.Sprintf("[%s]: %s\n", m.SenderType, m.Content))
+		ub.WriteString(fmt.Sprintf("[%s]: %s\n", m.SenderType, m.EffectiveText()))
 	}
 	ub.WriteString(fmt.Sprintf("\n【本輪玩家最新發言】\n%s\n", latestContent))
 

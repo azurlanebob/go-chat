@@ -205,8 +205,9 @@ func TestBOB42_CoopCreatureCoWrittenForcedActionOnly(t *testing.T) {
 	if msgs[0].EntryType != domain.EntryTypeAction || msgs[0].BeatType != domain.BeatActionOnly {
 		t.Fatalf("expected co-written creature message forced to action/action_only, got entry=%q beat=%q", msgs[0].EntryType, msgs[0].BeatType)
 	}
-	if !strings.HasPrefix(msgs[0].Content, "*") || !strings.HasSuffix(msgs[0].Content, "*") {
-		t.Fatalf("expected co-written creature action wrapped in asterisks without quotes, got %q", msgs[0].Content)
+	eff := msgs[0].EffectiveText()
+	if !strings.HasPrefix(eff, "*") || !strings.HasSuffix(eff, "*") {
+		t.Fatalf("expected co-written creature action wrapped in asterisks without quotes, got %q", eff)
 	}
 }
 

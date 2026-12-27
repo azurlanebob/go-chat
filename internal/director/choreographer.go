@@ -623,7 +623,7 @@ Rules:
 			start = len(history) - 5
 		}
 		for _, m := range history[start:] {
-			ub.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, m.SenderID, truncateRunes(m.Content, 100)))
+			ub.WriteString(fmt.Sprintf("[%s/%s]: %s\n", m.SenderType, m.SenderID, truncateRunes(m.EffectiveText(), 100)))
 		}
 	}
 	ub.WriteString(fmt.Sprintf("Player input: %s\n", userContent))
