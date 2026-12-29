@@ -268,3 +268,80 @@ func TestBOB39SanitizeNPCForViewerHidesNumbersAndProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestBOB39HumanPromptSuppressesElfEarBiasAndDeduplicates(t *testing.T) {
+	wp := domain.DefaultMedievalWorldPack()
+	// Simulate legacy DB worldpack/seed that still had "rounded human ears"
+	for i := range wp.Races {
+		if wp.Races[i].Key == "human" {
+			wp.Races[i].MandatoryVisualTraitsEN = "human proportions, rounded human ears"
+		}
+	}
+
+	char := domain.PlayerCharacterContext{
+		ID:                   "char-meg-1",
+		Name:                 "Meg",
+		Age:                  20,
+		AppearanceSeedPrompt: "realistic medieval photograph portrait of a human, human proportions, rounded human ears",
+		VisibilityProfile: domain.VisibilityProfile{
+			Race: "人類",
+		},
+		AppearanceProfile: &domain.AppearanceProfile{
+			SkinToneCode: "tone_05",
+			FacialFeatures: &domain.FacialFeatures{
+				FaceShape:    "heart",
+				EyebrowShape: "sparse_light",
+				EyeSize:      "large",
+				EyeShape:     "deep_set",
+				EyeColor:     "sapphire_blue",
+				NoseShape:    "aquiline",
+				LipShape:     "cupid_bow",
+				ChinJawShape: "square_cleft",
+				EarShape:     "human_rounded",
+			},
+			BodyFeatures: &domain.BodyFeatures{
+				HeightTier:     "petite_short",
+				BodyBuild:      "average_balanced",
+				ShoulderWidth:  "broad",
+				WaistHipRatio:  "straight_cylindrical",
+				LimbProportion: "long_slender",
+			},
+		},
+	}
+
+	seed := director.BuildCharacterAppearanceSeedPromptWithWorld(char, &wp)
+	lowerSeed := strings.ToLower(seed)
+	if strings.Contains(lowerSeed, "ears") {
+		t.Fatalf("human positive seed prompt must NOT mention ears (triggers elf-ear bias), got: %s", seed)
+	}
+	if strings.Count(lowerSeed, "human proportions") > 1 {
+		t.Fatalf("human positive seed prompt must deduplicate 'human proportions', got: %s", seed)
+	}
+	// Micro-facial tags should be omitted so full-body framing is preserved
+	for _, noisy := range []string{"sparse eyebrows", "cupid's", "aquiline nose", "deep-set eyes", "broad wide shoulders"} {
+		if strings.Contains(lowerSeed, noisy) {
+			t.Fatalf("human positive seed prompt should stay concise and omit %q, got: %s", noisy, seed)
+		}
+	}
+	if !strings.Contains(lowerSeed, "sapphire blue eyes") {
+		t.Fatalf("human positive seed prompt should retain eye color, got: %s", seed)
+	}
+
+	// Race-aware negative prompt suppresses pointed/elf ears for humans, but allows them for elves/half-elves/creatures
+	humanNeg := director.BuildRaceNegativePromptWithWorld("人類", char.AppearanceProfile, domain.NPCEntityKindSentient, &wp)
+	if !strings.Contains(humanNeg, "pointed ears") || !strings.Contains(humanNeg, "elf ears") {
+		t.Fatalf("human negative prompt must exclude pointed/elf ears, got: %q", humanNeg)
+	}
+	elfNeg := director.BuildRaceNegativePromptWithWorld("精靈", nil, domain.NPCEntityKindSentient, &wp)
+	if elfNeg != "" {
+		t.Fatalf("elf negative prompt must NOT exclude pointed ears, got: %q", elfNeg)
+	}
+	halfElfNeg := director.BuildRaceNegativePromptWithWorld("半精靈", nil, domain.NPCEntityKindSentient, &wp)
+	if halfElfNeg != "" {
+		t.Fatalf("half-elf negative prompt must NOT exclude pointed ears, got: %q", halfElfNeg)
+	}
+	wolfNeg := director.BuildRaceNegativePromptWithWorld("野獸", nil, domain.NPCEntityKindCreature, &wp)
+	if wolfNeg != "" {
+		t.Fatalf("creature negative prompt must NOT exclude animal ears, got: %q", wolfNeg)
+	}
+}

@@ -6817,10 +6817,30 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	}
 	visualPrompt := BuildAvatarVisualPromptWithScene(seedPrompt, deltaForPrompt, scenePtr, locSeedPrompt, wp)
 
+	negPrompt := strings.TrimSpace(wp.VisualPipeline.BaseNegative)
+	var actorRace string
+	var actorProfile *domain.AppearanceProfile
+	actorKind := domain.NPCEntityKindSentient
+	if isCharPriority {
+		actorRace = job.Character.VisibilityProfile.Race
+		actorProfile = job.Character.AppearanceProfile
+	} else {
+		actorRace = job.NPC.Race
+		actorProfile = job.NPC.AppearanceProfile
+		actorKind = job.NPC.EffectiveEntityKind()
+	}
+	if raceNeg := BuildRaceNegativePromptWithWorld(actorRace, actorProfile, actorKind, wp); raceNeg != "" {
+		if negPrompt != "" {
+			negPrompt = negPrompt + ", " + raceNeg
+		} else {
+			negPrompt = raceNeg
+		}
+	}
+
 	res, err := gen.GenerateAvatar(ctx, AvatarGenerateRequest{
 		NPCID:            actorID,
 		Prompt:           visualPrompt,
-		NegativePrompt:   wp.VisualPipeline.BaseNegative,
+		NegativePrompt:   negPrompt,
 		Preset:           VisualPresetFullBody,
 		Seed:             visualSeed,
 		Steps:            4,

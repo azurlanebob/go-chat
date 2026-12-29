@@ -663,11 +663,11 @@ var (
 		"heavy_protruding": "heavy broad jaw",
 	}
 	earShapeENMap = map[string]string{
-		"human_rounded":         "rounded human ears",
+		"human_rounded":         "", // Human ears are default; mentioning "ears" in positive prompts triggers elf-ear bias in fantasy diffusion models.
 		"elf_long_pointed":      "slender elongated pointed elf ears",
 		"half_elf_soft_pointed": "softly pointed half-elf ears",
 		"orc_notched_pointed":   "notched pointed orc ears",
-		"dwarf_broad":           "sturdy broad dwarf ears",
+		"dwarf_broad":           "",
 	}
 	heightTierENMap = map[string]string{
 		"petite_short":   "petite short stature",
@@ -770,7 +770,14 @@ func BuildImmutableAppearanceTraitsEN(
 	}
 
 	if strings.TrimSpace(race.MandatoryVisualTraitsEN) != "" {
-		add(race.MandatoryVisualTraitsEN)
+		for _, part := range strings.Split(race.MandatoryVisualTraitsEN, ",") {
+			clean := strings.TrimSpace(part)
+			lower := strings.ToLower(clean)
+			if clean == "" || lower == "rounded human ears" || lower == "human ears" {
+				continue
+			}
+			add(clean)
+		}
 	}
 	if profile == nil {
 		return out
@@ -794,15 +801,10 @@ func BuildImmutableAppearanceTraitsEN(
 	if spec, ok := LookupSkinTone(profile.SkinToneCode); ok {
 		add(spec.PromptEN)
 	}
+	// Keep image-gen facial cues concise so CLIP attention stays on full-body composition and race identity
+	// rather than collapsing into a close-up headshot or triggering fantasy ear bias.
 	if f := profile.FacialFeatures; f != nil {
-		add(faceShapeENMap[f.FaceShape])
-		add(eyebrowENMap[f.EyebrowShape])
-		add(eyeSizeENMap[f.EyeSize])
-		add(eyeShapeENMap[f.EyeShape])
 		add(eyeColorENMap[f.EyeColor])
-		add(noseShapeENMap[f.NoseShape])
-		add(lipShapeENMap[f.LipShape])
-		add(chinJawENMap[f.ChinJawShape])
 		add(earShapeENMap[f.EarShape])
 		if f.InnateMarks != "" && f.InnateMarks != "none" {
 			add(strings.ReplaceAll(f.InnateMarks, "_", " "))
@@ -817,12 +819,9 @@ func BuildImmutableAppearanceTraitsEN(
 			add(heightTierENMap[b.HeightTier])
 		}
 		add(bodyBuildENMap[b.BodyBuild])
-		add(shoulderENMap[b.ShoulderWidth])
 		if isAdult && b.ChestSize != "" && b.ChestSize != "neutral" && b.ChestSize != "child_neutral" {
 			add(chestENMap[b.ChestSize])
 		}
-		add(waistHipENMap[b.WaistHipRatio])
-		add(limbENMap[b.LimbProportion])
 		if b.TailStyle != "" {
 			add(strings.ReplaceAll(b.TailStyle, "_", " "))
 		}
