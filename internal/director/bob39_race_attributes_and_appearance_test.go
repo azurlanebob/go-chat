@@ -344,4 +344,8 @@ func TestBOB39HumanPromptSuppressesElfEarBiasAndDeduplicates(t *testing.T) {
 	if wolfNeg != "" {
 		t.Fatalf("creature negative prompt must NOT exclude animal ears, got: %q", wolfNeg)
 	}
+	customEarProfile := &domain.AppearanceProfile{CustomTraitsEN: []string{"delicate fox ears"}}
+	if neg := director.BuildRaceNegativePromptWithWorld("人類", customEarProfile, domain.NPCEntityKindSentient, &wp); neg != "" {
+		t.Fatalf("character with custom animal/pointed ear traits must NOT suppress them in negative prompt, got: %q", neg)
+	}
 }

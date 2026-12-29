@@ -1292,6 +1292,9 @@ func BuildRaceNegativePromptWithWorld(race string, profile *domain.AppearancePro
 		strings.Contains(raceKey, "elf") || strings.Contains(raceKey, "精靈") || strings.Contains(raceKey, "獸人") {
 		return ""
 	}
+	if profile != nil && len(profile.CustomTraitsEN) > 0 {
+		traitsCheck = strings.TrimSpace(traitsCheck + " " + strings.ToLower(strings.Join(profile.CustomTraitsEN, " ")))
+	}
 	for _, cue := range []string{"pointed ear", "elf ear", "long ear", "animal ear", "fox ear", "cat ear", "wolf ear", "rabbit ear", "beastkin", "kemonomimi"} {
 		if strings.Contains(traitsCheck, cue) {
 			return ""
