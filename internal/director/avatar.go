@@ -276,26 +276,7 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 	structuredTraits := domain.BuildImmutableAppearanceTraitsEN(npc.AppearanceProfile, raceRec, entityKind, genderCue, ageYears, adultAge)
 
 	appendMissingTraits := func(base string) string {
-		lowerBase := strings.ToLower(base)
-		var extra []string
-		if mandatoryTraits != "" {
-			for _, part := range strings.Split(mandatoryTraits, ",") {
-				clean := strings.TrimSpace(part)
-				if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
-					extra = append(extra, clean)
-				}
-			}
-		}
-		for _, tr := range structuredTraits {
-			clean := strings.TrimSpace(tr)
-			if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
-				extra = append(extra, clean)
-			}
-		}
-		if len(extra) == 0 {
-			return base
-		}
-		return base + ", " + strings.Join(extra, ", ")
+		return appendMissingVisualTraits(base, mandatoryTraits, structuredTraits)
 	}
 
 	if seed := SanitizeImmutableSeedPrompt(npc.AppearanceSeedPrompt); seed != "" {
@@ -564,12 +545,18 @@ func BuildSceneBackgroundClauseWithWorld(scene *domain.SceneSnapshot, locSeedPro
 		if clean == "" || containsNonASCII(clean) {
 			return
 		}
-		key := strings.ToLower(clean)
-		if _, ok := seen[key]; ok {
-			return
+		for _, seg := range strings.Split(clean, ",") {
+			trimmed := strings.TrimSpace(seg)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			parts = append(parts, trimmed)
 		}
-		seen[key] = struct{}{}
-		parts = append(parts, clean)
 	}
 
 	if seed := strings.TrimSpace(locSeedPrompt); seed != "" {
@@ -1135,26 +1122,7 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 	structuredTraits := domain.BuildImmutableAppearanceTraitsEN(char.AppearanceProfile, raceRec, domain.NPCEntityKindSentient, genderCue, ageYears, adultAge)
 
 	appendMissingTraits := func(base string) string {
-		lowerBase := strings.ToLower(base)
-		var extra []string
-		if mandatoryTraits != "" {
-			for _, part := range strings.Split(mandatoryTraits, ",") {
-				clean := strings.TrimSpace(part)
-				if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
-					extra = append(extra, clean)
-				}
-			}
-		}
-		for _, tr := range structuredTraits {
-			clean := strings.TrimSpace(tr)
-			if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
-				extra = append(extra, clean)
-			}
-		}
-		if len(extra) == 0 {
-			return base
-		}
-		return base + ", " + strings.Join(extra, ", ")
+		return appendMissingVisualTraits(base, mandatoryTraits, structuredTraits)
 	}
 
 	if existing := SanitizeImmutableSeedPrompt(char.AppearanceSeedPrompt); existing != "" {
@@ -1257,4 +1225,80 @@ func BuildCharacterAppearanceDeltaWithMutable(char domain.PlayerCharacterContext
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// isDefaultHumanEarClause returns true for phrases that mention ordinary human ears in positive
+// prompts, which paradoxically trigger pointed/elf-ear bias in fantasy diffusion checkpoints.
+func isDefaultHumanEarClause(clause string) bool {
+	lower := strings.ToLower(strings.TrimSpace(clause))
+	return lower == "rounded human ears" || lower == "human ears" || lower == "round human ears"
+}
+
+// appendMissingVisualTraits merges base prompt, mandatory race traits, and structured immutable
+// traits with full cross-clause deduplication while stripping default human ear phrases.
+func appendMissingVisualTraits(base string, mandatoryTraits string, structuredTraits []string) string {
+	var out []string
+	seen := make(map[string]struct{})
+	addClause := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			clean := strings.TrimSpace(part)
+			if clean == "" || isDefaultHumanEarClause(clean) {
+				continue
+			}
+			key := strings.ToLower(clean)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, clean)
+		}
+	}
+
+	addClause(base)
+	if mandatoryTraits != "" {
+		addClause(mandatoryTraits)
+	}
+	for _, tr := range structuredTraits {
+		addClause(tr)
+	}
+	return strings.Join(out, ", ")
+}
+
+// BuildRaceNegativePromptWithWorld returns race-specific negative prompt tokens so non-elf
+// humanoid races (such as humans, dwarves, dragonborn, starborn) do not sprout pointed elf ears
+// in medieval fantasy diffusion models.
+func BuildRaceNegativePromptWithWorld(race string, profile *domain.AppearanceProfile, entityKind string, wp *domain.WorldPack) string {
+	if entityKind == domain.NPCEntityKindCreature || (wp != nil && wp.IsCreatureRace(race)) {
+		return ""
+	}
+	if profile != nil && profile.FacialFeatures != nil {
+		switch strings.ToLower(strings.TrimSpace(profile.FacialFeatures.EarShape)) {
+		case "elf_long_pointed", "half_elf_soft_pointed", "orc_notched_pointed":
+			return ""
+		}
+	}
+	raceKey := strings.ToLower(strings.TrimSpace(race))
+	var traitsCheck string
+	if wp != nil {
+		if r, ok := wp.FindRace(race); ok {
+			if r.IsCreature() {
+				return ""
+			}
+			raceKey = strings.ToLower(strings.TrimSpace(r.Key))
+			traitsCheck = strings.ToLower(r.MandatoryVisualTraitsEN + " " + r.VisualPromptEN + " " + r.Label)
+		}
+	}
+	if raceKey == "elf" || raceKey == "half_elf" || raceKey == "orc" ||
+		strings.Contains(raceKey, "elf") || strings.Contains(raceKey, "精靈") || strings.Contains(raceKey, "獸人") {
+		return ""
+	}
+	if profile != nil && len(profile.CustomTraitsEN) > 0 {
+		traitsCheck = strings.TrimSpace(traitsCheck + " " + strings.ToLower(strings.Join(profile.CustomTraitsEN, " ")))
+	}
+	for _, cue := range []string{"pointed ear", "elf ear", "long ear", "animal ear", "fox ear", "cat ear", "wolf ear", "rabbit ear", "beastkin", "kemonomimi"} {
+		if strings.Contains(traitsCheck, cue) {
+			return ""
+		}
+	}
+	return "pointed ears, elf ears, long ears, fairy ears, animal ears"
 }
