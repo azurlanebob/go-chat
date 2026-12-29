@@ -21,7 +21,7 @@ import (
 var embeddedRPGBaseAPIJSON []byte
 
 const (
-	defaultComfyClientID     = "storing-worker"
+	defaultComfyClientID     = "taleweaving-worker"
 	defaultComfyPollInterval = 1 * time.Second
 	defaultComfyTimeout      = 180 * time.Second
 	defaultComfyMaxRetries   = 2

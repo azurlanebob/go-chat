@@ -616,7 +616,7 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("You are the Layer 3 Multi-Character Scene Performer for %s.\n", fallbackStr(pack.DisplayName, "Storing")))
+	sb.WriteString(fmt.Sprintf("You are the Layer 3 Multi-Character Scene Performer for %s.\n", fallbackStr(pack.DisplayName, "Taleweaving")))
 	if strings.TrimSpace(pack.GenreRules.WorldPrompt) != "" {
 		sb.WriteString(fmt.Sprintf("World Lore: %s\n", strings.TrimSpace(pack.GenreRules.WorldPrompt)))
 	}
