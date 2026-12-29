@@ -15,7 +15,10 @@ const (
 	EntityTypeNPC             = "npc"
 	EntityTypeNPCIdentity     = "npc_identity"
 	EntityTypeNPCAppearance   = "npc_appearance"
-	EntityTypeFaction         = "faction"
+	EntityTypeActorTraining        = "actor_training"
+	EntityTypeActorExternalBonus   = "actor_external_bonus"
+	EntityTypeActorAppearanceState = "actor_appearance_state"
+	EntityTypeFaction              = "faction"
 
 	EntityStatusIntact            = "intact"
 	EntityStatusUnderConstruction = "under_construction"

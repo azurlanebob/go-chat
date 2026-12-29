@@ -9,21 +9,28 @@ const DefaultWorldID = "world_medieval"
 
 // WorldRace defines an allowed race/species in a WorldPack with English baseline and localized descriptions.
 type WorldRace struct {
-	Key                  string            `json:"key"`
-	Label                string            `json:"label"`
-	Playable             *bool             `json:"playable,omitempty"`
-	EntityKind           string            `json:"entity_kind,omitempty"` // "sentient" (default) | "creature"
-	SizeTier             string            `json:"size_tier,omitempty"`   // "tiny" | "small" | "medium" | "large" | "huge" | "colossal"
-	BaseAllure           int               `json:"base_allure,omitempty"`
-	BasePresence         int               `json:"base_presence,omitempty"`
-	BaseThreat           int               `json:"base_threat,omitempty"`
-	Translations         map[string]string `json:"translations,omitempty"`
-	PublicDescription    string            `json:"public_description,omitempty"`
-	VisualTraits         string            `json:"visual_traits,omitempty"`
-	VisualPromptEN       string            `json:"visual_prompt_en,omitempty"`
-	NaturalLifespanYears int               `json:"natural_lifespan_years,omitempty"`
-	LifespanVariancePct  int               `json:"lifespan_variance_pct,omitempty"`
-	MobilityDefaults     *MobilityProfile  `json:"mobility_defaults,omitempty"`
+	Key                     string            `json:"key"`
+	Label                   string            `json:"label"`
+	Playable                *bool             `json:"playable,omitempty"`
+	EntityKind              string            `json:"entity_kind,omitempty"` // "sentient" (default) | "creature"
+	SizeTier                string            `json:"size_tier,omitempty"`   // "tiny" | "small" | "medium" | "large" | "huge" | "colossal"
+	BaseAllure              int               `json:"base_allure,omitempty"`
+	BasePresence            int               `json:"base_presence,omitempty"`
+	BaseThreat              int               `json:"base_threat,omitempty"`
+	HeightRangeCM           [2]int            `json:"height_range_cm,omitempty"`
+	WeightRangeKG           [2]int            `json:"weight_range_kg,omitempty"`
+	AttributeRanges         map[string][2]int `json:"attribute_ranges,omitempty"`
+	MandatoryVisualTraitsEN string            `json:"mandatory_visual_traits_en,omitempty"`
+	SkinToneRange           []string          `json:"skin_tone_range,omitempty"`
+	AllowedEyeColors        []string          `json:"allowed_eye_colors,omitempty"`
+	AllowedHairColors       []string          `json:"allowed_hair_colors,omitempty"`
+	Translations            map[string]string `json:"translations,omitempty"`
+	PublicDescription       string            `json:"public_description,omitempty"`
+	VisualTraits            string            `json:"visual_traits,omitempty"`
+	VisualPromptEN          string            `json:"visual_prompt_en,omitempty"`
+	NaturalLifespanYears    int               `json:"natural_lifespan_years,omitempty"`
+	LifespanVariancePct     int               `json:"lifespan_variance_pct,omitempty"`
+	MobilityDefaults        *MobilityProfile  `json:"mobility_defaults,omitempty"`
 }
 
 // IsPlayable reports whether players can select this race during character creation.
@@ -104,12 +111,18 @@ type WorldDefaultNPC struct {
 	LifeGoal             string                  `json:"life_goal"`
 	Mobility             string                  `json:"mobility"`
 	HomeLocation         string                  `json:"home_location"`
-	AppearanceSummary    string                  `json:"appearance_summary"`
-	AppearanceSeedPrompt string                  `json:"appearance_seed_prompt"`
-	VisualSeed           int64                   `json:"visual_seed"`
-	Mood                 string                  `json:"mood"`
-	PersonalityProfile   *NPCPersonalityProfile  `json:"personality_profile,omitempty"`
-	CharmProfile         *NPCCharmProfile        `json:"charm_profile,omitempty"`
+	AppearanceSummary        string                  `json:"appearance_summary"`
+	AppearanceSeedPrompt     string                  `json:"appearance_seed_prompt"`
+	InitialAttireEN          string                  `json:"initial_attire_en,omitempty"`
+	VisualSeed               int64                   `json:"visual_seed"`
+	AdultHeightCM            int                     `json:"adult_height_cm,omitempty"`
+	AdultWeightKG            int                     `json:"adult_weight_kg,omitempty"`
+	BaseAttributes           *CoreAttributes         `json:"base_attributes,omitempty"`
+	AppearanceProfile        *AppearanceProfile      `json:"appearance_profile,omitempty"`
+	InitialMutableAppearance *MutableAppearanceState `json:"initial_mutable_appearance,omitempty"`
+	Mood                     string                  `json:"mood"`
+	PersonalityProfile       *NPCPersonalityProfile  `json:"personality_profile,omitempty"`
+	CharmProfile             *NPCCharmProfile        `json:"charm_profile,omitempty"`
 }
 
 // WorldGenreRules holds genre-specific storytelling rules, guardrails, and baseline scene/NPCs.
@@ -581,10 +594,49 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			}
 		}
 		sizeTier := NormalizeSizeTier(tpl.SizeTier)
-		if strings.TrimSpace(tpl.SizeTier) == "" {
-			if matchedRace, ok := w.FindRace(race); ok && strings.TrimSpace(matchedRace.SizeTier) != "" {
+		var raceRec WorldRace
+		hasRace := false
+		if matchedRace, ok := w.FindRace(race); ok {
+			raceRec = matchedRace
+			hasRace = true
+			if strings.TrimSpace(tpl.SizeTier) == "" && strings.TrimSpace(matchedRace.SizeTier) != "" {
 				sizeTier = NormalizeSizeTier(matchedRace.SizeTier)
 			}
+		}
+		entityKind := NPCEntityKindSentient
+		if hasRace && raceRec.IsCreature() {
+			entityKind = NPCEntityKindCreature
+		}
+		adultH := tpl.AdultHeightCM
+		adultW := tpl.AdultWeightKG
+		var baseAttrs *CoreAttributes
+		if tpl.BaseAttributes != nil {
+			cp := *tpl.BaseAttributes
+			baseAttrs = &cp
+		}
+		if adultH <= 0 || adultW <= 0 || baseAttrs == nil {
+			rH, rW, rAttrs := RollAttributesAndPhysical(raceRec, entityKind, tpl.RPGClass, tpl.BodyType, tpl.ID, nil)
+			if adultH <= 0 {
+				adultH = rH
+			}
+			if adultW <= 0 {
+				adultW = rW
+			}
+			if baseAttrs == nil {
+				baseAttrs = &rAttrs
+			}
+		}
+		var appProf *AppearanceProfile
+		if tpl.AppearanceProfile != nil {
+			appProf = cloneAppearanceProfile(tpl.AppearanceProfile)
+		} else {
+			p, _ := RollAppearanceProfile(raceRec, entityKind, tpl.Gender, tpl.BodyType, tpl.AppearanceSummary, adultH, tpl.ID, nil, tpl.InitialMutableAppearance)
+			appProf = &p
+		}
+		var initMut *MutableAppearanceState
+		if tpl.InitialMutableAppearance != nil {
+			cp := *tpl.InitialMutableAppearance
+			initMut = &cp
 		}
 		out = append(out, NPC{
 			ID:                         tpl.ID,
@@ -596,6 +648,12 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			Gender:                     tpl.Gender,
 			BodyType:                   tpl.BodyType,
 			SizeTier:                   sizeTier,
+			AdultHeightCM:              adultH,
+			AdultWeightKG:              adultW,
+			BaseAttributes:             baseAttrs,
+			AppearanceProfile:          appProf,
+			EntityKind:                 entityKind,
+			CanSpeak:                   BoolPtr(entityKind != NPCEntityKindCreature),
 			AgeAtSpawn:                 age,
 			BirthStarTimestamp:         birthTs,
 			NaturalLifespanYears:       lifespan,
@@ -611,6 +669,8 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			HomeLocation:               home,
 			AppearanceSummary:          tpl.AppearanceSummary,
 			AppearanceSeedPrompt:       tpl.AppearanceSeedPrompt,
+			InitialAttireEN:            tpl.InitialAttireEN,
+			InitialMutableAppearance:   initMut,
 			VisualSeed:                 tpl.VisualSeed,
 			Location:                   loc,
 			IsActive:                   present,

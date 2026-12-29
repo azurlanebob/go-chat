@@ -388,15 +388,24 @@ func buildCoopNPCFromSegment(speakerName string, rc domain.RoomContext, wp *doma
 	resolvedGender, resolvedBodyType, resolvedSizeTier, charmProf := ResolveSpawnedNPCPhysicalAndCharm(
 		spec, resolvedRace, resolvedEntityKind, spec.RPGClass, seed, &pack,
 	)
+	raceRec, _ := pack.FindRace(resolvedRace)
+	adultH, adultW, baseAttrs := domain.RollAttributesAndPhysical(raceRec, resolvedEntityKind, spec.RPGClass, resolvedBodyType, npcID, nil)
+	appProf, mutApp := domain.RollAppearanceProfile(raceRec, resolvedEntityKind, resolvedGender, resolvedBodyType, spec.AppearanceSummary, adultH, npcID, nil, nil)
+
 	npc := domain.NPC{
-		ID:                   npcID,
-		WorldID:              fallbackStr(rc.WorldID, pack.ID),
-		Name:                 speakerName,
-		Race:                 resolvedRace,
-		Gender:               resolvedGender,
-		BodyType:             resolvedBodyType,
-		SizeTier:             resolvedSizeTier,
-		EntityKind:           resolvedEntityKind,
+		ID:                       npcID,
+		WorldID:                  fallbackStr(rc.WorldID, pack.ID),
+		Name:                     speakerName,
+		Race:                     resolvedRace,
+		Gender:                   resolvedGender,
+		BodyType:                 resolvedBodyType,
+		SizeTier:                 resolvedSizeTier,
+		AdultHeightCM:            adultH,
+		AdultWeightKG:            adultW,
+		BaseAttributes:           &baseAttrs,
+		AppearanceProfile:        &appProf,
+		InitialMutableAppearance: &mutApp,
+		EntityKind:               resolvedEntityKind,
 		CanSpeak:             domain.BoolPtr(canSpeak),
 		RPGClass:             spec.RPGClass,
 		PersonaPrompt:        spec.PersonaPrompt,

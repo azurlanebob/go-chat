@@ -75,12 +75,21 @@ func TestAvatarPromptStrictVisualOnlyAndSeedConsistency(t *testing.T) {
 	}
 
 	seedPrompt := director.BuildDefaultAppearanceSeedPrompt(npc)
-	fullPrompt := director.BuildAvatarVisualPrompt(seedPrompt, "carrying a wooden staff")
+	mutableDelta := director.ExtractMutableVisualCues(npc.AppearanceSummary)
+	if mutableDelta == "" {
+		mutableDelta = "carrying a wooden staff"
+	} else {
+		mutableDelta = mutableDelta + ", carrying a wooden staff"
+	}
+	fullPrompt := director.BuildAvatarVisualPrompt(seedPrompt, mutableDelta)
 
 	for _, forbidden := range []string{"刺客", "宰相", "四百", "王室", "assassin", "RPGClass"} {
 		if strings.Contains(fullPrompt, forbidden) {
 			t.Fatalf("prompt leaked non-visible info %q: %s", forbidden, fullPrompt)
 		}
+	}
+	if strings.Contains(strings.ToLower(seedPrompt), "silver hair") {
+		t.Fatalf("BOB-39: mutable hair color must be stripped from immutable seedPrompt, got: %s", seedPrompt)
 	}
 	if !strings.Contains(fullPrompt, "female elf") || !strings.Contains(fullPrompt, "silver hair") {
 		t.Fatalf("expected visible traits in prompt, got: %s", fullPrompt)
