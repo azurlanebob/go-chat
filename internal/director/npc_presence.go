@@ -294,15 +294,26 @@ func FocusNPCsFromRoster(rc domain.RoomContext, history []domain.Message, priori
 	return focus
 }
 
-// ProjectSidebarNPCList builds the 3-tier sidebar projection for a viewer:
-// Focus (active interactive) -> Nearby (active collapsed) -> Recently Departed in this scene (max 5, excludes cross-scene movers).
+// ProjectSidebarNPCList builds the sidebar projection for a viewer:
+// Focus (active interactive) -> Nearby (active collapsed) -> Recently Departed (max 5) -> Errand Companions (Option B).
 func ProjectSidebarNPCList(rc domain.RoomContext, history []domain.Message, focusCap int) []domain.NPC {
 	focus, nearby := partitionFocusAndNearby(rc, history, nil, focusCap)
 
 	curLoc := strings.TrimSpace(rc.Scene.Location)
 	asOfTs := rc.Scene.StarTimestamp
 	var departed []domain.NPC
+	var errand []domain.NPC
 	for _, npc := range rc.NPCs {
+		if npc.Errand != nil || npc.SceneTier == domain.NPCSceneTierErrand {
+			if asOfTs > 0 && !npc.IsAliveAt(asOfTs) {
+				continue
+			}
+			npc.SceneTier = domain.NPCSceneTierErrand
+			npc.IsActive = false
+			npc.IsEngaged = false
+			errand = append(errand, npc)
+			continue
+		}
 		if npc.IsPresentInScene() {
 			continue
 		}
@@ -334,10 +345,11 @@ func ProjectSidebarNPCList(rc domain.RoomContext, history []domain.Message, focu
 		departed = departed[:domain.MaxRecentlyDeparted]
 	}
 
-	out := make([]domain.NPC, 0, len(focus)+len(nearby)+len(departed))
+	out := make([]domain.NPC, 0, len(focus)+len(nearby)+len(departed)+len(errand))
 	out = append(out, focus...)
 	out = append(out, nearby...)
 	out = append(out, departed...)
+	out = append(out, errand...)
 	return out
 }
 

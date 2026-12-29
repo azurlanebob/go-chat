@@ -54,12 +54,36 @@ type RoomNPCRepository interface {
 	UpdateNPCAnomalies(ctx context.Context, npcID string, anomalies []domain.NPCAnomaly) error
 }
 
-// NPCRelationshipRepository persists isolated per-(world, npc, character) affinity, impression tags,
-// and backend-only 1-3 round internal thoughts.
+// RelationshipEvaluationUpdate captures pairwise affinity, trust, evaluation summary, and agenda/hook/debt deltas
+// for both NPC->Character and NPC->NPC relationships.
+type RelationshipEvaluationUpdate struct {
+	WorldID               string
+	NPCID                 string
+	TargetType            string // "character" | "npc"
+	TargetID              string
+	AffinityDelta         int
+	TrustDelta            int
+	EvaluationSummary     string
+	ShortTermAgenda       *string
+	PendingHook           *string
+	PendingDebtDelta      int64
+	ClearPendingDebt      bool
+	PendingDebtCurrencyID string
+	ImpressionTags        []string
+	Thought               string
+	AcquaintanceStatus    string
+	StarTimestamp         int64
+}
+
+// NPCRelationshipRepository persists isolated per-(world, npc, target_type, target_id) affinity, trust,
+// subjective evaluation, short-term agenda/hooks/debts, impression tags, and backend-only 1-3 round thoughts.
 type NPCRelationshipRepository interface {
 	GetRelationship(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error)
+	GetRelationshipByTarget(ctx context.Context, worldID, npcID, targetType, targetID string) (*domain.NPCPlayerRelationship, error)
+	ListNPCToNPCRelationships(ctx context.Context, worldID string, npcIDs []string) ([]domain.NPCPlayerRelationship, error)
 	UpsertRelationship(ctx context.Context, rel domain.NPCPlayerRelationship) error
 	UpdateRelationshipDelta(ctx context.Context, worldID, npcID, targetCharacterID string, affinityDelta int, impressionTags []string, thought string, acquaintanceStatus string, starTs int64) (*domain.NPCPlayerRelationship, error)
+	ApplyRelationshipEvaluation(ctx context.Context, req RelationshipEvaluationUpdate) (*domain.NPCPlayerRelationship, error)
 }
 
 // NPCMemoryRepository persists per-(world, npc, character) compressed short-term summaries and recent event windows.

@@ -471,11 +471,14 @@ func (r *MemoryMessageRepository) UpdateNPCAnomalies(_ context.Context, npcID st
 	return nil
 }
 
-func relCompositeKey(worldID, npcID, targetCharacterID string) string {
+func relCompositeKey(worldID, npcID, targetType, targetID string) string {
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
-	return worldID + "|" + npcID + "|" + targetCharacterID
+	if targetType == "" {
+		targetType = domain.RelTargetCharacter
+	}
+	return worldID + "|" + npcID + "|" + targetType + "|" + targetID
 }
 
 func cloneRel(rel domain.NPCPlayerRelationship) domain.NPCPlayerRelationship {
@@ -485,18 +488,55 @@ func cloneRel(rel domain.NPCPlayerRelationship) domain.NPCPlayerRelationship {
 	return cp
 }
 
-func (r *MemoryMessageRepository) GetRelationship(_ context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error) {
-	if npcID == "" || targetCharacterID == "" {
+func (r *MemoryMessageRepository) GetRelationship(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error) {
+	return r.GetRelationshipByTarget(ctx, worldID, npcID, domain.RelTargetCharacter, targetCharacterID)
+}
+
+func (r *MemoryMessageRepository) GetRelationshipByTarget(_ context.Context, worldID, npcID, targetType, targetID string) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetID == "" {
 		return nil, nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	rel, ok := r.relationships[relCompositeKey(worldID, npcID, targetCharacterID)]
+	rel, ok := r.relationships[relCompositeKey(worldID, npcID, targetType, targetID)]
 	if !ok {
 		return nil, nil
 	}
 	cp := cloneRel(rel)
 	return &cp, nil
+}
+
+func (r *MemoryMessageRepository) ListNPCToNPCRelationships(_ context.Context, worldID string, npcIDs []string) ([]domain.NPCPlayerRelationship, error) {
+	if len(npcIDs) == 0 {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	allowed := make(map[string]bool, len(npcIDs))
+	for _, id := range npcIDs {
+		if id != "" {
+			allowed[id] = true
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.NPCPlayerRelationship
+	for _, rel := range r.relationships {
+		if rel.WorldID != worldID || rel.TargetType != domain.RelTargetNPC {
+			continue
+		}
+		if allowed[rel.NPCID] && allowed[rel.TargetCharacterID] {
+			out = append(out, cloneRel(rel))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].NPCID != out[j].NPCID {
+			return out[i].NPCID < out[j].NPCID
+		}
+		return out[i].TargetCharacterID < out[j].TargetCharacterID
+	})
+	return out, nil
 }
 
 func (r *MemoryMessageRepository) UpsertRelationship(_ context.Context, rel domain.NPCPlayerRelationship) error {
@@ -506,6 +546,9 @@ func (r *MemoryMessageRepository) UpsertRelationship(_ context.Context, rel doma
 	if rel.WorldID == "" {
 		rel.WorldID = domain.DefaultWorldID
 	}
+	if rel.TargetType == "" {
+		rel.TargetType = domain.RelTargetCharacter
+	}
 	if rel.ID == "" {
 		rel.ID = domain.NewULID()
 	}
@@ -513,23 +556,43 @@ func (r *MemoryMessageRepository) UpsertRelationship(_ context.Context, rel doma
 		rel.AcquaintanceStatus = domain.AcquaintanceStranger
 	}
 	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	rel.Trust = domain.ClampTrust(rel.Trust)
 	if len(rel.RecentThoughts) > domain.MaxRecentThoughts {
 		rel.RecentThoughts = append([]string(nil), rel.RecentThoughts[len(rel.RecentThoughts)-domain.MaxRecentThoughts:]...)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.relationships[relCompositeKey(rel.WorldID, rel.NPCID, rel.TargetCharacterID)] = cloneRel(rel)
+	r.relationships[relCompositeKey(rel.WorldID, rel.NPCID, rel.TargetType, rel.TargetCharacterID)] = cloneRel(rel)
 	return nil
 }
 
-func (r *MemoryMessageRepository) UpdateRelationshipDelta(_ context.Context, worldID, npcID, targetCharacterID string, affinityDelta int, impressionTags []string, thought string, acquaintanceStatus string, starTs int64) (*domain.NPCPlayerRelationship, error) {
-	if npcID == "" || targetCharacterID == "" {
+func (r *MemoryMessageRepository) UpdateRelationshipDelta(ctx context.Context, worldID, npcID, targetCharacterID string, affinityDelta int, impressionTags []string, thought string, acquaintanceStatus string, starTs int64) (*domain.NPCPlayerRelationship, error) {
+	return r.ApplyRelationshipEvaluation(ctx, RelationshipEvaluationUpdate{
+		WorldID:            worldID,
+		NPCID:              npcID,
+		TargetType:         domain.RelTargetCharacter,
+		TargetID:           targetCharacterID,
+		AffinityDelta:      affinityDelta,
+		ImpressionTags:     impressionTags,
+		Thought:            thought,
+		AcquaintanceStatus: acquaintanceStatus,
+		StarTimestamp:      starTs,
+	})
+}
+
+func (r *MemoryMessageRepository) ApplyRelationshipEvaluation(_ context.Context, req RelationshipEvaluationUpdate) (*domain.NPCPlayerRelationship, error) {
+	if req.NPCID == "" || req.TargetID == "" {
 		return nil, nil
 	}
+	worldID := req.WorldID
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
-	key := relCompositeKey(worldID, npcID, targetCharacterID)
+	targetType := req.TargetType
+	if targetType == "" {
+		targetType = domain.RelTargetCharacter
+	}
+	key := relCompositeKey(worldID, req.NPCID, targetType, req.TargetID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -538,22 +601,45 @@ func (r *MemoryMessageRepository) UpdateRelationshipDelta(_ context.Context, wor
 		rel = domain.NPCPlayerRelationship{
 			ID:                 domain.NewULID(),
 			WorldID:            worldID,
-			NPCID:              npcID,
-			TargetCharacterID:  targetCharacterID,
+			NPCID:              req.NPCID,
+			TargetType:         targetType,
+			TargetCharacterID:  req.TargetID,
 			AcquaintanceStatus: domain.AcquaintanceStranger,
 		}
 	}
-	delta := domain.ClampAffinityDelta(affinityDelta)
-	rel.Affinity = domain.ClampAffinity(rel.Affinity + delta)
-	if acquaintanceStatus != "" {
-		rel.AcquaintanceStatus = acquaintanceStatus
+	rel.TargetType = targetType
+	rel.Affinity = domain.ClampAffinity(rel.Affinity + domain.ClampAffinityDelta(req.AffinityDelta))
+	rel.Trust = domain.ClampTrust(rel.Trust + domain.ClampTrustDelta(req.TrustDelta))
+	if req.AcquaintanceStatus != "" {
+		rel.AcquaintanceStatus = req.AcquaintanceStatus
 	} else {
 		rel.AcquaintanceStatus = domain.DeriveAcquaintanceStatus(rel.AcquaintanceStatus, rel.Affinity)
 	}
-	rel.ImpressionTags = mergeUniqueTags(rel.ImpressionTags, impressionTags, 8)
-	rel.RecentThoughts = domain.AppendRecentThought(rel.RecentThoughts, thought)
-	if starTs > 0 {
-		rel.LastInteractionStarTimestamp = starTs
+	if strings.TrimSpace(req.EvaluationSummary) != "" {
+		rel.EvaluationSummary = strings.TrimSpace(req.EvaluationSummary)
+	}
+	if req.ShortTermAgenda != nil {
+		rel.ShortTermAgenda = strings.TrimSpace(*req.ShortTermAgenda)
+	}
+	if req.PendingHook != nil {
+		rel.PendingHook = strings.TrimSpace(*req.PendingHook)
+	}
+	if req.ClearPendingDebt {
+		rel.PendingDebt = 0
+		rel.PendingDebtCurrencyID = ""
+	} else if req.PendingDebtDelta != 0 {
+		rel.PendingDebt += req.PendingDebtDelta
+		if rel.PendingDebt <= 0 {
+			rel.PendingDebt = 0
+			rel.PendingDebtCurrencyID = ""
+		} else if strings.TrimSpace(req.PendingDebtCurrencyID) != "" {
+			rel.PendingDebtCurrencyID = strings.TrimSpace(req.PendingDebtCurrencyID)
+		}
+	}
+	rel.ImpressionTags = mergeUniqueTags(rel.ImpressionTags, req.ImpressionTags, 8)
+	rel.RecentThoughts = domain.AppendRecentThought(rel.RecentThoughts, req.Thought)
+	if req.StarTimestamp > 0 {
+		rel.LastInteractionStarTimestamp = req.StarTimestamp
 	}
 	r.relationships[key] = cloneRel(rel)
 	cp := cloneRel(rel)
@@ -566,7 +652,7 @@ func (r *MemoryMessageRepository) GetMemorySummary(_ context.Context, worldID, n
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	mem, ok := r.memories[relCompositeKey(worldID, npcID, targetCharacterID)]
+	mem, ok := r.memories[relCompositeKey(worldID, npcID, domain.RelTargetCharacter, targetCharacterID)]
 	if !ok {
 		return nil, nil
 	}
@@ -590,7 +676,7 @@ func (r *MemoryMessageRepository) SaveMemorySummary(_ context.Context, mem domai
 	cp.RecentEvents = append([]domain.NPCMemoryEvent(nil), mem.RecentEvents...)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.memories[relCompositeKey(mem.WorldID, mem.NPCID, mem.TargetCharacterID)] = cp
+	r.memories[relCompositeKey(mem.WorldID, mem.NPCID, domain.RelTargetCharacter, mem.TargetCharacterID)] = cp
 	return nil
 }
 

@@ -109,6 +109,8 @@ type WorldDefaultNPC struct {
 	OutwardDemeanor      string                  `json:"outward_demeanor,omitempty"`
 	InnerMotivation      string                  `json:"inner_motivation,omitempty"`
 	LifeGoal             string                  `json:"life_goal"`
+	CurrentActivity      string                  `json:"current_activity,omitempty"`
+	ActivityState        string                  `json:"activity_state,omitempty"`
 	Mobility             string                  `json:"mobility"`
 	HomeLocation         string                  `json:"home_location"`
 	AppearanceSummary        string                  `json:"appearance_summary"`
@@ -665,6 +667,8 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 			OutwardDemeanor:            tpl.OutwardDemeanor,
 			InnerMotivation:            tpl.InnerMotivation,
 			LifeGoal:                   tpl.LifeGoal,
+			CurrentActivity:            tpl.CurrentActivity,
+			ActivityState:              tpl.ActivityState,
 			Mobility:                   fallbackNonEmpty(tpl.Mobility, NPCMobilityAnchored),
 			HomeLocation:               home,
 			AppearanceSummary:          tpl.AppearanceSummary,

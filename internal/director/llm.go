@@ -654,6 +654,13 @@ func formatNPCPersonality(p *domain.NPCPersonalityProfile) string {
 	if cp.Proactivity >= 70 || cp.Curiosity >= 70 {
 		parts = append(parts, "行動積極、對異聞充滿好奇")
 	}
+	if cp.Integrity >= 75 {
+		parts = append(parts, fmt.Sprintf("廉潔守信（%d/100），重視承諾與清白，不私吞他人財物", cp.Integrity))
+	} else if cp.Integrity <= 35 {
+		parts = append(parts, fmt.Sprintf("操守薄弱（%d/100），重視私利勝過承諾，遇無人核帳或實惠時容易貪墨變通", cp.Integrity))
+	} else {
+		parts = append(parts, fmt.Sprintf("守信程度中等（%d/100），多數時候按規矩辦事但也會衡量自身利益", cp.Integrity))
+	}
 	return "你的個性設定：" + strings.Join(parts, "；") + "。"
 }
 

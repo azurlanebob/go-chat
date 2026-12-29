@@ -574,8 +574,8 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 		       COALESCE(natural_lifespan_years, 0), COALESCE(expected_death_star_timestamp, 0), COALESCE(death_star_timestamp, 0),
 		       COALESCE(rpg_class, ''), COALESCE(avatar_url, ''), COALESCE(persona_prompt, ''), COALESCE(speaking_style, ''),
 		       COALESCE(outward_demeanor, ''), COALESCE(inner_motivation, ''),
-		       COALESCE(life_goal, ''), COALESCE(short_term_goal, ''), personality_profile, COALESCE(surface_persona, ''),
-		       anomalies, COALESCE(mobility, 'anchored'), active_time_slots, COALESCE(active_until_star_timestamp, 0),
+		       COALESCE(life_goal, ''), COALESCE(current_activity, ''), COALESCE(short_term_goal, ''), COALESCE(activity_state, ''), personality_profile, COALESCE(surface_persona, ''),
+		       anomalies, COALESCE(mobility, 'anchored'), COALESCE(companion_tier, ''), COALESCE(companion_purpose, ''), active_time_slots, COALESCE(active_until_star_timestamp, 0),
 		       COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
 		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, '')
 		FROM npcs
@@ -608,8 +608,8 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 			&npc.NaturalLifespanYears, &npc.ExpectedDeathStarTimestamp, &npc.DeathStarTimestamp,
 			&npc.RPGClass, &npc.AvatarURL, &npc.PersonaPrompt, &npc.SpeakingStyle,
 			&npc.OutwardDemeanor, &npc.InnerMotivation,
-			&npc.LifeGoal, &npc.ShortTermGoal, &profileRaw, &npc.SurfacePersona,
-			&anomaliesRaw, &npc.Mobility, &timeSlotsRaw, &npc.ActiveUntilStarTimestamp,
+			&npc.LifeGoal, &npc.CurrentActivity, &npc.ShortTermGoal, &npc.ActivityState, &profileRaw, &npc.SurfacePersona,
+			&anomaliesRaw, &npc.Mobility, &npc.CompanionTier, &npc.CompanionPurpose, &timeSlotsRaw, &npc.ActiveUntilStarTimestamp,
 			&npc.HomeLocation, &npc.AppearanceSummary,
 			&npc.AppearanceSeedPrompt, &npc.VisualSeed, &npc.IsDynamic, &npc.SpawnedRoomID,
 		); err != nil {

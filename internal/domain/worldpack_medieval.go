@@ -144,6 +144,8 @@ func DefaultMedievalWorldPack() WorldPack {
 					OutwardDemeanor:      "總是微笑擦拭酒杯、語氣熱情地招呼客人，眼神卻悄悄打量對方的衣著與來意",
 					InnerMotivation:      "維持港邊酒館的情報樞紐地位，守護熟客並為自己留一條退路",
 					LifeGoal:             "把星錨酒館經營成港邊最溫暖的旅人避風港，收集各地冒險故事與食譜",
+					CurrentActivity:      "擦拭橡木吧台與酒杯，為傍晚登門的旅人準備熱麥酒與燉湯",
+					ActivityState:        "standing behind the oak bar counter wiping tankards while keeping an eye on the hearth",
 					Mobility:             NPCMobilityAnchored,
 					HomeLocation:         "港邊酒館",
 					AppearanceSummary:    "繫著亞麻圍裙、神色溫暖幹練的酒館女主人",
@@ -171,7 +173,7 @@ func DefaultMedievalWorldPack() WorldPack {
 					},
 					Mood:                 "熱情",
 					PersonalityProfile: &NPCPersonalityProfile{
-						Courage: 55, Suspicion: 40, Proactivity: 75, Altruism: 85, Extroversion: 90, Directness: 65,
+						Courage: 55, Suspicion: 40, Proactivity: 75, Altruism: 85, Extroversion: 90, Directness: 65, Integrity: 82, HasIntegrity: true,
 						SuspicionLevel: 40, Warmth: 90, Curiosity: 75,
 						Traits: []string{"世故圓融", "熱情好客", "愛聽故事"},
 					},
@@ -209,6 +211,8 @@ func DefaultMedievalWorldPack() WorldPack {
 					OutwardDemeanor:      "常抱臂靠坐在角落陰影處，眼神微眯、手指隨時輕按在劍柄上",
 					InnerMotivation:      "追查符文劍術失落線索與暗影滲透跡象，對陌生強者保持高度警戒",
 					LifeGoal:             "追尋失落的符文劍術傳承並守護無辜旅人免受暗影侵擾",
+					CurrentActivity:      "在酒館角落擦拭劍鞘並留意港區往來旅人與異常風聲",
+					ActivityState:        "seated quietly at a shadowed corner table with one hand resting near his sheathed longsword",
 					Mobility:             NPCMobilityAnchored,
 					HomeLocation:         "港邊酒館",
 					AppearanceSummary:    "身披深藍旅袍、腰佩微光符文長劍的半精靈劍士",
@@ -236,7 +240,7 @@ func DefaultMedievalWorldPack() WorldPack {
 					},
 					Mood:                 "警覺",
 					PersonalityProfile: &NPCPersonalityProfile{
-						Courage: 85, Suspicion: 85, Proactivity: 60, Altruism: 70, Extroversion: 35, Directness: 75,
+						Courage: 85, Suspicion: 85, Proactivity: 60, Altruism: 70, Extroversion: 35, Directness: 75, Integrity: 90, HasIntegrity: true,
 						SuspicionLevel: 85, Warmth: 35, Curiosity: 55,
 						Traits: []string{"高度戒備", "觀察入微", "重諾守信"},
 					},
@@ -476,70 +480,70 @@ func DefaultMedievalWorldPack() WorldPack {
 				Key: "innkeeper", Label: "酒館掌櫃",
 				Dimensions: map[string][2]int{
 					"courage": {35, 65}, "suspicion": {30, 60}, "proactivity": {55, 85},
-					"altruism": {55, 90}, "extroversion": {65, 95}, "directness": {45, 80},
+					"altruism": {55, 90}, "extroversion": {65, 95}, "directness": {45, 80}, "integrity": {65, 92},
 				},
 			},
 			"swordsman": {
 				Key: "swordsman", Label: "符文劍士",
 				Dimensions: map[string][2]int{
 					"courage": {65, 95}, "suspicion": {55, 85}, "proactivity": {50, 80},
-					"altruism": {45, 80}, "extroversion": {25, 60}, "directness": {55, 85},
+					"altruism": {45, 80}, "extroversion": {25, 60}, "directness": {55, 85}, "integrity": {70, 95},
 				},
 			},
 			"blacksmith": {
 				Key: "blacksmith", Label: "鐵匠",
 				Dimensions: map[string][2]int{
 					"courage": {55, 85}, "suspicion": {35, 65}, "proactivity": {45, 75},
-					"altruism": {45, 75}, "extroversion": {35, 65}, "directness": {65, 95},
+					"altruism": {45, 75}, "extroversion": {35, 65}, "directness": {65, 95}, "integrity": {65, 92},
 				},
 			},
 			"bard": {
 				Key: "bard", Label: "吟遊詩人",
 				Dimensions: map[string][2]int{
 					"courage": {40, 70}, "suspicion": {25, 55}, "proactivity": {65, 95},
-					"altruism": {45, 80}, "extroversion": {75, 100}, "directness": {35, 75},
+					"altruism": {45, 80}, "extroversion": {75, 100}, "directness": {35, 75}, "integrity": {40, 75},
 				},
 			},
 			"merchant": {
 				Key: "merchant", Label: "商人",
 				Dimensions: map[string][2]int{
 					"courage": {25, 55}, "suspicion": {55, 85}, "proactivity": {55, 85},
-					"altruism": {25, 60}, "extroversion": {60, 90}, "directness": {20, 55},
+					"altruism": {25, 60}, "extroversion": {60, 90}, "directness": {20, 55}, "integrity": {30, 70},
 				},
 			},
 			"guard": {
 				Key: "guard", Label: "守衛",
 				Dimensions: map[string][2]int{
 					"courage": {60, 90}, "suspicion": {65, 95}, "proactivity": {50, 80},
-					"altruism": {45, 80}, "extroversion": {35, 65}, "directness": {60, 90},
+					"altruism": {45, 80}, "extroversion": {35, 65}, "directness": {60, 90}, "integrity": {60, 90},
 				},
 			},
 			"traveler": {
 				Key: "traveler", Label: "旅人",
 				Dimensions: map[string][2]int{
 					"courage": {40, 75}, "suspicion": {35, 70}, "proactivity": {45, 75},
-					"altruism": {40, 75}, "extroversion": {40, 75}, "directness": {40, 75},
+					"altruism": {40, 75}, "extroversion": {40, 75}, "directness": {40, 75}, "integrity": {40, 80},
 				},
 			},
 			"farmer": {
 				Key: "farmer", Label: "農夫",
 				Dimensions: map[string][2]int{
 					"courage": {30, 60}, "suspicion": {35, 65}, "proactivity": {40, 70},
-					"altruism": {50, 85}, "extroversion": {40, 70}, "directness": {55, 85},
+					"altruism": {50, 85}, "extroversion": {40, 70}, "directness": {55, 85}, "integrity": {65, 92},
 				},
 			},
 			"thief": {
 				Key: "thief", Label: "盜賊",
 				Dimensions: map[string][2]int{
 					"courage": {35, 70}, "suspicion": {65, 95}, "proactivity": {60, 90},
-					"altruism": {10, 40}, "extroversion": {30, 65}, "directness": {15, 45},
+					"altruism": {10, 40}, "extroversion": {30, 65}, "directness": {15, 45}, "integrity": {10, 38},
 				},
 			},
 			"scavenger": {
 				Key: "scavenger", Label: "拾荒者",
 				Dimensions: map[string][2]int{
 					"courage": {30, 65}, "suspicion": {60, 90}, "proactivity": {55, 85},
-					"altruism": {15, 45}, "extroversion": {25, 55}, "directness": {25, 55},
+					"altruism": {15, 45}, "extroversion": {25, 55}, "directness": {25, 55}, "integrity": {20, 50},
 				},
 			},
 		},

@@ -1973,6 +1973,35 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
+	if errandNotes, errandChanged := d.ResolveDueCompanionErrands(ctx, &rc, speaker, wp); errandChanged || len(errandNotes) > 0 {
+		if errandChanged {
+			npcChanged = true
+		}
+		if len(errandNotes) > 0 {
+			departureFactNotes = append(departureFactNotes, errandNotes...)
+			includeNarrator = true
+			if fastPlan != nil && fastPlan.RoundMode == RoundModeNoReply {
+				fastPlan = nil
+			}
+			if decision != nil && decision.RoundMode == RoundModeNoReply {
+				decision.RoundMode = RoundModeNarratorOnly
+				decision.IncludeNarrator = true
+			}
+		}
+	}
+	if dispatchNote, dispatched := d.MaybeDispatchCompanionErrandFromMessage(ctx, &rc, speaker, effectiveStoryContent, canonicalContent, wp); dispatched {
+		npcChanged = true
+		includeNarrator = true
+		departureFactNotes = append(departureFactNotes, dispatchNote)
+		if fastPlan != nil && fastPlan.RoundMode == RoundModeNoReply {
+			fastPlan = nil
+		}
+		if decision != nil && decision.RoundMode == RoundModeNoReply {
+			decision.RoundMode = RoundModeNarratorOnly
+			decision.IncludeNarrator = true
+		}
+	}
+
 	if timeUpdated || sceneChanged || npcChanged {
 		d.applyCharacterScheduleAndLocationFilter(ctx, &rc, speaker, wp)
 		d.enrichLocationTranslationsWithWorld(ctx, &rc.Scene, d.ActiveRoomLocales(ctx, roomID), wp)
@@ -3014,9 +3043,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 	npcFacts := make(map[string][]domain.NPCKnowledgeFact)
 	npcRels := make(map[string]*domain.NPCPlayerRelationship)
 	npcMems := make(map[string]*domain.NPCMemorySummary)
-	charID := ""
 	if speaker != nil && speaker.ID != "" {
-		charID = speaker.ID
 		for _, beat := range layer1.AllowedBeats {
 			if beat.BeatType == BeatTypeNarrator || beat.SpeakerID == "" {
 				continue
@@ -3185,8 +3212,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 				}
 				beatText := formatBeatContentForLocale(bo, targetLoc)
 				if bo.SpeakerID != "narrator" {
-					thoughtEntry := formatDualTrackThoughtEntry(beatText, bo.InternalThought)
-					d.recordInternalThoughtScoped(ctx, wp.ID, rc.RoomID, bo.SpeakerID, charID, thoughtEntry, bo.AffinityDelta, bo.ImpressionTags, bo.AcquaintanceStatus, rc.Scene.StarTimestamp)
+					d.applyBeatPersonalityAndExitUpdates(ctx, &rc, speaker, bo, beatText, canonicalContent, npcRels, wp)
 				}
 				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, beatText, speaker, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 				if pErr != nil {
@@ -3200,6 +3226,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 		if allOK || len(generated) > 0 {
 			d.scheduleMemoryCompressionForRound(ctx, rc, history, generated, speaker, wp)
 			d.scheduleRoundAvatarCheckWithWorld(ctx, rc, userContent, canonicalContent, generated, wp)
+			d.scheduleNPCToNPCEvaluationUpdate(ctx, rc, generated, wp)
 			return generated, nil
 		}
 	}

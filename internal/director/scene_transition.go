@@ -32,6 +32,11 @@ type SpawnedNPCSpec struct {
 	OutwardDemeanor           string            `json:"outward_demeanor,omitempty"`
 	InnerMotivation           string            `json:"inner_motivation,omitempty"`
 	LifeGoal                  string            `json:"life_goal"`
+	CurrentActivity           string            `json:"current_activity,omitempty"`
+	ShortTermGoal             string            `json:"short_term_goal,omitempty"`
+	ActivityState             string            `json:"activity_state,omitempty"`
+	CompanionTier             string            `json:"companion_tier,omitempty"`
+	CompanionPurpose          string            `json:"companion_purpose,omitempty"`
 	SuspicionLevel            int               `json:"suspicion_level"`
 	BaseAllure                int               `json:"base_allure,omitempty"`
 	BasePresence              int               `json:"base_presence,omitempty"`
@@ -52,6 +57,7 @@ type SceneTransitionDelta struct {
 	Atmosphere             string           `json:"atmosphere"`
 	ReactivatedNPCIDs      []string          `json:"reactivated_npc_ids,omitempty"`
 	CompanionNPCIDs        []string          `json:"companion_npc_ids,omitempty"`
+	CompanionPurposes      map[string]string `json:"companion_purposes,omitempty"`
 	DepartedNPCIDs         []string          `json:"departed_npc_ids,omitempty"`
 	DepartedDestinations   map[string]string `json:"departed_destinations,omitempty"`
 	EngagedNPCNames        []string          `json:"engaged_npc_names"`
@@ -275,6 +281,7 @@ func BuildSceneTransitionPromptsWithWorld(
   "atmosphere": "",
   "reactivated_npc_ids": [],
   "companion_npc_ids": [],
+  "companion_purposes": {},
   "departed_npc_ids": [],
   "departed_destinations": {},
   "engaged_npc_names": [],
@@ -301,6 +308,11 @@ func BuildSceneTransitionPromptsWithWorld(
       "outward_demeanor": "外在習慣表現與肉眼可見／可聽見的感官特徵（例如「總是微笑擦杯、眼神微眯」或動物「低鳴警告、夾尾警戒、毛髮易豎」）",
       "inner_motivation": "深層內在動機或動物本能驅力（後端專用，嚴格隱藏不對玩家顯示；如「打探北境密信下落」或「guarded of unfamiliar scent; seeks food」）",
       "life_goal": "短期或人生目標（非智慧生物留空）",
+      "current_activity": "當下正在進行中的生活目標或現階段行動（必填，如「在港口替商隊清點木材」；動物填棲息/覓食狀態）",
+      "short_term_goal": "對眼前對象的具體短期打算（可留空）",
+      "activity_state": "此刻當下的肢體／動作狀態（簡短英文動作描寫，如 'sorting crates beside the harbor crane'）",
+      "companion_tier": "quest_companion|bonded_companion（僅在該角成為旅伴時填寫；一般臨時委託同行填 quest_companion，親人／摯友／誓約主僕／馴服坐騎填 bonded_companion）",
+      "companion_purpose": "若是 quest_companion，填寫具體同行目的（例：護送旅人穿過迷霧森林）",
       "suspicion_level": 40,
       "base_allure": 0,
       "base_presence": 0,
@@ -929,6 +941,18 @@ func ApplySceneTransitionToRoomWithWorld(
 			}
 			npc.ClearDepartureState()
 			npc.Mobility = domain.NPCMobilityCompanion
+			if npc.CompanionTier == "" {
+				if npc.EffectiveEntityKind() == domain.NPCEntityKindCreature || npc.InitialAcquaintanceStatus == domain.AcquaintanceTrusted {
+					npc.CompanionTier = domain.CompanionTierBonded
+				} else {
+					npc.CompanionTier = domain.CompanionTierQuest
+				}
+			}
+			if purpose := strings.TrimSpace(delta.CompanionPurposes[npc.ID]); purpose != "" {
+				npc.CompanionPurpose = purpose
+			} else if purpose := strings.TrimSpace(delta.CompanionPurposes[npc.Name]); purpose != "" {
+				npc.CompanionPurpose = purpose
+			}
 			npc.IsActive = true
 			npc.IsEngaged = true
 			npc.EngagedOrder = nextNPCEngagedOrder()
@@ -1184,9 +1208,14 @@ func ApplySceneTransitionToRoomWithWorld(
 				OutwardDemeanor:           outwardDemeanor,
 				InnerMotivation:           innerMotivation,
 				LifeGoal:                  lifeGoal,
+				CurrentActivity:           fallbackStr(strings.TrimSpace(spec.CurrentActivity), defaultDynamicNPCActivity(name, rpgClass, targetLoc, canSpeak)),
+				ShortTermGoal:             strings.TrimSpace(spec.ShortTermGoal),
+				ActivityState:             strings.TrimSpace(spec.ActivityState),
 				SurfacePersona:            surfacePersona,
 				Anomalies:                 anomalies,
 				Mobility:                  mobility,
+				CompanionTier:             normalizeCompanionTier(spec.CompanionTier, mobility, entityKind, initAcq),
+				CompanionPurpose:          strings.TrimSpace(spec.CompanionPurpose),
 				MobilityProfile:           mobProfile,
 				ActiveTimeSlots:           activeSlots,
 				ActiveUntilStarTimestamp:  activeUntilTs,
@@ -2161,4 +2190,37 @@ func ResolveSpawnedNPCInitialRelationship(spec SpawnedNPCSpec) (acqStatus string
 		}
 	}
 	return acqStatus, affinity, fact
+}
+
+func defaultDynamicNPCActivity(name, rpgClass, loc string, canSpeak bool) string {
+	if !canSpeak {
+		if loc != "" {
+			return fmt.Sprintf("在%s一帶徘徊、警戒與覓食", loc)
+		}
+		return "在周圍環境中警戒與活動"
+	}
+	if rpgClass != "" && loc != "" {
+		return fmt.Sprintf("以%s的身份在%s一帶忙碌與留意往來人潮", rpgClass, loc)
+	}
+	if loc != "" {
+		return fmt.Sprintf("在%s處理手邊事務並觀察周遭動靜", loc)
+	}
+	return fmt.Sprintf("專注於手邊的日常事務（%s）", fallbackStr(name, "路人"))
+}
+
+func normalizeCompanionTier(raw, mobility, entityKind, acqStatus string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == domain.CompanionTierBonded {
+		return domain.CompanionTierBonded
+	}
+	if clean == domain.CompanionTierQuest {
+		return domain.CompanionTierQuest
+	}
+	if mobility != domain.NPCMobilityCompanion {
+		return ""
+	}
+	if entityKind == domain.NPCEntityKindCreature || acqStatus == domain.AcquaintanceTrusted {
+		return domain.CompanionTierBonded
+	}
+	return domain.CompanionTierQuest
 }
