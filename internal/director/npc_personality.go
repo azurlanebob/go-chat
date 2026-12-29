@@ -336,7 +336,7 @@ Rules:
   "anomalies": [
     {"dimension": "suspicion", "backstory_en": "Three years ago a fake tax collector swindled his entire harvest."}
   ]
-}`, fallbackStr(pack.DisplayName, "Storing"), pack.Genre, pack.GenreRules.WorldPrompt)
+}`, fallbackStr(pack.DisplayName, "Taleweaving"), pack.Genre, pack.GenreRules.WorldPrompt)
 
 	var ub strings.Builder
 	ub.WriteString(fmt.Sprintf("NPC: name=%q race=%q occupation=%q location=%q\n", npc.Name, npc.Race, npc.RPGClass, npc.HomeLocation))

@@ -183,7 +183,7 @@ func (d *SceneDirector) scheduleTurnSettlement(
 }
 
 func buildTurnSettlementPrompts(npc *domain.NPC, userContent, npcReply string, wp *domain.WorldPack) (string, string) {
-	worldName := "Storing"
+	worldName := "Taleweaving"
 	if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
 		worldName = wp.DisplayName
 	}
@@ -410,7 +410,7 @@ func summarizeOverflowEvents(
 		for _, ev := range overflow {
 			ub.WriteString(fmt.Sprintf("- [%s/%s]: %s\n", ev.SenderType, fallbackStr(ev.SenderName, ev.SenderType), ev.Content))
 		}
-		worldName := "Storing"
+		worldName := "Taleweaving"
 		if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
 			worldName = wp.DisplayName
 		}

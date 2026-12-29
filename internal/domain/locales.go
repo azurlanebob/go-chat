@@ -4,7 +4,7 @@ import "strings"
 
 const DefaultLocale = "en"
 
-// SupportedLocales lists the 11 canonical Storing UI & chat translation locales.
+// SupportedLocales lists the 11 canonical Taleweaving UI & chat translation locales.
 var SupportedLocales = []string{
 	"en",
 	"zh-CN",

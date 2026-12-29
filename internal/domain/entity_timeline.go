@@ -77,7 +77,7 @@ func (w WeatherPreset) DisplayLabel(locale string) string {
 	return w.Key
 }
 
-// DefaultMedievalWeatherCatalog returns the 13 canonical Storing weather presets with
+// DefaultMedievalWeatherCatalog returns the 13 canonical Taleweaving weather presets with
 // 11-locale translations, outdoor degradation multipliers, and duration bounds.
 func DefaultMedievalWeatherCatalog() []WeatherPreset {
 	return []WeatherPreset{

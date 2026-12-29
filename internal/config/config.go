@@ -222,7 +222,7 @@ func Load() Config {
 		MaxTurnsPerRound:       maxTurns,
 		AvatarProvider:      strings.ToLower(getEnv("AVATAR_PROVIDER", "comfyui")),
 		ComfyUIBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("COMFYUI_BASE_URL")), "/"),
-		ComfyUIClientID:     getEnv("COMFYUI_CLIENT_ID", "storing-worker"),
+		ComfyUIClientID:     getEnv("COMFYUI_CLIENT_ID", "taleweaving-worker"),
 		ComfyUITimeoutSec:   comfyTimeoutSec,
 		CloudflareAccountID: cfAccountID,
 		CloudflareAIToken:   strings.TrimSpace(os.Getenv("CLOUDFLARE_AI_API_TOKEN")),

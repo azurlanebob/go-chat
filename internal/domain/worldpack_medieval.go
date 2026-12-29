@@ -1,25 +1,25 @@
 package domain
 
-// DefaultMedievalWorldPack returns the canonical "Storing" (world_medieval) WorldPack
+// DefaultMedievalWorldPack returns the canonical "Taleweaving" (world_medieval) WorldPack
 // used for in-memory test bootstraps and zero-DB local development fallback.
 func DefaultMedievalWorldPack() WorldPack {
 	return WorldPack{
 		ID:                     DefaultWorldID,
-		Name:                   "Storing（中世紀劍與魔法）",
-		DisplayName:            "Storing",
-		Slug:                   "storing",
+		Name:                   "Taleweaving（中世紀劍與魔法）",
+		DisplayName:            "Taleweaving",
+		Slug:                   "taleweaving",
 		Genre:                  "medieval_fantasy",
 		Description:            "以「講故事」為核心的中世紀劍與魔法多 NPC 動態敘事世界。",
 		IsActive:               true,
 		DefaultLocale:          DefaultLocale,
-		LocalizationTonePrompt: "for the medieval sword-and-magic RPG \"Storing\". Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.",
+		LocalizationTonePrompt: "for the medieval sword-and-magic RPG \"Taleweaving\". Preserve character tone, fantasy terminology, proper nouns, and punctuation naturally.",
 		DefaultActorLabel:      "無名旅人",
 		DefaultActorLabelEN:    "Nameless Traveler",
 		DefaultOriginLabel:     "旅人",
 		DefaultOriginLabelEN:   "Traveler",
 		DefaultRoomID:          "tavern-1",
 		GenreRules: WorldGenreRules{
-			WorldPrompt:                "中世紀劍與魔法奇幻世界「Storing」：劍術、符文與自然魔法共存，冒險者與各族旅人在王國、林野與酒館之間書寫故事。",
+			WorldPrompt:                "中世紀劍與魔法奇幻世界「Taleweaving」：劍術、符文與自然魔法共存，冒險者與各族旅人在王國、林野與酒館之間書寫故事。",
 			NarratorStyle:              "簡潔優美、富畫面感的奇幻小說旁白",
 			CausalityInterventionStyle: "突降傾盆大雨澆熄火把、巡邏衛兵及時制止、木頭受潮點不著等完全沉浸且無法反抗的世界規則自然阻擋",
 			ForbiddenConcepts: []string{

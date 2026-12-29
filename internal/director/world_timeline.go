@@ -1143,7 +1143,7 @@ func (d *SceneDirector) computeLazyNPCGoal(
 	if d.completer != nil {
 		sys := fmt.Sprintf(`You are the Layer 4 NPC Lazy Goal Evaluator for %s.
 Given a major world event at an anchored NPC's home location, output ONLY valid JSON:
-{"short_term_goal":"concise Traditional Chinese immediate goal","location":"temporary nearby location name"}`, fallbackStr(wp.DisplayName, "Storing"))
+{"short_term_goal":"concise Traditional Chinese immediate goal","location":"temporary nearby location name"}`, fallbackStr(wp.DisplayName, "Taleweaving"))
 		usr := fmt.Sprintf("NPC: %s (%s), life_goal=%q\nLocation: %s became %s (%s)",
 			npc.Name, npc.RPGClass, npc.LifeGoal, loc.Name, ev.Status, ev.SummaryEN)
 		meta := &LLMCallMeta{}

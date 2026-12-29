@@ -554,7 +554,7 @@ func decodeAndValidateDecisionAnswers(answers map[string]geminiDecisionAnswer, p
 
 func buildDecisionInput(req DecisionRequest) string {
 	wp := req.WorldPack
-	worldName := "Storing"
+	worldName := "Taleweaving"
 	forbidden := ""
 	if wp != nil {
 		if strings.TrimSpace(wp.DisplayName) != "" {

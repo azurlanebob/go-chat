@@ -288,7 +288,7 @@ func TestSecondSciFiWorldPackEndToEndDecoupling(t *testing.T) {
 	if !strings.Contains(cyborgPrompt, "太陽穴或義肢處鑲嵌合金神經接口") {
 		t.Fatalf("expected sci-fi race visual traits for speaker race 改造人, got:\n%s", cyborgPrompt)
 	}
-	for _, leak := range []string{"中世紀", "劍與魔法", "港邊酒館", "奧瑞恩", "Storing"} {
+	for _, leak := range []string{"中世紀", "劍與魔法", "港邊酒館", "奧瑞恩", "Taleweaving"} {
 		if strings.Contains(prompt, leak) {
 			t.Fatalf("medieval world term %q leaked into sci-fi system prompt:\n%s", leak, prompt)
 		}
@@ -314,7 +314,7 @@ func TestSecondSciFiWorldPackEndToEndDecoupling(t *testing.T) {
 	if err != nil || translated == "" {
 		t.Fatalf("TranslateWithWorld failed: err=%v tr=%q", err, translated)
 	}
-	if !strings.Contains(spyComp.lastSystem, "Nebula Vanguard") || strings.Contains(spyComp.lastSystem, "Storing") {
+	if !strings.Contains(spyComp.lastSystem, "Nebula Vanguard") || strings.Contains(spyComp.lastSystem, "Taleweaving") {
 		t.Fatalf("expected sci-fi tone prompt in translator, got:\n%s", spyComp.lastSystem)
 	}
 

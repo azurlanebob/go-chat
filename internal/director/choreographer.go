@@ -562,7 +562,7 @@ func buildLayer2ChoreographyPrompts(
 	speaker *domain.PlayerCharacterContext,
 	wp *domain.WorldPack,
 ) (string, string) {
-	worldLabel := "Storing"
+	worldLabel := "Taleweaving"
 	if wp != nil && strings.TrimSpace(wp.DisplayName) != "" {
 		worldLabel = wp.DisplayName
 	}

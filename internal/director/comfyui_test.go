@@ -184,7 +184,7 @@ func TestComfyUIGeneratorSubmitPollViewFreeAndRetry(t *testing.T) {
 					"outputs": map[string]any{
 						"3780610945182053": map[string]any{
 							"images": []map[string]any{
-								{"filename": "Storing_00001_.png", "subfolder": "", "type": "output"},
+								{"filename": "Taleweaving_00001_.png", "subfolder": "", "type": "output"},
 							},
 						},
 					},
@@ -193,7 +193,7 @@ func TestComfyUIGeneratorSubmitPollViewFreeAndRetry(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/view":
 			viewCalls.Add(1)
-			if r.URL.Query().Get("filename") != "Storing_00001_.png" {
+			if r.URL.Query().Get("filename") != "Taleweaving_00001_.png" {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
@@ -211,7 +211,7 @@ func TestComfyUIGeneratorSubmitPollViewFreeAndRetry(t *testing.T) {
 	defer srv.Close()
 
 	mem := repository.NewMemoryCacheAndBroker()
-	gen := director.NewComfyUIGenerator(srv.URL, "storing-worker", 10*time.Second, 10*time.Millisecond, 2, nil)
+	gen := director.NewComfyUIGenerator(srv.URL, "taleweaving-worker", 10*time.Second, 10*time.Millisecond, 2, nil)
 	gen.SetVRAMLock(mem, 30*time.Second)
 
 	wp := domain.DefaultMedievalWorldPack()
@@ -232,7 +232,7 @@ func TestComfyUIGeneratorSubmitPollViewFreeAndRetry(t *testing.T) {
 		t.Fatalf("unexpected call counts: prompt=%d history=%d view=%d free=%d",
 			promptCalls.Load(), historyCalls.Load(), viewCalls.Load(), freeCalls.Load())
 	}
-	if gotClientID != "storing-worker" || gotWidth != 1024 || gotHeight != 1024 || gotSeed != 202202 {
+	if gotClientID != "taleweaving-worker" || gotWidth != 1024 || gotHeight != 1024 || gotSeed != 202202 {
 		t.Fatalf("unexpected workflow parameters: client=%s w=%.0f h=%.0f seed=%.0f",
 			gotClientID, gotWidth, gotHeight, gotSeed)
 	}
@@ -267,7 +267,7 @@ func TestComfyUIFallbackToCloudflareWorkersAIRealisticStyle(t *testing.T) {
 	}))
 	defer workersSrv.Close()
 
-	comfyGen := director.NewComfyUIGenerator(comfySrv.URL, "storing-worker", 2*time.Second, 10*time.Millisecond, 1, nil)
+	comfyGen := director.NewComfyUIGenerator(comfySrv.URL, "taleweaving-worker", 2*time.Second, 10*time.Millisecond, 1, nil)
 	workersGen := director.NewCloudflareWorkersAIGenerator("acct123", "tok_test", "@cf/black-forest-labs/flux-1-schnell")
 	workersGen.SetBaseURLForTest(workersSrv.URL)
 

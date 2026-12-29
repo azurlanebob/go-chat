@@ -513,7 +513,7 @@ func (w WorldPack) IsNonLocationNoun(candidate string) bool {
 
 // BuildDefaultRoomBaseline derives a RoomBaseline for a room in this WorldPack.
 func (w WorldPack) BuildDefaultRoomBaseline(roomID string) RoomBaseline {
-	// Keep existing Storing sub-room presets when running world_medieval and no DB room row exists yet
+	// Keep existing Taleweaving sub-room presets when running world_medieval and no DB room row exists yet
 	if w.ID == DefaultWorldID {
 		switch roomID {
 		case "forest-1", "tower-1":
