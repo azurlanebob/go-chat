@@ -43,20 +43,21 @@ func (s *bob48EchoStreamer) StreamTurn(_ context.Context, _ domain.RoomContext, 
 func TestSanitizeImmutableSeedPromptSeparatesMutableAttireAndPoses(t *testing.T) {
 	wp := domain.DefaultMedievalWorldPack()
 
-	rawSeed := "young pale-skinned human woman, jagged scar across left cheek, naked, tears on cheeks, bruises and scrapes, terrified expression, crouching by tree roots"
+	rawSeed := "young pale-skinned human woman, oval balanced face, jagged scar across left cheek, dark wavy hair, naked, tears on cheeks, bruises and scrapes, terrified expression, crouching by tree roots"
 	cleaned := director.SanitizeImmutableSeedPrompt(rawSeed)
-	if !strings.Contains(cleaned, "pale-skinned human woman") || !strings.Contains(cleaned, "jagged scar across left cheek") {
-		t.Fatalf("expected immutable body/scar traits preserved, got %q", cleaned)
+	if !strings.Contains(cleaned, "pale-skinned human woman") || !strings.Contains(cleaned, "oval balanced face") {
+		t.Fatalf("expected immutable body/facial traits preserved, got %q", cleaned)
 	}
-	for _, forbidden := range []string{"naked", "tears", "bruises", "scrapes", "terrified", "crouching", "tree roots"} {
+	for _, forbidden := range []string{"jagged scar", "dark wavy hair", "naked", "tears", "bruises", "scrapes", "terrified", "crouching", "tree roots"} {
 		if strings.Contains(strings.ToLower(cleaned), forbidden) {
 			t.Fatalf("expected mutable/transient token %q stripped from seed, got %q", forbidden, cleaned)
 		}
 	}
 
 	cues := director.ExtractMutableVisualCues(rawSeed)
-	if !strings.Contains(strings.ToLower(cues), "naked") || !strings.Contains(strings.ToLower(cues), "crouching") {
-		t.Fatalf("expected ExtractMutableVisualCues to retain initial attire/pose cues, got %q", cues)
+	if !strings.Contains(strings.ToLower(cues), "naked") || !strings.Contains(strings.ToLower(cues), "crouching") ||
+		!strings.Contains(strings.ToLower(cues), "jagged scar") || !strings.Contains(strings.ToLower(cues), "dark wavy hair") {
+		t.Fatalf("expected ExtractMutableVisualCues to retain initial hair/scar/attire/pose cues, got %q", cues)
 	}
 
 	// Legacy NPC already containing polluted seed must be sanitized when assembling portrait seed

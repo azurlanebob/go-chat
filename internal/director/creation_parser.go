@@ -167,36 +167,48 @@ type CharacterCreationParseResult struct {
 	OriginLabel            string               `json:"origin_label"`
 	OriginNote             string               `json:"origin_note,omitempty"`
 	Equipment              []ParsedCreationItem `json:"equipment"`
-	Wealth                 ParsedCreationWealth `json:"wealth"`
-	Traits                 []ParsedCreationTrait `json:"traits"`
+	Wealth                 ParsedCreationWealth         `json:"wealth"`
+	Traits                 []ParsedCreationTrait        `json:"traits"`
+	AttributeHints         map[string]any               `json:"attribute_hints,omitempty"`
+	AppearanceProfile      *domain.AppearanceProfile    `json:"appearance_profile,omitempty"`
+	MutableAppearance      *domain.MutableAppearanceState `json:"mutable_appearance,omitempty"`
 }
 
 type rawLLMCreationPayload struct {
-	OutOfWorld             bool                       `json:"out_of_world"`
-	RejectionReason        string                     `json:"rejection_reason"`
-	CharacterName          string                     `json:"character_name"`
-	Race                   string                     `json:"race"`
-	CustomRace             *rawLLMCustomRace          `json:"custom_race"`
-	Gender                 string                     `json:"gender"`
-	BodyType               string                     `json:"body_type"`
-	AppearanceNotes        string                     `json:"appearance_notes"`
-	AppearanceNotesEN      string                     `json:"appearance_notes_en"`
-	AppearanceTranslations map[string]string          `json:"appearance_translations"`
-	OriginLabel            string                     `json:"origin_label"`
-	OriginNote             string                     `json:"origin_note"`
-	Equipment              []ParsedCreationItem       `json:"equipment"`
-	Wealth                 ParsedCreationWealth       `json:"wealth"`
-	Traits                 []ParsedCreationTrait      `json:"traits"`
+	OutOfWorld             bool                           `json:"out_of_world"`
+	RejectionReason        string                         `json:"rejection_reason"`
+	CharacterName          string                         `json:"character_name"`
+	Race                   string                         `json:"race"`
+	CustomRace             *rawLLMCustomRace              `json:"custom_race"`
+	Gender                 string                         `json:"gender"`
+	BodyType               string                         `json:"body_type"`
+	AppearanceNotes        string                         `json:"appearance_notes"`
+	AppearanceNotesEN      string                         `json:"appearance_notes_en"`
+	AppearanceTranslations map[string]string              `json:"appearance_translations"`
+	OriginLabel            string                         `json:"origin_label"`
+	OriginNote             string                         `json:"origin_note"`
+	Equipment              []ParsedCreationItem           `json:"equipment"`
+	Wealth                 ParsedCreationWealth           `json:"wealth"`
+	Traits                 []ParsedCreationTrait          `json:"traits"`
+	AttributeHints         map[string]any                 `json:"attribute_hints,omitempty"`
+	AppearanceProfile      *domain.AppearanceProfile      `json:"appearance_profile,omitempty"`
+	MutableAppearance      *domain.MutableAppearanceState `json:"mutable_appearance,omitempty"`
 }
 
 type rawLLMCustomRace struct {
-	IsValidSpecies    bool              `json:"is_valid_species"`
-	Key               string            `json:"key"`
-	Label             string            `json:"label"`
-	PublicDescription string            `json:"public_description"`
-	VisualTraits      string            `json:"visual_traits"`
-	VisualPromptEN    string            `json:"visual_prompt_en"`
-	Translations      map[string]string `json:"translations"`
+	IsValidSpecies          bool              `json:"is_valid_species"`
+	Key                     string            `json:"key"`
+	Label                   string            `json:"label"`
+	PublicDescription       string            `json:"public_description"`
+	VisualTraits            string            `json:"visual_traits"`
+	VisualPromptEN          string            `json:"visual_prompt_en"`
+	MandatoryVisualTraitsEN string            `json:"mandatory_visual_traits_en"`
+	HeightRangeCM           [2]int            `json:"height_range_cm"`
+	WeightRangeKG           [2]int            `json:"weight_range_kg"`
+	AttributeRanges         map[string][2]int `json:"attribute_ranges"`
+	SkinToneRange           []string          `json:"skin_tone_range"`
+	NaturalLifespanYears    int               `json:"natural_lifespan_years"`
+	Translations            map[string]string `json:"translations"`
 }
 
 // ParseCharacterCreation uses the configured LLM chain to semantically translate natural-language
@@ -321,6 +333,15 @@ RULES:
    - If wealth or noble/merchant fortune is described, set "wealth.mentioned": true and compute "total_copper" (no cap!). If promissory notes or guild deeds are mentioned, put them in "wealth.notes". If wealth is not mentioned, set "wealth.mentioned": false and "total_copper": 0.
 7. STARTING TRAITS (HIDDEN FROM NPCs):
    - Extract at most %d grounded starting "traits" (type "skill" or "passive"). Keep concise.
+8. ATTRIBUTE HINTS & IMMUTABLE vs MUTABLE APPEARANCE DETAILS:
+   - "attribute_hints": optional relative inclinations for "strength", "constitution", "agility", "magic" using "low", "below_average", "average", "high", "peak".
+   - "appearance_profile" (STRICTLY immutable congenital features—NO hair color/length, NO scars, NO tattoos, NO clothing):
+     * "skin_tone_code": choose from tone_01..tone_10 (or orc_pale_sage..orc_dark_iron / scale_ivory..scale_obsidian / astral_pale).
+     * "facial_features": match standard enums (face_shape, eyebrow_shape, eye_size, eye_shape, eye_color, nose_shape, lip_shape, chin_jaw_shape, ear_shape, innate_marks).
+     * "body_features": match standard enums (body_build, shoulder_width, chest_size, waist_hip_ratio, limb_proportion, tail_style if tailed, birthmarks).
+     * "custom_traits_en": if the player explicitly described a congenital detail NOT fitting standard enums (e.g. "golden ring around left iris"), add concise English visual phrase(s) here instead of forcing an ill-fitting enum.
+   - "mutable_appearance" (<= T variable features: hair_color, hair_length, hair_texture, facial_hair, scars, tattoos, custom_mutable_traits_en).
+   - If creating a valid "custom_race", also provide balanced "height_range_cm", "weight_range_kg", "attribute_ranges" (each 0-95, max ~220 median total, at least one weakness), "mandatory_visual_traits_en", and "natural_lifespan_years".
 
 Output ONLY valid JSON matching this schema:
 {
@@ -610,6 +631,24 @@ func normalizeCreationParseResult(
 		}
 	}
 
+	var matchedRaceRec domain.WorldRace
+	if r, ok := wp.FindRace(resolvedRace); ok {
+		matchedRaceRec = r
+	} else if customRace != nil {
+		matchedRaceRec = *customRace
+	}
+	normAppProfile, normMutable := domain.RollAppearanceProfile(
+		matchedRaceRec,
+		domain.NPCEntityKindSentient,
+		resolvedGender,
+		resolvedBody,
+		appLocal,
+		0,
+		resolvedRace+"|"+resolvedGender+"|"+resolvedBody+"|"+appEN,
+		sanitizeParsedAppearanceProfile(wp, raw.AppearanceProfile),
+		sanitizeParsedMutableAppearance(wp, raw.MutableAppearance),
+	)
+
 	return &CharacterCreationParseResult{
 		Status:                 "ok",
 		WorldID:                wp.ID,
@@ -627,6 +666,9 @@ func normalizeCreationParseResult(
 		Equipment:              items,
 		Wealth:                 wealth,
 		Traits:                 traits,
+		AttributeHints:         raw.AttributeHints,
+		AppearanceProfile:      &normAppProfile,
+		MutableAppearance:      &normMutable,
 	}
 }
 
@@ -687,14 +729,79 @@ func sanitizeCustomRace(wp *domain.WorldPack, raw *rawLLMCustomRace, locale stri
 		}
 	}
 
-	return &domain.WorldRace{
-		Key:               key,
-		Label:             label,
-		Translations:      translations,
-		PublicDescription: fallbackStr(strings.TrimSpace(raw.PublicDescription), label),
-		VisualTraits:      fallbackStr(strings.TrimSpace(raw.VisualTraits), strings.TrimSpace(raw.PublicDescription)),
-		VisualPromptEN:    visualPromptEN,
+	raceSpec := &domain.WorldRace{
+		Key:                     key,
+		Label:                   label,
+		Playable:                domain.BoolPtr(true),
+		EntityKind:              domain.NPCEntityKindSentient,
+		HeightRangeCM:           raw.HeightRangeCM,
+		WeightRangeKG:           raw.WeightRangeKG,
+		AttributeRanges:         raw.AttributeRanges,
+		MandatoryVisualTraitsEN: SanitizeImmutableSeedPrompt(raw.MandatoryVisualTraitsEN),
+		SkinToneRange:           raw.SkinToneRange,
+		NaturalLifespanYears:    raw.NaturalLifespanYears,
+		Translations:            translations,
+		PublicDescription:       fallbackStr(strings.TrimSpace(raw.PublicDescription), label),
+		VisualTraits:            fallbackStr(strings.TrimSpace(raw.VisualTraits), strings.TrimSpace(raw.PublicDescription)),
+		VisualPromptEN:          visualPromptEN,
 	}
+	domain.EnforceCustomRaceBalance(raceSpec)
+	return raceSpec
+}
+
+func sanitizeParsedAppearanceProfile(wp *domain.WorldPack, raw *domain.AppearanceProfile) *domain.AppearanceProfile {
+	if raw == nil {
+		return nil
+	}
+	cp := *raw
+	var cleanCustom []string
+	for _, ct := range raw.CustomTraitsEN {
+		if wp != nil && wp.IsOutOfWorldText(ct) {
+			continue
+		}
+		cleaned := SanitizeImmutableSeedPrompt(ct)
+		if cleaned != "" {
+			cleanCustom = append(cleanCustom, cleaned)
+		}
+	}
+	cp.CustomTraitsEN = cleanCustom
+	return &cp
+}
+
+func sanitizeParsedMutableAppearance(wp *domain.WorldPack, raw *domain.MutableAppearanceState) *domain.MutableAppearanceState {
+	if raw == nil {
+		return nil
+	}
+	cp := *raw
+	var cleanScars, cleanTattoos, cleanCustom []string
+	for _, s := range raw.Scars {
+		if wp != nil && wp.IsOutOfWorldText(s) {
+			continue
+		}
+		if c := SanitizeVisualPositivePrompt(s); c != "" {
+			cleanScars = append(cleanScars, c)
+		}
+	}
+	for _, t := range raw.Tattoos {
+		if wp != nil && wp.IsOutOfWorldText(t) {
+			continue
+		}
+		if c := SanitizeVisualPositivePrompt(t); c != "" {
+			cleanTattoos = append(cleanTattoos, c)
+		}
+	}
+	for _, cm := range raw.CustomMutableTraitsEN {
+		if wp != nil && wp.IsOutOfWorldText(cm) {
+			continue
+		}
+		if c := SanitizeVisualPositivePrompt(cm); c != "" {
+			cleanCustom = append(cleanCustom, c)
+		}
+	}
+	cp.Scars = cleanScars
+	cp.Tattoos = cleanTattoos
+	cp.CustomMutableTraitsEN = cleanCustom
+	return &cp
 }
 
 func normalizePolicyOptionLabel(candidate string, options []domain.WorldPolicyOption, fallback string) string {

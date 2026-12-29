@@ -1149,6 +1149,18 @@ func ApplySceneTransitionToRoomWithWorld(
 			}
 			cleanSeedEN := SanitizeImmutableSeedPrompt(rawSeedEN)
 
+			var raceRec domain.WorldRace
+			if wp != nil {
+				if r, ok := wp.FindRace(resolvedRace); ok {
+					raceRec = r
+				}
+			}
+			adultH, adultW, baseAttrs := domain.RollAttributesAndPhysical(raceRec, entityKind, rpgClass, resolvedBodyType, npcID, nil)
+			appProf, mutApp := domain.RollAppearanceProfile(raceRec, entityKind, resolvedGender, resolvedBodyType, spec.AppearanceSummary, adultH, npcID, nil, nil)
+			if mutCues := domain.BuildMutableAppearanceTraitsEN(&mutApp); len(mutCues) > 0 && initAttireEN == "" {
+				initAttireEN = strings.Join(mutCues, ", ")
+			}
+
 			newNPC := domain.NPC{
 				ID:                        npcID,
 				WorldID:                   worldID,
@@ -1159,6 +1171,11 @@ func ApplySceneTransitionToRoomWithWorld(
 				Gender:                    resolvedGender,
 				BodyType:                  resolvedBodyType,
 				SizeTier:                  resolvedSizeTier,
+				AdultHeightCM:             adultH,
+				AdultWeightKG:             adultW,
+				BaseAttributes:            &baseAttrs,
+				AppearanceProfile:         &appProf,
+				InitialMutableAppearance:  &mutApp,
 				EntityKind:                entityKind,
 				CanSpeak:                  domain.BoolPtr(canSpeak),
 				RPGClass:                  rpgClass,

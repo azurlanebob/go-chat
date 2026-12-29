@@ -75,7 +75,10 @@ func IsValidEntityStateTransition(entityType, current, target string) bool {
 		entityType == domain.EntityTypeLocationTenancy ||
 		entityType == domain.EntityTypeMountCooldown ||
 		entityType == domain.EntityTypeNPCIdentity ||
-		entityType == domain.EntityTypeNPCAppearance {
+		entityType == domain.EntityTypeNPCAppearance ||
+		entityType == domain.EntityTypeActorTraining ||
+		entityType == domain.EntityTypeActorExternalBonus ||
+		entityType == domain.EntityTypeActorAppearanceState {
 		return true
 	}
 	if entityType == domain.EntityTypeNPC {
@@ -251,7 +254,11 @@ func EvaluateBidirectionalTransition(
 		}
 	}
 
-	if req.EntityType == domain.EntityTypeNPCIdentity || req.EntityType == domain.EntityTypeNPCAppearance {
+	if req.EntityType == domain.EntityTypeNPCIdentity ||
+		req.EntityType == domain.EntityTypeNPCAppearance ||
+		req.EntityType == domain.EntityTypeActorTraining ||
+		req.EntityType == domain.EntityTypeActorExternalBonus ||
+		req.EntityType == domain.EntityTypeActorAppearanceState {
 		return EntityStateTransitionResult{
 			Approved:         true,
 			CurrentStatusAtT: currentStatus,

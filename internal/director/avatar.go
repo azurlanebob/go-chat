@@ -219,10 +219,18 @@ func BuildDefaultAppearanceSeedPrompt(npc domain.NPC) string {
 // exposing hidden rpg_class, life_goal, persona_prompt, exact age, or secret identity.
 func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldPack) string {
 	raceDesc := "humanoid"
+	mandatoryTraits := ""
 	prefix := "realistic portrait of a"
 	var traitPairs []domain.VisualKeywordPair
+	var raceRec domain.WorldRace
+	hasRaceRec := false
 	if wp != nil {
 		raceDesc = wp.RaceVisualPromptEN(npc.Race)
+		if r, ok := wp.FindRace(npc.Race); ok {
+			raceRec = r
+			hasRaceRec = true
+			mandatoryTraits = strings.TrimSpace(r.MandatoryVisualTraitsEN)
+		}
 		if p := strings.TrimSpace(wp.VisualPipeline.PortraitPrefixEN); p != "" {
 			prefix = p
 		}
@@ -255,22 +263,55 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		}
 	}
 
+	lifespan := npc.NaturalLifespanYears
+	if lifespan <= 0 && hasRaceRec && raceRec.NaturalLifespanYears > 0 {
+		lifespan = raceRec.NaturalLifespanYears
+	}
+	adultAge := domain.AdultAgeForLifespan(lifespan)
+	ageYears := float64(npc.AgeAtSpawn)
+	if ageYears <= 0 {
+		ageYears = float64(adultAge)
+	}
+	entityKind := npc.EffectiveEntityKind()
+	structuredTraits := domain.BuildImmutableAppearanceTraitsEN(npc.AppearanceProfile, raceRec, entityKind, genderCue, ageYears, adultAge)
+
+	appendMissingTraits := func(base string) string {
+		lowerBase := strings.ToLower(base)
+		var extra []string
+		if mandatoryTraits != "" {
+			for _, part := range strings.Split(mandatoryTraits, ",") {
+				clean := strings.TrimSpace(part)
+				if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
+					extra = append(extra, clean)
+				}
+			}
+		}
+		for _, tr := range structuredTraits {
+			clean := strings.TrimSpace(tr)
+			if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
+				extra = append(extra, clean)
+			}
+		}
+		if len(extra) == 0 {
+			return base
+		}
+		return base + ", " + strings.Join(extra, ", ")
+	}
+
 	if seed := SanitizeImmutableSeedPrompt(npc.AppearanceSeedPrompt); seed != "" {
 		if !isCreature && !isNonHumanoid && genderCue != "" {
 			lowerSeed := strings.ToLower(seed)
 			hasFemaleWord := femaleGenderWordRE.MatchString(lowerSeed)
 			hasMaleWord := maleGenderWordRE.MatchString(lowerSeed)
 			if genderCue == "female" && !hasFemaleWord {
-				return SanitizeImmutableSeedPrompt("female " + raceDesc + " woman, " + seed)
-			}
-			if genderCue == "male" && !hasMaleWord {
-				return SanitizeImmutableSeedPrompt("male " + raceDesc + " man, " + seed)
-			}
-			if genderCue == "androgynous" && !hasFemaleWord && !hasMaleWord && !strings.Contains(lowerSeed, "androgynous") {
-				return SanitizeImmutableSeedPrompt("androgynous " + raceDesc + ", " + seed)
+				seed = "female " + raceDesc + " woman, " + seed
+			} else if genderCue == "male" && !hasMaleWord {
+				seed = "male " + raceDesc + " man, " + seed
+			} else if genderCue == "androgynous" && !hasFemaleWord && !hasMaleWord && !strings.Contains(lowerSeed, "androgynous") {
+				seed = "androgynous " + raceDesc + ", " + seed
 			}
 		}
-		return seed
+		return SanitizeImmutableSeedPrompt(appendMissingTraits(seed))
 	}
 
 	if isCreature || isNonHumanoid {
@@ -294,9 +335,9 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 			cTraits = append(cTraits, "black coat")
 		}
 		if isNonHumanoid {
-			return SanitizeImmutableSeedPrompt("raw photo, realistic medieval fantasy wildlife and spirit photograph of a " + strings.Join(cTraits, ", "))
+			return SanitizeImmutableSeedPrompt(appendMissingTraits("raw photo, realistic medieval fantasy wildlife and spirit photograph of a " + strings.Join(cTraits, ", ")))
 		}
-		return SanitizeImmutableSeedPrompt("raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", "))
+		return SanitizeImmutableSeedPrompt(appendMissingTraits("raw photo, realistic medieval wildlife and animal photograph of a " + strings.Join(cTraits, ", ")))
 	}
 
 	var traits []string
@@ -319,7 +360,7 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 		}
 	}
 
-	return SanitizeImmutableSeedPrompt(prefix + " " + strings.Join(traits, ", "))
+	return SanitizeImmutableSeedPrompt(appendMissingTraits(prefix + " " + strings.Join(traits, ", ")))
 }
 
 var (
@@ -333,14 +374,16 @@ var forbiddenAgeWordsRE = regexp.MustCompile(`(?i)\b(?:\d{1,4}[\s-]*(?:years?[\s
 var (
 	mutableActionClauseRE   = regexp.MustCompile(`(?i)\b(?:wearing|dressed\s+in|clothed\s+in|clad\s+in|equipped\s+with|carrying|wielding|holding|armed\s+with|wrapped\s+in|draped\s+in|slung\s+across)\b.*$`)
 	mutablePoseClauseRE     = regexp.MustCompile(`(?i)\b(?:crouching|kneeling|sitting|seated|huddled|curled\s+up|lying|leaning)\b(?:\s+(?:by|near|beside|against|on|under|behind|in)\b.*)?$`)
+	mutableHairRE           = regexp.MustCompile(`(?i)\b(?:(?:jet[\s-]*black|dark[\s-]*brown|chestnut|auburn|golden[\s-]*blonde|ash[\s-]*blonde|silver[\s-]*white|blonde|brunette|red|ginger|crimson|emerald|dark|black|brown|silver|white|grey|gray|long|short|shoulder[\s-]*length|waist[\s-]*length|cropped|buzz[\s-]*cut|tousled|wavy|curly|straight|braided|tied[\s-]*back)\s+){0,3}(?:hair|locks|tresses|braids?|ponytail|bun)\b(?:\s+tied\s+back)?|\b(?:clean-shaven\s+bald\s+head|bald|clean-shaven|full\s+(?:thick\s+)?beard|braided\s+beard|trimmed\s+goatee|goatee|mustache|(?:light\s+)?(?:facial\s+)?stubble|beard)\b`)
+	mutableScarTattooRE     = regexp.MustCompile(`(?i)\b(?:jagged\s+|old\s+|faint\s+|deep\s+|long\s+|facial\s+|cheek\s+|brow\s+|arm\s+|torso\s+|tribal\s+|rune\s+)?(?:scars?|tattoos?|tattooed|inked|inscriptions?)\b(?:\s+(?:across|on|over|along|near)\s+(?:the\s+|left\s+|right\s+)?(?:cheek|brow|forehead|face|jaw|arm|shoulder|chest|torso|hand|neck))?`)
 	mutableTransientWordsRE = regexp.MustCompile(`(?i)\b(?:naked|nude|unclothed|undressed|bare-chested|bare\s+chest|shirtless|topless|no\s+shirt|no\s+clothes|without\s+clothes|unarmored|no\s+armor|tribal\s+warrior\s+attire|practical\s+traveler\s+attire|attire|garments?|outfits?|costumes?|uniforms?|cloaks?|mantles?|robes?|dresses?|tunics?|aprons?|shirts?|trousers|pants|boots|shoes|helmets?|helms?|hoods?|hooded|armour|armor|plate\s+armor|chainmail|brigandine|gambeson|loincloth|rags?|tattered\s+clothes|longswords?|swords?|daggers?|curved\s+blades?|blades?|axes?|bows?|longbows?|spears?|staffs?|staves|shields?|lanterns?|satchels?|pouches|backpacks?|bandages?|eyepatch|bloody|bloodstained|blood-stained|bleeding|tear-stained|tears(?:\s+on\s+[\w\s]+)?|crying|sobbing|weeping|bruises?(?:\s+and\s+\w+)?|scrapes?|scratches?|terrified(?:\s+expression)?|panicked|frightened|shivering|trembling|at\s+the\s+waist|over\s+her\s+shoulders?|over\s+his\s+shoulders?)\b`)
 	danglingConnectorRE     = regexp.MustCompile(`(?i)^(?:and|with|in|on|by|of|a|an|the|\s)+$`)
 	leadingTrailingPrepRE   = regexp.MustCompile(`(?i)(?:^\s*(?:and|with|in)\s+|\s+(?:and|with|in|of)\s*$)`)
 )
 
-// SanitizeImmutableSeedPrompt strips mutable clothing, armor, weapons, temporary nudity/injuries,
-// and one-off poses/expressions (as well as camera/age words) so appearance_seed_prompt retains
-// strictly immutable physical body traits and never fights future appearance_delta changes.
+// SanitizeImmutableSeedPrompt strips mutable hair, facial hair, scars, tattoos, clothing, armor, weapons,
+// temporary nudity/injuries, and one-off poses/expressions (plus camera/age words) so appearance_seed_prompt
+// retains strictly immutable congenital body traits and never fights future <= T timeline changes (§12.5).
 func SanitizeImmutableSeedPrompt(raw string) string {
 	baseClean := SanitizeVisualPositivePrompt(raw)
 	if baseClean == "" {
@@ -355,6 +398,8 @@ func SanitizeImmutableSeedPrompt(raw string) string {
 		}
 		seg = mutableActionClauseRE.ReplaceAllString(seg, "")
 		seg = mutablePoseClauseRE.ReplaceAllString(seg, "")
+		seg = mutableHairRE.ReplaceAllString(seg, "")
+		seg = mutableScarTattooRE.ReplaceAllString(seg, "")
 		seg = mutableTransientWordsRE.ReplaceAllString(seg, "")
 		seg = strings.Join(strings.Fields(strings.Trim(seg, " .;-")), " ")
 		seg = leadingTrailingPrepRE.ReplaceAllString(seg, "")
@@ -367,8 +412,8 @@ func SanitizeImmutableSeedPrompt(raw string) string {
 	return strings.Join(out, ", ")
 }
 
-// ExtractMutableVisualCues extracts mutable attire/nudity/pose clauses from a raw seed string
-// so they can be preserved into initial_attire_en before SanitizeImmutableSeedPrompt cleans the seed.
+// ExtractMutableVisualCues extracts mutable hair/scar/tattoo/attire/nudity/pose clauses from a raw seed string
+// so they can be preserved into initial_attire_en / <= T actor_appearance_state before SanitizeImmutableSeedPrompt cleans the seed.
 func ExtractMutableVisualCues(raw string) string {
 	baseClean := SanitizeVisualPositivePrompt(raw)
 	if baseClean == "" {
@@ -391,8 +436,32 @@ func ExtractMutableVisualCues(raw string) string {
 				mutable = append(mutable, strings.TrimSpace(m))
 			} else if m := mutablePoseClauseRE.FindString(seg); m != "" {
 				mutable = append(mutable, strings.TrimSpace(m))
+			} else if matches := mutableHairRE.FindAllString(seg, -1); len(matches) > 0 {
+				mutable = append(mutable, strings.Join(matches, ", "))
+			} else if matches := mutableScarTattooRE.FindAllString(seg, -1); len(matches) > 0 {
+				mutable = append(mutable, strings.Join(matches, ", "))
 			} else if matches := mutableTransientWordsRE.FindAllString(seg, -1); len(matches) > 0 {
 				mutable = append(mutable, strings.Join(matches, ", "))
+			}
+		}
+	}
+	for _, pair := range domain.DefaultMedievalWorldPack().VisualPipeline.AppearanceTraitKeywords {
+		if pair.Keyword == "" || !strings.Contains(baseClean, pair.Keyword) {
+			continue
+		}
+		if SanitizeImmutableSeedPrompt(pair.English) == "" || !strings.EqualFold(SanitizeImmutableSeedPrompt(pair.English), strings.TrimSpace(pair.English)) {
+			clean := strings.TrimSpace(pair.English)
+			if clean != "" {
+				already := false
+				for _, m := range mutable {
+					if strings.Contains(strings.ToLower(m), strings.ToLower(clean)) {
+						already = true
+						break
+					}
+				}
+				if !already {
+					mutable = append(mutable, clean)
+				}
 			}
 		}
 	}
@@ -1025,24 +1094,27 @@ var medievalEquipmentTagTable = []domain.VisualKeywordPair{
 }
 
 // BuildCharacterAppearanceSeedPromptWithWorld builds the immutable, visible-only physical core prompt
-// for a player character (gender, race, build, innate facial/hair traits; never age, hidden name, or mutable gear).
+// for a player character (gender, race mandatory traits, congenital facial/body build; never age, hidden name, or mutable hair/scars/gear).
 func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterContext, wp *domain.WorldPack) string {
-	if existing := SanitizeImmutableSeedPrompt(char.AppearanceSeedPrompt); existing != "" {
-		return existing
-	}
-
 	raceDesc := "human"
+	mandatoryTraits := ""
 	prefix := "realistic portrait of a"
+	var raceRec domain.WorldRace
+	hasRaceRec := false
 	if wp != nil {
 		if r := strings.TrimSpace(char.VisibilityProfile.Race); r != "" {
 			raceDesc = wp.RaceVisualPromptEN(r)
+			if found, ok := wp.FindRace(r); ok {
+				raceRec = found
+				hasRaceRec = true
+				mandatoryTraits = strings.TrimSpace(found.MandatoryVisualTraitsEN)
+			}
 		}
 		if p := strings.TrimSpace(wp.VisualPipeline.PortraitPrefixEN); p != "" {
 			prefix = p
 		}
 	}
 
-	var parts []string
 	genderCue := medievalGenderTags[strings.TrimSpace(char.VisibilityProfile.Gender)]
 	if genderCue == "" {
 		lowerG := strings.ToLower(strings.TrimSpace(char.VisibilityProfile.Gender))
@@ -1050,6 +1122,46 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 			genderCue = lowerG
 		}
 	}
+
+	lifespan := char.NaturalLifespanYears
+	if lifespan <= 0 && hasRaceRec && raceRec.NaturalLifespanYears > 0 {
+		lifespan = raceRec.NaturalLifespanYears
+	}
+	adultAge := domain.AdultAgeForLifespan(lifespan)
+	ageYears := float64(char.Age)
+	if ageYears <= 0 {
+		ageYears = float64(adultAge)
+	}
+	structuredTraits := domain.BuildImmutableAppearanceTraitsEN(char.AppearanceProfile, raceRec, domain.NPCEntityKindSentient, genderCue, ageYears, adultAge)
+
+	appendMissingTraits := func(base string) string {
+		lowerBase := strings.ToLower(base)
+		var extra []string
+		if mandatoryTraits != "" {
+			for _, part := range strings.Split(mandatoryTraits, ",") {
+				clean := strings.TrimSpace(part)
+				if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
+					extra = append(extra, clean)
+				}
+			}
+		}
+		for _, tr := range structuredTraits {
+			clean := strings.TrimSpace(tr)
+			if clean != "" && !strings.Contains(lowerBase, strings.ToLower(clean)) {
+				extra = append(extra, clean)
+			}
+		}
+		if len(extra) == 0 {
+			return base
+		}
+		return base + ", " + strings.Join(extra, ", ")
+	}
+
+	if existing := SanitizeImmutableSeedPrompt(char.AppearanceSeedPrompt); existing != "" {
+		return SanitizeImmutableSeedPrompt(appendMissingTraits(existing))
+	}
+
+	var parts []string
 	if genderCue != "" {
 		parts = append(parts, genderCue+" "+raceDesc)
 	} else {
@@ -1060,7 +1172,7 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 		parts = append(parts, bodyDesc)
 	}
 
-	// Include innate visible traits from English appearance notes (filtered of mutable gear/age/camera words)
+	// Include innate visible traits from English appearance notes (filtered of mutable hair/scars/gear/age/camera words)
 	if notesEN := SanitizeImmutableSeedPrompt(char.VisibilityProfile.AppearanceNotesEN); notesEN != "" {
 		lowerNotes := strings.ToLower(notesEN)
 		if lowerNotes != "ordinary medieval traveler appearance" && !containsNonASCII(notesEN) {
@@ -1076,12 +1188,18 @@ func BuildCharacterAppearanceSeedPromptWithWorld(char domain.PlayerCharacterCont
 		}
 	}
 
-	return SanitizeImmutableSeedPrompt(prefix + " " + strings.Join(parts, ", "))
+	return SanitizeImmutableSeedPrompt(appendMissingTraits(prefix + " " + strings.Join(parts, ", ")))
 }
 
-// BuildCharacterAppearanceDelta returns the current mutable clothing/equipment/visible-condition summary
+// BuildCharacterAppearanceDelta returns the current mutable hair/scars/clothing/equipment/visible-condition summary
 // for a player character (with optional non-ASCII terms preserved for translator resolution).
 func BuildCharacterAppearanceDelta(char domain.PlayerCharacterContext, wp *domain.WorldPack) string {
+	return BuildCharacterAppearanceDeltaWithMutable(char, nil, wp)
+}
+
+// BuildCharacterAppearanceDeltaWithMutable composes <= T mutable appearance traits (hair, scars, tattoos)
+// together with clothing and visible equipment.
+func BuildCharacterAppearanceDeltaWithMutable(char domain.PlayerCharacterContext, mutable *domain.MutableAppearanceState, wp *domain.WorldPack) string {
 	var parts []string
 	seen := make(map[string]bool)
 	addPart := func(raw string) {
@@ -1095,6 +1213,10 @@ func BuildCharacterAppearanceDelta(char domain.PlayerCharacterContext, wp *domai
 		}
 		seen[key] = true
 		parts = append(parts, trimmed)
+	}
+
+	for _, mutCue := range domain.BuildMutableAppearanceTraitsEN(mutable) {
+		addPart(mutCue)
 	}
 
 	tpl := strings.TrimSpace(char.VisibilityProfile.AppearanceTemplate)

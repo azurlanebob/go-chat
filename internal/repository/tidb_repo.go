@@ -459,6 +459,11 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		birthYear            int
 		birthTs              int64
 		age                  int
+		adultHeightCM        int
+		adultWeightKG        int
+		naturalLifespanYears int
+		baseAttrsJSON        []byte
+		appProfileJSON       []byte
 		posX, posY, posZ     int64
 		lastHeading          string
 		travelMode           string
@@ -471,11 +476,28 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
 		       visibility_profile, identity_card,
 		       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
-		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
+		       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20),
+		       COALESCE(adult_height_cm, 0), COALESCE(adult_weight_kg, 0), COALESCE(natural_lifespan_years, 0),
+		       base_attributes, appearance_profile
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age, &adultHeightCM, &adultWeightKG, &naturalLifespanYears, &baseAttrsJSON, &appProfileJSON)
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "adult_height_cm") || strings.Contains(strings.ToLower(err.Error()), "base_attributes")) {
+		err = r.db.QueryRowContext(ctx, `
+			SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
+			       COALESCE(pos_x, 0), COALESCE(pos_y, 0), COALESCE(pos_z, 0),
+			       COALESCE(last_heading, 'north'), COALESCE(travel_mode, 'walk'),
+			       name, COALESCE(appearance_template, 'ordinary'),
+			       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
+			       visibility_profile, identity_card,
+			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
+			       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
+			FROM player_characters
+			WHERE id = ?
+			LIMIT 1
+		`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+	}
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "pos_x") || strings.Contains(strings.ToLower(err.Error()), "travel_mode")) {
 		err = r.db.QueryRowContext(ctx, `
 			SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
@@ -527,6 +549,21 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		currTs = currTime.ToTimestamp()
 	}
 
+	var baseAttrsPtr *domain.CoreAttributes
+	if len(baseAttrsJSON) > 0 {
+		var ba domain.CoreAttributes
+		if json.Unmarshal(baseAttrsJSON, &ba) == nil {
+			baseAttrsPtr = &ba
+		}
+	}
+	var appProfilePtr *domain.AppearanceProfile
+	if len(appProfileJSON) > 0 {
+		var ap domain.AppearanceProfile
+		if json.Unmarshal(appProfileJSON, &ap) == nil {
+			appProfilePtr = &ap
+		}
+	}
+
 	return &domain.PlayerCharacterContext{
 		ID:                   id,
 		WorldID:              worldID,
@@ -542,6 +579,11 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		VisualSeed:           visualSeed,
 		AvatarURL:            avatarURL,
 		Age:                  age,
+		AdultHeightCM:        adultHeightCM,
+		AdultWeightKG:        adultWeightKG,
+		NaturalLifespanYears: naturalLifespanYears,
+		BaseAttributes:       baseAttrsPtr,
+		AppearanceProfile:    appProfilePtr,
 		BirthStarYear:        birthYear,
 		BirthStarTimestamp:   birthTs,
 		StartingStarTime:     &startTime,
@@ -1028,6 +1070,7 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT n.id, COALESCE(n.world_id, 'world_medieval'), COALESCE(n.canonical_name, ''), n.name, n.translations, COALESCE(n.race, ''),
 		       COALESCE(n.gender, ''), COALESCE(n.body_type, ''), COALESCE(n.size_tier, 'medium'),
+		       COALESCE(n.adult_height_cm, 0), COALESCE(n.adult_weight_kg, 0), n.base_attributes, n.appearance_profile,
 		       COALESCE(n.base_allure, 0), COALESCE(n.base_presence, 0), COALESCE(n.base_threat, 0),
 		       COALESCE(n.entity_kind, 'sentient'), COALESCE(n.can_speak, 1),
 		       COALESCE(n.age_at_spawn, 0), COALESCE(n.birth_star_timestamp, 0), COALESCE(n.natural_lifespan_years, 0),
@@ -1060,6 +1103,8 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		var (
 			npc             domain.NPC
 			translationsRaw []byte
+			baseAttrsRaw    []byte
+			appProfRaw      []byte
 			canSpeakFlag    bool
 			mobilityProfRaw []byte
 			timeSlotsRaw    []byte
@@ -1079,6 +1124,10 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.Gender,
 			&npc.BodyType,
 			&npc.SizeTier,
+			&npc.AdultHeightCM,
+			&npc.AdultWeightKG,
+			&baseAttrsRaw,
+			&appProfRaw,
 			&baseAllure,
 			&basePresence,
 			&baseThreat,
@@ -1164,6 +1213,18 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			var anomalies []domain.NPCAnomaly
 			if json.Unmarshal(anomaliesRaw, &anomalies) == nil {
 				npc.Anomalies = anomalies
+			}
+		}
+		if len(baseAttrsRaw) > 0 {
+			var ba domain.CoreAttributes
+			if json.Unmarshal(baseAttrsRaw, &ba) == nil {
+				npc.BaseAttributes = &ba
+			}
+		}
+		if len(appProfRaw) > 0 {
+			var ap domain.AppearanceProfile
+			if json.Unmarshal(appProfRaw, &ap) == nil {
+				npc.AppearanceProfile = &ap
 			}
 		}
 		npcs = append(npcs, npc)
@@ -1282,15 +1343,29 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	if npc.MobilityProfile != nil {
 		mobilityProfBytes, _ = json.Marshal(npc.MobilityProfile)
 	}
+	var adultHeightVal, adultWeightVal any
+	if npc.AdultHeightCM > 0 {
+		adultHeightVal = npc.AdultHeightCM
+	}
+	if npc.AdultWeightKG > 0 {
+		adultWeightVal = npc.AdultWeightKG
+	}
+	var baseAttrsBytes, appProfileBytes []byte
+	if npc.BaseAttributes != nil {
+		baseAttrsBytes, _ = json.Marshal(npc.BaseAttributes)
+	}
+	if npc.AppearanceProfile != nil {
+		appProfileBytes, _ = json.Marshal(npc.AppearanceProfile)
+	}
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
-			id, world_id, canonical_name, name, translations, race, gender, body_type, size_tier, base_allure, base_presence, base_threat, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
+			id, world_id, canonical_name, name, translations, race, gender, body_type, size_tier, adult_height_cm, adult_weight_kg, base_attributes, appearance_profile, base_allure, base_presence, base_threat, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
 			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, short_term_goal,
 			personality_profile, surface_persona, anomalies, mobility, mobility_profile, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			canonical_name = COALESCE(NULLIF(VALUES(canonical_name), ''), canonical_name),
@@ -1300,6 +1375,10 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			gender = COALESCE(NULLIF(VALUES(gender), ''), gender),
 			body_type = COALESCE(NULLIF(VALUES(body_type), ''), body_type),
 			size_tier = COALESCE(NULLIF(VALUES(size_tier), ''), size_tier),
+			adult_height_cm = COALESCE(adult_height_cm, VALUES(adult_height_cm)),
+			adult_weight_kg = COALESCE(adult_weight_kg, VALUES(adult_weight_kg)),
+			base_attributes = COALESCE(base_attributes, VALUES(base_attributes)),
+			appearance_profile = COALESCE(appearance_profile, VALUES(appearance_profile)),
 			base_allure = COALESCE(VALUES(base_allure), base_allure),
 			base_presence = COALESCE(VALUES(base_presence), base_presence),
 			base_threat = COALESCE(VALUES(base_threat), base_threat),
@@ -1330,7 +1409,7 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			visual_seed = COALESCE(visual_seed, VALUES(visual_seed)),
 			updated_at = VALUES(updated_at)
 	`, npc.ID, worldID, nullableStr(npc.CanonicalName), npc.Name, nullableBytes(translationsBytes), race,
-		nullableStr(npc.Gender), nullableStr(npc.BodyType), nullableStr(sizeTier), baseAllure, basePresence, baseThreat,
+		nullableStr(npc.Gender), nullableStr(npc.BodyType), nullableStr(sizeTier), adultHeightVal, adultWeightVal, nullableBytes(baseAttrsBytes), nullableBytes(appProfileBytes), baseAllure, basePresence, baseThreat,
 		entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
 		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
 		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(mobilityProfBytes), nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),

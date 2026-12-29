@@ -2,6 +2,7 @@ package director
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -4924,6 +4925,31 @@ func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomCo
 	if d.roomNPCRepo != nil {
 		for _, n := range newlySpawned {
 			_ = d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, n)
+			if n.InitialMutableAppearance != nil && d.timelineRepo != nil {
+				effTs := n.DiscoveredStarTimestamp
+				if effTs <= 0 {
+					effTs = rc.Scene.StarTimestamp
+				}
+				effST := domain.StarTimeFromTimestamp(effTs)
+				var payloadMap map[string]any
+				if b, mErr := json.Marshal(n.InitialMutableAppearance); mErr == nil {
+					_ = json.Unmarshal(b, &payloadMap)
+				}
+				if len(payloadMap) > 0 {
+					_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+						WorldID:                fallbackStr(n.WorldID, fallbackStr(rc.WorldID, domain.DefaultWorldID)),
+						EntityType:             domain.EntityTypeActorAppearanceState,
+						EntityID:               n.ID,
+						TargetStatus:           domain.EntityStatusActive,
+						StatePayload:           payloadMap,
+						SummaryEN:              "Initial appearance traits",
+						SummaryOriginal:        "初始外觀特徵",
+						SourceLocale:           "zh-TW",
+						EffectiveStarTime:      &effST,
+						EffectiveStarTimestamp: effTs,
+					})
+				}
+			}
 		}
 		if rc.CharacterID == "" {
 			_ = d.roomNPCRepo.SaveRoomNPCStates(ctx, rc.RoomID, rc.NPCs)
@@ -6703,6 +6729,66 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 			tCancel()
 		} else if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
 			deltaForPrompt = ""
+		}
+	}
+	// Resolve <= T mutable appearance traits (hair, facial hair, scars, tattoos) without polluting immutable seed
+	var mutState *domain.MutableAppearanceState
+	if d.timelineRepo != nil {
+		if stMap, sErr := d.timelineRepo.ListEntityTimelineStates(ctx, wp.ID, domain.EntityTypeActorAppearanceState, []string{actorID}, job.EffectiveStarTimestamp); sErr == nil {
+			if list := stMap[actorID]; len(list) > 0 {
+				var merged domain.MutableAppearanceState
+				for _, st := range list {
+					if job.EffectiveStarTimestamp > 0 && st.EffectiveStarTimestamp > job.EffectiveStarTimestamp {
+						continue
+					}
+					if b, mErr := json.Marshal(st.StatePayload); mErr == nil {
+						var part domain.MutableAppearanceState
+						if json.Unmarshal(b, &part) == nil {
+							if part.HairColor != "" {
+								merged.HairColor = part.HairColor
+							}
+							if part.HairLength != "" {
+								merged.HairLength = part.HairLength
+							}
+							if part.HairTexture != "" {
+								merged.HairTexture = part.HairTexture
+							}
+							if part.FacialHair != "" {
+								merged.FacialHair = part.FacialHair
+							}
+							if len(part.Scars) > 0 {
+								merged.Scars = part.Scars
+							}
+							if len(part.Tattoos) > 0 {
+								merged.Tattoos = part.Tattoos
+							}
+							if len(part.CustomMutableTraitsEN) > 0 {
+								merged.CustomMutableTraitsEN = part.CustomMutableTraitsEN
+							}
+						}
+					}
+				}
+				mutState = &merged
+			}
+		}
+	}
+	if mutState == nil && !isCharPriority && job.NPC.InitialMutableAppearance != nil {
+		mutState = job.NPC.InitialMutableAppearance
+	}
+	if mutCues := domain.BuildMutableAppearanceTraitsEN(mutState); len(mutCues) > 0 {
+		lowDelta := strings.ToLower(deltaForPrompt)
+		var missing []string
+		for _, cue := range mutCues {
+			if !strings.Contains(lowDelta, strings.ToLower(cue)) {
+				missing = append(missing, cue)
+			}
+		}
+		if len(missing) > 0 {
+			if deltaForPrompt != "" {
+				deltaForPrompt = strings.Join(missing, ", ") + ", " + deltaForPrompt
+			} else {
+				deltaForPrompt = strings.Join(missing, ", ")
+			}
 		}
 	}
 

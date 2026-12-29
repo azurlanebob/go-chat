@@ -439,6 +439,10 @@ type NPC struct {
 	Gender                     string                 `json:"gender,omitempty"`
 	BodyType                   string                 `json:"body_type,omitempty"`
 	SizeTier                   string                 `json:"size_tier,omitempty"`
+	AdultHeightCM              int                    `json:"-"`
+	AdultWeightKG              int                    `json:"-"`
+	BaseAttributes             *CoreAttributes        `json:"-"`
+	AppearanceProfile          *AppearanceProfile     `json:"-"`
 	EntityKind                 string                 `json:"entity_kind,omitempty"` // "sentient" | "creature"
 	CanSpeak                   *bool                  `json:"can_speak,omitempty"`
 	AgeAtSpawn                 int                    `json:"age_at_spawn,omitempty"`
@@ -480,10 +484,11 @@ type NPC struct {
 	DepartedStarTimestamp      int64                  `json:"departed_star_timestamp,omitempty"`
 
 	// Backend-only transient fields populated on dynamic spawn or in-scene tracking.
-	InitialAcquaintanceStatus string `json:"-"`
-	InitialAffinity           *int   `json:"-"`
-	InitialRelationshipFact   string `json:"-"`
-	NeglectRounds             int    `json:"-"`
+	InitialAcquaintanceStatus string                  `json:"-"`
+	InitialAffinity           *int                    `json:"-"`
+	InitialRelationshipFact   string                  `json:"-"`
+	InitialMutableAppearance  *MutableAppearanceState `json:"-"`
+	NeglectRounds             int                     `json:"-"`
 	EngagedOrder              int64  `json:"-"`
 	DepartedFromLocation      string `json:"-"`
 	DepartedToLocation        string `json:"-"`
@@ -588,6 +593,10 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.AppearanceSeedPrompt = ""
 	out.InitialAttireEN = ""
 	out.VisualSeed = 0
+	out.AdultHeightCM = 0
+	out.AdultWeightKG = 0
+	out.BaseAttributes = nil
+	out.AppearanceProfile = nil
 	out.AgeAtSpawn = 0
 	out.BirthStarTimestamp = 0
 	out.NaturalLifespanYears = 0
@@ -1157,6 +1166,11 @@ type PlayerCharacterContext struct {
 	AvatarURL            string            `json:"avatar_url,omitempty"`
 	Avatars              []ActorAvatar     `json:"avatars,omitempty"`
 	Age                  int               `json:"age,omitempty"`
+	AdultHeightCM        int               `json:"-"`
+	AdultWeightKG        int               `json:"-"`
+	NaturalLifespanYears int               `json:"-"`
+	BaseAttributes       *CoreAttributes   `json:"-"`
+	AppearanceProfile    *AppearanceProfile `json:"-"`
 	BirthStarYear        int               `json:"birth_star_year,omitempty"`
 	BirthStarTimestamp   int64             `json:"birth_star_timestamp,omitempty"`
 	StartingStarTime     *StarTime         `json:"starting_star_time,omitempty"`
@@ -1199,6 +1213,11 @@ func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 		AvatarURL:            p.AvatarURL,
 		Avatars:              avatarsCopy,
 		Age:                  p.Age,
+		AdultHeightCM:        p.AdultHeightCM,
+		AdultWeightKG:        p.AdultWeightKG,
+		NaturalLifespanYears: p.NaturalLifespanYears,
+		BaseAttributes:       cloneCoreAttributes(p.BaseAttributes),
+		AppearanceProfile:    cloneAppearanceProfile(p.AppearanceProfile),
 		BirthStarYear:        p.BirthStarYear,
 		BirthStarTimestamp:   p.BirthStarTimestamp,
 		StartingStarTime:     startCopy,
@@ -1359,6 +1378,8 @@ func (rc RoomContext) Clone() RoomContext {
 			mobCopy := *npc.MobilityProfile
 			copied.MobilityProfile = &mobCopy
 		}
+		copied.BaseAttributes = cloneCoreAttributes(npc.BaseAttributes)
+		copied.AppearanceProfile = cloneAppearanceProfile(npc.AppearanceProfile)
 		if npc.InitialAffinity != nil {
 			affCopy := *npc.InitialAffinity
 			copied.InitialAffinity = &affCopy
@@ -1553,4 +1574,35 @@ func NewULID() string {
 
 func StrPtr(s string) *string {
 	return &s
+}
+
+func cloneCoreAttributes(in *CoreAttributes) *CoreAttributes {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func cloneAppearanceProfile(in *AppearanceProfile) *AppearanceProfile {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.FacialFeatures != nil {
+		f := *in.FacialFeatures
+		cp.FacialFeatures = &f
+	}
+	if in.BodyFeatures != nil {
+		b := *in.BodyFeatures
+		cp.BodyFeatures = &b
+	}
+	if in.CreatureFeatures != nil {
+		c := *in.CreatureFeatures
+		cp.CreatureFeatures = &c
+	}
+	if len(in.CustomTraitsEN) > 0 {
+		cp.CustomTraitsEN = append([]string(nil), in.CustomTraitsEN...)
+	}
+	return &cp
 }
