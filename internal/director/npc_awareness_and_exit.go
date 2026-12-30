@@ -486,7 +486,14 @@ func (d *SceneDirector) applyBeatPersonalityAndExitUpdates(
 			}
 		}
 		if npcDirty && d.roomNPCRepo != nil {
-			_ = d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, *npc)
+			if err := d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, *npc); err != nil && d.logger != nil {
+				d.logger.Error("director.upsert_room_npc_failed",
+					"context", "awareness_exit",
+					"room_id", rc.RoomID,
+					"npc_id", npc.ID,
+					"error", err.Error(),
+				)
+			}
 		}
 		break
 	}

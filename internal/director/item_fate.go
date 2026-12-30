@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"strings"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
@@ -178,6 +179,9 @@ func ResolveLocationItemFates(
 				stolenTs = nowStarTs
 			}
 			thief, spawned := resolveOrSpawnThiefNPC(ctx, timelineRepo, roomNPCRepo, rc, loc, stolenTs, item, wp)
+			if thief.ID == "" {
+				continue
+			}
 			if spawned && onSpawnedNPC != nil {
 				onSpawnedNPC(thief)
 			}
@@ -323,6 +327,9 @@ func MaybeTriggerImmediateDangerousDropTheft(
 	}
 
 	thiefNPC, spawned := resolveOrSpawnThiefNPC(ctx, timelineRepo, roomNPCRepo, rc, loc, starTs, droppedItem, wp)
+	if thiefNPC.ID == "" {
+		return false, nil, ""
+	}
 	if spawned && onSpawnedNPC != nil {
 		onSpawnedNPC(thiefNPC)
 	}
@@ -581,7 +588,16 @@ func resolveOrSpawnThiefNPC(
 	}
 
 	if roomNPCRepo != nil {
-		_ = roomNPCRepo.UpsertRoomNPC(ctx, spawnRoomID, thief)
+		if err := roomNPCRepo.UpsertRoomNPC(ctx, spawnRoomID, thief); err != nil {
+			slog.Default().Error("director.upsert_room_npc_failed",
+				"context", "spawn_thief_npc",
+				"room_id", spawnRoomID,
+				"npc_id", thief.ID,
+				"npc_name", thief.Name,
+				"error", err.Error(),
+			)
+			return domain.NPC{}, false
+		}
 	}
 	if rc != nil {
 		rc.NPCs = append(rc.NPCs, thief)

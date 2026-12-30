@@ -4949,9 +4949,22 @@ func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomCo
 	if d.knowledgeRepo != nil && rc.CharacterID == "" {
 		_ = d.knowledgeRepo.SaveRoomScene(ctx, rc.RoomID, rc.Scene)
 	}
+	failedSpawnIDs := make(map[string]struct{})
 	if d.roomNPCRepo != nil {
 		for _, n := range newlySpawned {
-			_ = d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, n)
+			if err := d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, n); err != nil {
+				failedSpawnIDs[n.ID] = struct{}{}
+				if d.logger != nil {
+					d.logger.Error("director.upsert_room_npc_failed",
+						"context", "newly_spawned",
+						"room_id", rc.RoomID,
+						"npc_id", n.ID,
+						"npc_name", n.Name,
+						"error", err.Error(),
+					)
+				}
+				continue
+			}
 			if n.InitialMutableAppearance != nil && d.timelineRepo != nil {
 				effTs := n.DiscoveredStarTimestamp
 				if effTs <= 0 {
@@ -4963,7 +4976,7 @@ func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomCo
 					_ = json.Unmarshal(b, &payloadMap)
 				}
 				if len(payloadMap) > 0 {
-					_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+					if _, tErr := d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
 						WorldID:                fallbackStr(n.WorldID, fallbackStr(rc.WorldID, domain.DefaultWorldID)),
 						EntityType:             domain.EntityTypeActorAppearanceState,
 						EntityID:               n.ID,
@@ -4974,12 +4987,33 @@ func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomCo
 						SourceLocale:           "zh-TW",
 						EffectiveStarTime:      &effST,
 						EffectiveStarTimestamp: effTs,
-					})
+					}); tErr != nil && d.logger != nil {
+						d.logger.Warn("director.persist_initial_appearance_failed",
+							"room_id", rc.RoomID,
+							"npc_id", n.ID,
+							"error", tErr.Error(),
+						)
+					}
 				}
 			}
 		}
+		if len(failedSpawnIDs) > 0 && len(rc.NPCs) > 0 {
+			filtered := make([]domain.NPC, 0, len(rc.NPCs))
+			for _, n := range rc.NPCs {
+				if _, failed := failedSpawnIDs[n.ID]; !failed {
+					filtered = append(filtered, n)
+				}
+			}
+			rc.NPCs = filtered
+		}
 		if rc.CharacterID == "" {
-			_ = d.roomNPCRepo.SaveRoomNPCStates(ctx, rc.RoomID, rc.NPCs)
+			if err := d.roomNPCRepo.SaveRoomNPCStates(ctx, rc.RoomID, rc.NPCs); err != nil && d.logger != nil {
+				d.logger.Warn("director.save_room_npc_states_failed",
+					"room_id", rc.RoomID,
+					"npc_count", len(rc.NPCs),
+					"error", err.Error(),
+				)
+			}
 		}
 	}
 	if d.roomStateCache != nil {
