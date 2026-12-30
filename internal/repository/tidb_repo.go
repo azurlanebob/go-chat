@@ -445,6 +445,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 
 	var (
 		id                   string
+		userSub              string
 		worldID              string
 		startingLocation     string
 		name                 string
@@ -470,7 +471,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		travelMode           string
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
+		SELECT id, COALESCE(user_sub, ''), COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
 		       COALESCE(pos_x, 0), COALESCE(pos_y, 0), COALESCE(pos_z, 0),
 		       COALESCE(last_heading, 'north'), COALESCE(travel_mode, 'walk'),
 		       name, COALESCE(appearance_template, 'ordinary'),
@@ -483,10 +484,10 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 		FROM player_characters
 		WHERE id = ?
 		LIMIT 1
-	`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age, &adultHeightCM, &adultWeightKG, &naturalLifespanYears, &baseAttrsJSON, &appProfileJSON)
+	`, characterID).Scan(&id, &userSub, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age, &adultHeightCM, &adultWeightKG, &naturalLifespanYears, &baseAttrsJSON, &appProfileJSON)
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "adult_height_cm") || strings.Contains(strings.ToLower(err.Error()), "base_attributes")) {
 		err = r.db.QueryRowContext(ctx, `
-			SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
+			SELECT id, COALESCE(user_sub, ''), COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''),
 			       COALESCE(pos_x, 0), COALESCE(pos_y, 0), COALESCE(pos_z, 0),
 			       COALESCE(last_heading, 'north'), COALESCE(travel_mode, 'walk'),
 			       name, COALESCE(appearance_template, 'ordinary'),
@@ -497,11 +498,11 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 			FROM player_characters
 			WHERE id = ?
 			LIMIT 1
-		`, characterID).Scan(&id, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+		`, characterID).Scan(&id, &userSub, &worldID, &startingLocation, &posX, &posY, &posZ, &lastHeading, &travelMode, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
 	}
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "pos_x") || strings.Contains(strings.ToLower(err.Error()), "travel_mode")) {
 		err = r.db.QueryRowContext(ctx, `
-			SELECT id, COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
+			SELECT id, COALESCE(user_sub, ''), COALESCE(world_id, 'world_medieval'), COALESCE(starting_location, ''), name, COALESCE(appearance_template, 'ordinary'),
 			       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), COALESCE(avatar_url, ''),
 			       visibility_profile, identity_card,
 			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
@@ -509,17 +510,17 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 			FROM player_characters
 			WHERE id = ?
 			LIMIT 1
-		`, characterID).Scan(&id, &worldID, &startingLocation, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+		`, characterID).Scan(&id, &userSub, &worldID, &startingLocation, &name, &appearanceTemplate, &appearanceSeedPrompt, &visualSeed, &avatarURL, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
 	}
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "starting_location") || strings.Contains(strings.ToLower(err.Error()), "appearance_seed_prompt")) {
 		err = r.db.QueryRowContext(ctx, `
-			SELECT id, COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
+			SELECT id, COALESCE(user_sub, ''), COALESCE(world_id, 'world_medieval'), name, COALESCE(appearance_template, 'ordinary'), visibility_profile, identity_card,
 			       starting_star_time, current_star_time, COALESCE(current_star_timestamp, 0),
 			       COALESCE(birth_star_year, 1080), COALESCE(birth_star_timestamp, 0), COALESCE(age, 20)
 			FROM player_characters
 			WHERE id = ?
 			LIMIT 1
-		`, characterID).Scan(&id, &worldID, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
+		`, characterID).Scan(&id, &userSub, &worldID, &name, &appearanceTemplate, &visJSON, &cardJSON, &startJSON, &currJSON, &currTs, &birthYear, &birthTs, &age)
 	}
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -567,6 +568,7 @@ func (r *TiDBMessageRepository) GetCharacterVisibility(ctx context.Context, char
 
 	return &domain.PlayerCharacterContext{
 		ID:                   id,
+		UserSub:              strings.TrimSpace(userSub),
 		WorldID:              worldID,
 		StartingLocation:     strings.TrimSpace(startingLocation),
 		PosX:                 posX,

@@ -154,6 +154,16 @@ func main() {
 
 	handler := httpapi.NewHandler(hotPathSvc, sceneDirector, broker, logger)
 	handler.SetInternalToken(cfg.InternalAPIToken)
+	if cfg.AuthJWTSecret != "" {
+		var revoker httpapi.TokenRevocationChecker
+		if rc, ok := cache.(httpapi.TokenRevocationChecker); ok {
+			revoker = rc
+		}
+		handler.SetAuthVerifier(httpapi.NewAppSessionVerifier(cfg.AuthJWTSecret, cfg.AuthCookieName, cfg.AuthMaxLifetimeDays, revoker))
+		logger.Info("auth.jwt_verifier_enabled", "cookie_name", cfg.AuthCookieName, "max_lifetime_days", cfg.AuthMaxLifetimeDays)
+	} else {
+		logger.Warn("auth.jwt_verifier_disabled_missing_secret")
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

@@ -1257,6 +1257,7 @@ func (c IdentityCard) Clone() IdentityCard {
 
 type PlayerCharacterContext struct {
 	ID                   string            `json:"id,omitempty"`
+	UserSub              string            `json:"-"`
 	WorldID              string            `json:"world_id,omitempty"`
 	StartingLocation     string            `json:"starting_location,omitempty"`
 	PosX                 int64             `json:"pos_x"`
@@ -1304,6 +1305,7 @@ func (p *PlayerCharacterContext) Clone() *PlayerCharacterContext {
 	}
 	return &PlayerCharacterContext{
 		ID:                   p.ID,
+		UserSub:              p.UserSub,
 		WorldID:              p.WorldID,
 		StartingLocation:     p.StartingLocation,
 		PosX:                 p.PosX,

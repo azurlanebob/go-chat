@@ -950,6 +950,24 @@ func (d *SceneDirector) SetRoomContext(rc domain.RoomContext) {
 }
 
 // ResolveCharacterStarTimestamp returns the character's current Star Calendar timestamp, or 0 if unavailable.
+// VerifyCharacterOwner verifies that characterID belongs to userSub when ownership metadata is present.
+func (d *SceneDirector) VerifyCharacterOwner(ctx context.Context, characterID, userSub string) bool {
+	cid := strings.TrimSpace(characterID)
+	sub := strings.TrimSpace(userSub)
+	if cid == "" || d == nil || d.knowledgeRepo == nil {
+		return true
+	}
+	charCtx, err := d.knowledgeRepo.GetCharacterVisibility(ctx, cid)
+	if err != nil || charCtx == nil {
+		return true
+	}
+	owner := strings.TrimSpace(charCtx.UserSub)
+	if owner == "" {
+		return true
+	}
+	return owner == sub
+}
+
 func (d *SceneDirector) ResolveCharacterStarTimestamp(ctx context.Context, characterID string) int64 {
 	if characterID == "" || d.knowledgeRepo == nil {
 		return 0
