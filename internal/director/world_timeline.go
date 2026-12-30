@@ -818,6 +818,34 @@ func (d *SceneDirector) applyNPCTimelineAndSchedule(
 					if g, okG := gst.StatePayload["short_term_goal"].(string); okG && strings.TrimSpace(g) != "" {
 						rc.NPCs[i].ShortTermGoal = strings.TrimSpace(g)
 					}
+					if errandProj, isErrand := ProjectErrandScheduleAt(gst.StatePayload, viewerCharID, rc.Scene.LocationID, rc.Scene.Location, asOfStarTs); isErrand {
+						if errandProj.PresentAtCurrentScene {
+							rc.NPCs[i].ClearDepartureState()
+							rc.NPCs[i].Errand = nil
+							rc.NPCs[i].SceneTier = ""
+							if errandProj.Phase == domain.ErrandStatusAtErrand || viewerCharID != errandProj.OwnerCharacterID {
+								rc.NPCs[i].Mobility = domain.NPCMobilityTransient
+								if viewerCharID != errandProj.OwnerCharacterID {
+									rc.NPCs[i].ShortTermGoal = fmt.Sprintf("Waiting at %s on an errand; politely declines joining other companions.", errandProj.PhysicalLocation)
+								}
+							}
+							if errandProj.PhysicalLocation != "" {
+								rc.NPCs[i].Location = errandProj.PhysicalLocation
+								locationOverrides[rc.NPCs[i].ID] = errandProj.PhysicalLocation
+							}
+						} else if errandProj.ShowErrandCardForOwner {
+							travelingElsewhere[rc.NPCs[i].ID] = true
+							rc.NPCs[i].IsActive = false
+							rc.NPCs[i].IsEngaged = false
+							rc.NPCs[i].SceneTier = domain.NPCSceneTierErrand
+							rc.NPCs[i].Errand = errandProj.ErrandView
+						} else {
+							travelingElsewhere[rc.NPCs[i].ID] = true
+							rc.NPCs[i].Errand = nil
+						}
+						continue
+					}
+					rc.NPCs[i].Errand = nil
 					compCharID := ""
 					if c, okC := gst.StatePayload["companion_character_id"].(string); okC {
 						compCharID = strings.TrimSpace(c)

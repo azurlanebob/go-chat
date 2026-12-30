@@ -14,14 +14,22 @@ import (
 
 // SceneBeatOutput represents a single rendered beat returned by Layer 3 JSON scene_beats.
 type SceneBeatOutput struct {
-	BeatType           BeatType `json:"beat_type"`
-	SpeakerID          string   `json:"speaker_id"`
-	Action             string   `json:"action,omitempty"`
-	Dialogue           *string  `json:"dialogue"`
-	InternalThought    string   `json:"internal_thought,omitempty"`
-	AffinityDelta      int      `json:"affinity_delta,omitempty"`
-	ImpressionTags     []string `json:"impression_tags,omitempty"`
-	AcquaintanceStatus string   `json:"acquaintance_status,omitempty"`
+	BeatType                BeatType `json:"beat_type"`
+	SpeakerID               string   `json:"speaker_id"`
+	Action                  string   `json:"action,omitempty"`
+	Dialogue                *string  `json:"dialogue"`
+	InternalThought         string   `json:"internal_thought,omitempty"`
+	AffinityDelta           int      `json:"affinity_delta,omitempty"`
+	TrustDelta              int      `json:"trust_delta,omitempty"`
+	EvaluationSummaryUpdate string   `json:"evaluation_summary_update,omitempty"`
+	ActivityStateUpdate     string   `json:"activity_state_update,omitempty"`
+	ShortTermAgendaUpdate   string   `json:"short_term_agenda_update,omitempty"`
+	PendingHookUpdate       string   `json:"pending_hook_update,omitempty"`
+	ExitIntent              string   `json:"exit_intent,omitempty"`
+	ExitDestination         string   `json:"exit_destination,omitempty"`
+	CompanionRelease        bool     `json:"companion_release,omitempty"`
+	ImpressionTags          []string `json:"impression_tags,omitempty"`
+	AcquaintanceStatus      string   `json:"acquaintance_status,omitempty"`
 }
 
 // SceneBeatsPayload wraps the structured Layer 3 multi-beat JSON array.
@@ -174,6 +182,7 @@ func buildPublicBeatContext(prior []SceneBeatOutput, beatNames map[string]string
 	if len(prior) == 0 {
 		return ""
 	}
+
 	var sb strings.Builder
 	sb.WriteString("Earlier public beats ALREADY performed in this same round (do NOT repeat or re-narrate them; continue forward with ONLY your own assigned beat):\n")
 	for _, b := range prior {
@@ -385,6 +394,7 @@ func replaceCaseInsensitive(text, target, replacement string) string {
 	}
 	lowerText := strings.ToLower(text)
 	lowerTarget := strings.ToLower(target)
+
 	var sb strings.Builder
 	idx := 0
 	for {
@@ -497,9 +507,20 @@ func buildSceneBeatsJSONSchema(planned []BeatPlan) map[string]any {
 				},
 				"speaker_id":       speakerProp,
 				"action":           map[string]any{"type": "string"},
-				"dialogue":         map[string]any{"type": []string{"string", "null"}},
-				"internal_thought":    map[string]any{"type": "string"},
-				"affinity_delta":      map[string]any{"type": "integer"},
+				"dialogue":                  map[string]any{"type": []string{"string", "null"}},
+				"internal_thought":          map[string]any{"type": "string"},
+				"affinity_delta":            map[string]any{"type": "integer"},
+				"trust_delta":               map[string]any{"type": "integer"},
+				"evaluation_summary_update": map[string]any{"type": "string"},
+				"activity_state_update":     map[string]any{"type": "string"},
+				"short_term_agenda_update":  map[string]any{"type": "string"},
+				"pending_hook_update":       map[string]any{"type": "string"},
+				"exit_intent": map[string]any{
+					"type": "string",
+					"enum": []string{"none", "leave_scene", "move_to_location"},
+				},
+				"exit_destination":    map[string]any{"type": "string"},
+				"companion_release":   map[string]any{"type": "boolean"},
 				"acquaintance_status": map[string]any{"type": "string"},
 				"impression_tags": map[string]any{
 					"type":  "array",
@@ -585,6 +606,19 @@ func parseAndValidateSceneBeats(raw string, planned []BeatPlan) ([]SceneBeatOutp
 		default:
 			b.AcquaintanceStatus = ""
 		}
+		b.AffinityDelta = domain.ClampAffinityDelta(b.AffinityDelta)
+		b.TrustDelta = domain.ClampTrustDelta(b.TrustDelta)
+		b.EvaluationSummaryUpdate = strings.TrimSpace(b.EvaluationSummaryUpdate)
+		b.ActivityStateUpdate = strings.TrimSpace(b.ActivityStateUpdate)
+		b.ShortTermAgendaUpdate = strings.TrimSpace(b.ShortTermAgendaUpdate)
+		b.PendingHookUpdate = strings.TrimSpace(b.PendingHookUpdate)
+		b.ExitDestination = strings.TrimSpace(b.ExitDestination)
+		switch strings.TrimSpace(b.ExitIntent) {
+		case "leave_scene", "move_to_location":
+			b.ExitIntent = strings.TrimSpace(b.ExitIntent)
+		default:
+			b.ExitIntent = "none"
+		}
 		out = append(out, b)
 	}
 	return out, nil
@@ -613,6 +647,19 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	charID := ""
 	if speaker != nil {
 		charID = speaker.ID
+	}
+
+	var npcToNPCRels []domain.NPCPlayerRelationship
+	presentNPCIDs := make([]string, 0, len(rc.NPCs))
+	presentByID := make(map[string]domain.NPC, len(rc.NPCs))
+	for _, n := range rc.NPCs {
+		if n.IsPresentInScene() {
+			presentNPCIDs = append(presentNPCIDs, n.ID)
+			presentByID[n.ID] = n
+		}
+	}
+	if len(presentNPCIDs) >= 2 {
+		npcToNPCRels = d.listNPCToNPCRelationshipsAt(ctx, pack.ID, presentNPCIDs, rc.Scene.StarTimestamp)
 	}
 
 	var sb strings.Builder
@@ -697,6 +744,9 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			if strings.TrimSpace(npc.ShortTermGoal) != "" {
 				sb.WriteString("   Short-term goal: " + npc.ShortTermGoal + "\n")
 			}
+			if selfBlock := d.formatNPCSelfAwarenessBlock(ctx, rc, *npc, speaker, npcRels[npc.ID], npcToNPCRels, presentByID, &pack); selfBlock != "" {
+				sb.WriteString(selfBlock)
+			}
 			if npc.PersonalityProfile != nil {
 				prof := *npc.PersonalityProfile
 				if npc.SurfacePersona != "" && prof.SurfacePersona == "" {
@@ -768,12 +818,20 @@ Output ONLY valid JSON:
       "dialogue": "spoken English dialogue (1-3 sentences), OR null when beat_type is action_only",
       "internal_thought": "1 concise backend-only sentence of private inner motive (or non-anthropomorphic animal instinct drive for creatures; NEVER shown to players)",
       "affinity_delta": 0,
+      "trust_delta": 0,
+      "evaluation_summary_update": "optional 1-sentence updated subjective opinion of the speaker (only when opinion shifts)",
+      "activity_state_update": "optional updated physical pose/activity when continuing or shifting task",
+      "short_term_agenda_update": "Concrete Anchor Rule: when proposing ANY test, wager, quest, errand, or rendezvous, record the concrete target + next condition here",
+      "pending_hook_update": "optional unresolved social hook/favor owed",
+      "exit_intent": "none | leave_scene | move_to_location (NEVER exit mid-question when politely addressed!)",
+      "exit_destination": "target location name only when exit_intent=move_to_location",
+      "companion_release": false,
       "acquaintance_status": "optional: stranger|acquainted|familiar|trusted|hostile",
       "impression_tags": ["optional concise English impression tags"]
     }
   ]
 }
-All "action" and "dialogue" text MUST be in natural, evocative Canonical English. Keep affinity_delta in [-20, 20].`)
+All "action" and "dialogue" text MUST be in natural, evocative Canonical English. Keep affinity_delta and trust_delta in [-20, 20].`)
 	} else {
 		sb.WriteString(fmt.Sprintf(`
 [Output Format — Strict JSON ONLY, Native %s]
@@ -787,12 +845,20 @@ Output ONLY valid JSON:
       "dialogue": "以「%s」撰寫的角色口語台詞（1-3 句），若 beat_type 為 action_only 則填 null",
       "internal_thought": "1 concise backend-only sentence of private inner motive (or non-anthropomorphic animal instinct drive for creatures; NEVER shown to players)",
       "affinity_delta": 0,
+      "trust_delta": 0,
+      "evaluation_summary_update": "optional 1-sentence updated subjective opinion of the speaker (only when opinion shifts)",
+      "activity_state_update": "optional updated physical pose/activity when continuing or shifting task",
+      "short_term_agenda_update": "Concrete Anchor Rule: when proposing ANY test, wager, quest, errand, or rendezvous, record the concrete target + next condition here",
+      "pending_hook_update": "optional unresolved social hook/favor owed",
+      "exit_intent": "none | leave_scene | move_to_location (NEVER exit mid-question when politely addressed!)",
+      "exit_destination": "target location name only when exit_intent=move_to_location",
+      "companion_release": false,
       "acquaintance_status": "optional: stranger|acquainted|familiar|trusted|hostile",
       "impression_tags": ["optional concise English impression tags"]
     }
   ]
 }
-All "action" and "dialogue" text MUST be written directly in %s (NEVER translate through English first). Keep JSON keys and enum values exact, and keep affinity_delta in [-20, 20].`, targetLoc, langRule, langRule, langRule))
+All "action" and "dialogue" text MUST be written directly in %s (NEVER translate through English first). Keep JSON keys and enum values exact, and keep affinity_delta and trust_delta in [-20, 20].`, targetLoc, langRule, langRule, langRule))
 	}
 
 	var ub strings.Builder

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ var canonicalDimensions = []string{
 	"altruism",
 	"extroversion",
 	"directness",
+	"integrity",
 }
 
 const (
@@ -52,6 +54,7 @@ func ResolveOccupationBaseline(wp *domain.WorldPack, roleOrClass string) domain.
 			"altruism":     {40, 75},
 			"extroversion": {40, 75},
 			"directness":   {40, 75},
+			"integrity":    {40, 80},
 		},
 	}
 	if wp == nil || len(wp.OccupationBaselines) == 0 {
@@ -150,6 +153,8 @@ func RollNPCPersonality(wp *domain.WorldPack, roleOrClass string, seed int64) (*
 		Altruism:       dims["altruism"],
 		Extroversion:   dims["extroversion"],
 		Directness:     dims["directness"],
+		Integrity:      dims["integrity"],
+		HasIntegrity:   true,
 		SuspicionLevel: dims["suspicion"],
 		Warmth:         (dims["altruism"] + dims["extroversion"]) / 2,
 		Curiosity:      dims["proactivity"],
@@ -288,10 +293,65 @@ func BuildFallbackAnomalyBackstoryEN(npc domain.NPC, anomaly domain.NPCAnomaly, 
 		} else {
 			raw = fmt.Sprintf("Too weary for courtly games in %s, this %s speaks bluntly without sugarcoating.", worldName, role)
 		}
+	case "integrity":
+		if anomaly.Direction == "high" {
+			raw = fmt.Sprintf("Bound by a solemn oath in %s, this %s refuses to pocket a single coin that is not earned.", worldName, role)
+		} else {
+			raw = fmt.Sprintf("Cheated out of an honest wage years ago in %s, this %s quietly pockets extra coin whenever nobody counts.", worldName, role)
+		}
 	default:
 		raw = fmt.Sprintf("An unforgettable turning point in %s shaped this %s's unusual temperament.", worldName, role)
 	}
 	return CapBackstoryLength(raw, maxBackstoryUnits)
+}
+
+// ComputeEffectivePersonality derives target-specific effective traits from the immutable stranger baseline
+// using the pairwise relationship's affinity and trust, leaving base profile untouched.
+func ComputeEffectivePersonality(p *domain.NPCPersonalityProfile, affinity, trust int) domain.EffectivePersonality {
+	base := domain.NPCPersonalityProfile{
+		Courage: 50, Suspicion: 50, Proactivity: 50, Altruism: 50, Extroversion: 50, Directness: 50, Integrity: 55, HasIntegrity: true,
+	}
+	if p != nil {
+		base = *p
+		base.NormalizeDimensions()
+	}
+	signal := float64(domain.ClampAffinity(affinity))*0.6 + float64(domain.ClampTrust(trust))*0.4
+	mod := int(math.Round(signal * 0.25)) // bounded within [-25, +25]
+	return domain.EffectivePersonality{
+		Courage:      domain.ClampScore0To100(base.Courage),
+		Suspicion:    domain.ClampScore0To100(base.EffectiveSuspicion() - mod),
+		Proactivity:  domain.ClampScore0To100(base.Proactivity),
+		Altruism:     domain.ClampScore0To100(base.Altruism + mod),
+		Extroversion: domain.ClampScore0To100(base.Extroversion),
+		Directness:   domain.ClampScore0To100(base.Directness),
+		Integrity:    domain.ClampScore0To100(base.Integrity + mod),
+		AffinityMod:  mod,
+	}
+}
+
+// BuildSubjectiveEvaluationSummary generates a concise personality-colored 1-sentence evaluation
+// when no custom evaluation_summary has been recorded yet.
+func BuildSubjectiveEvaluationSummary(npc domain.NPC, targetName string, affinity, trust int, existing string) string {
+	if clean := strings.TrimSpace(existing); clean != "" {
+		return clean
+	}
+	target := fallbackStr(strings.TrimSpace(targetName), "the newcomer")
+	eff := ComputeEffectivePersonality(npc.PersonalityProfile, affinity, trust)
+	switch {
+	case trust >= 40 && affinity >= 40:
+		return fmt.Sprintf("Feels genuine warmth and reliance toward %s, willing to vouch for them.", target)
+	case trust <= -30 || affinity <= -30:
+		if eff.Directness < 40 {
+			return fmt.Sprintf("Keeps a polite distance from %s while silently questioning their motives.", target)
+		}
+		return fmt.Sprintf("Harbors strong wariness and friction toward %s.", target)
+	case eff.Suspicion >= 70:
+		return fmt.Sprintf("Regards %s with sharp scrutiny, watching closely for hidden angles.", target)
+	case eff.Integrity >= 75:
+		return fmt.Sprintf("Judges %s neutrally for now, waiting to see if their deeds match their words.", target)
+	default:
+		return fmt.Sprintf("Holds a guarded, pragmatic impression of %s.", target)
+	}
 }
 
 // CapBackstoryLength enforces <= 50 words (English) or <= 50 runes (CJK/non-Latin).

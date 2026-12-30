@@ -294,11 +294,26 @@ type NPCPersonalityProfile struct {
 	Altruism       int      `json:"altruism,omitempty"`
 	Extroversion   int      `json:"extroversion,omitempty"`
 	Directness     int      `json:"directness"`
+	Integrity      int      `json:"integrity"`
+	HasIntegrity   bool     `json:"-"`
 	SuspicionLevel int      `json:"suspicion_level,omitempty"`
 	Warmth         int      `json:"warmth,omitempty"`
 	Curiosity      int      `json:"curiosity,omitempty"`
 	SurfacePersona string   `json:"surface_persona,omitempty"`
 	Traits         []string `json:"traits,omitempty"`
+}
+
+// EffectivePersonality holds target-adjusted 7-dimension traits computed at runtime
+// without mutating the NPC's baseline stranger personality profile.
+type EffectivePersonality struct {
+	Courage      int `json:"courage"`
+	Suspicion    int `json:"suspicion"`
+	Proactivity  int `json:"proactivity"`
+	Altruism     int `json:"altruism"`
+	Extroversion int `json:"extroversion"`
+	Directness   int `json:"directness"`
+	Integrity    int `json:"integrity"`
+	AffinityMod  int `json:"affinity_mod"`
 }
 
 // EffectiveSuspicion returns the canonical 0-100 suspicion score, supporting both 6-dim and legacy 4-dim profiles.
@@ -338,10 +353,35 @@ func (p *NPCPersonalityProfile) NormalizeDimensions() {
 	if p.Courage == 0 {
 		p.Courage = 50
 	}
+	if !p.HasIntegrity && p.Integrity == 0 {
+		p.Integrity = 55
+	}
+	p.Integrity = ClampScore0To100(p.Integrity)
 	if p.Directness < 40 && strings.TrimSpace(p.SurfacePersona) == "" &&
-		(p.Directness > 0 || p.Courage > 0 || p.Suspicion > 0 || p.Altruism > 0 || p.Extroversion > 0 || p.Proactivity > 0) {
+		(p.Directness > 0 || p.Courage > 0 || p.Suspicion > 0 || p.Altruism > 0 || p.Extroversion > 0 || p.Proactivity > 0 || p.Integrity > 0) {
 		p.SurfacePersona = "面具圓滑、言詞保留"
 	}
+}
+
+// UnmarshalJSON tracks whether "integrity" was explicitly serialized so explicit 0 values are preserved
+// while legacy 6-dimension JSON payloads automatically backfill integrity to 55.
+func (p *NPCPersonalityProfile) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	type rawNPCPersonalityProfile NPCPersonalityProfile
+	var raw rawNPCPersonalityProfile
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err == nil {
+		if _, ok := fields["integrity"]; ok {
+			raw.HasIntegrity = true
+		}
+	}
+	*p = NPCPersonalityProfile(raw)
+	return nil
 }
 
 const (
@@ -427,6 +467,26 @@ type NPCIdentityTimelineEntry struct {
 	SourceMessageID        string            `json:"source_message_id,omitempty"`
 }
 
+const (
+	CompanionTierQuest  = "quest_companion"
+	CompanionTierBonded = "bonded_companion"
+
+	ErrandStatusTravelingToErrand  = "traveling_to_errand"
+	ErrandStatusAtErrand           = "at_errand"
+	ErrandStatusTravelingToReunion = "traveling_to_reunion"
+	ErrandStatusWaitingReunion     = "waiting_reunion"
+	ErrandStatusTimedOut           = "timed_out"
+)
+
+// NPCErrandView holds the safe, zero-jargon frontend projection for a split-up companion errand (UI Option B).
+type NPCErrandView struct {
+	Status                    string            `json:"status"`
+	ErrandLocation            string            `json:"errand_location,omitempty"`
+	ErrandLocationTranslations map[string]string `json:"errand_location_translations,omitempty"`
+	ReunionLocation           string            `json:"reunion_location,omitempty"`
+	ReunionLocationTranslations map[string]string `json:"reunion_location_translations,omitempty"`
+}
+
 type NPC struct {
 	ID                         string                     `json:"id"`
 	WorldID                    string                     `json:"world_id,omitempty"`
@@ -458,12 +518,16 @@ type NPC struct {
 	OutwardDemeanor            string                 `json:"outward_demeanor,omitempty"`
 	InnerMotivation            string                 `json:"inner_motivation,omitempty"`
 	LifeGoal                   string                 `json:"life_goal,omitempty"`
+	CurrentActivity            string                 `json:"current_activity,omitempty"`
 	ShortTermGoal              string                 `json:"short_term_goal,omitempty"`
+	ActivityState              string                 `json:"activity_state,omitempty"`
 	SurfacePersona             string                 `json:"surface_persona,omitempty"`
 	Anomalies                  []NPCAnomaly           `json:"anomalies,omitempty"`
 	PersonalityProfile         *NPCPersonalityProfile `json:"personality_profile,omitempty"`
 	CharmProfile               *NPCCharmProfile       `json:"charm_profile,omitempty"`
 	Mobility                   string                 `json:"mobility,omitempty"` // "anchored" | "companion" | "transient"
+	CompanionTier              string                 `json:"companion_tier,omitempty"`
+	CompanionPurpose           string                 `json:"companion_purpose,omitempty"`
 	MobilityProfile            *MobilityProfile       `json:"mobility_profile,omitempty"`
 	ActiveTimeSlots            []string               `json:"active_time_slots,omitempty"`
 	ActiveUntilStarTimestamp   int64                  `json:"active_until_star_timestamp,omitempty"`
@@ -478,7 +542,8 @@ type NPC struct {
 	Location                   string                 `json:"location,omitempty"`
 	IsActive                   bool                   `json:"is_active"`
 	IsEngaged                  bool                   `json:"is_engaged"`
-	SceneTier                  string                 `json:"scene_tier,omitempty"` // "focus" | "nearby" | "departed"
+	SceneTier                  string                 `json:"scene_tier,omitempty"` // "focus" | "nearby" | "departed" | "errand"
+	Errand                     *NPCErrandView         `json:"errand,omitempty"`
 	Mood                       string                 `json:"mood,omitempty"`
 	DiscoveredStarTimestamp    int64                  `json:"discovered_star_timestamp,omitempty"`
 	DepartedStarTimestamp      int64                  `json:"departed_star_timestamp,omitempty"`
@@ -581,7 +646,11 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.OutwardDemeanor = ""
 	out.InnerMotivation = ""
 	out.LifeGoal = ""
+	out.CurrentActivity = ""
 	out.ShortTermGoal = ""
+	out.ActivityState = ""
+	out.CompanionTier = ""
+	out.CompanionPurpose = ""
 	out.SurfacePersona = ""
 	out.Anomalies = nil
 	out.PersonalityProfile = nil
@@ -668,27 +737,62 @@ const (
 	AcquaintanceTrusted    = "trusted"
 	AcquaintanceHostile    = "hostile"
 
+	RelTargetCharacter = "character"
+	RelTargetNPC       = "npc"
+
 	MinAffinity         = -100
 	MaxAffinity         = 100
 	MaxAffinityDelta    = 20
+	MinTrust            = -100
+	MaxTrust            = 100
+	MaxTrustDelta       = 20
 	MaxRecentThoughts   = 3
 	MinRecentEvents     = 5
 	MaxRecentEvents     = 10
 	DefaultRecentEvents = 8
 )
 
-// NPCPlayerRelationship tracks isolated per-(world, npc, character) familiarity, clamped affinity,
-// impression tags, and backend-only 1-3 round internal_thought continuity.
+// NPCPlayerRelationship tracks isolated per-(world, npc, target_type, target_id) familiarity,
+// affinity, trust, subjective evaluation, agenda/hooks/debts, impression tags, and 1-3 round thoughts.
 type NPCPlayerRelationship struct {
 	ID                           string   `json:"id"`
 	WorldID                      string   `json:"world_id"`
 	NPCID                        string   `json:"npc_id"`
+	TargetType                   string   `json:"target_type,omitempty"` // "character" | "npc"
 	TargetCharacterID            string   `json:"target_character_id"`
 	AcquaintanceStatus           string   `json:"acquaintance_status"`
 	Affinity                     int      `json:"affinity"`
+	Trust                        int      `json:"trust"`
+	EvaluationSummary            string   `json:"evaluation_summary,omitempty"`
+	ShortTermAgenda              string   `json:"short_term_agenda,omitempty"`
+	PendingHook                  string   `json:"pending_hook,omitempty"`
+	PendingDebt                  int64    `json:"pending_debt,omitempty"`
+	PendingDebtCurrencyID        string   `json:"pending_debt_currency_id,omitempty"`
 	ImpressionTags               []string `json:"impression_tags,omitempty"`
 	RecentThoughts               []string `json:"recent_thoughts,omitempty"`
 	LastInteractionStarTimestamp int64    `json:"last_interaction_star_timestamp,omitempty"`
+}
+
+// ClampTrustDelta enforces the per-turn [-20, +20] trust delta guardrail.
+func ClampTrustDelta(delta int) int {
+	if delta > MaxTrustDelta {
+		return MaxTrustDelta
+	}
+	if delta < -MaxTrustDelta {
+		return -MaxTrustDelta
+	}
+	return delta
+}
+
+// ClampTrust enforces the [-100, +100] total trust bounds.
+func ClampTrust(val int) int {
+	if val > MaxTrust {
+		return MaxTrust
+	}
+	if val < MinTrust {
+		return MinTrust
+	}
+	return val
 }
 
 // ClampAffinityDelta enforces the per-turn [-20, +20] affinity delta guardrail.
@@ -791,6 +895,7 @@ const (
 	NPCSceneTierFocus    = "focus"
 	NPCSceneTierNearby   = "nearby"
 	NPCSceneTierDeparted = "departed"
+	NPCSceneTierErrand   = "errand"
 
 	DefaultFocusNPCsCap   = 6
 	MaxRecentlyDeparted   = 5

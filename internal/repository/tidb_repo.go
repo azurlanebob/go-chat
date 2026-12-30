@@ -1078,9 +1078,9 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 		       COALESCE(n.rpg_class, ''),
 		       COALESCE(n.avatar_url, ''), n.persona_prompt, COALESCE(n.speaking_style, ''),
 		       COALESCE(n.outward_demeanor, ''), COALESCE(n.inner_motivation, ''),
-		       COALESCE(n.life_goal, ''), COALESCE(n.short_term_goal, ''), n.personality_profile,
+		       COALESCE(n.life_goal, ''), COALESCE(n.current_activity, ''), COALESCE(n.short_term_goal, ''), COALESCE(n.activity_state, ''), n.personality_profile,
 		       COALESCE(n.surface_persona, ''), n.anomalies,
-		       COALESCE(n.mobility, 'anchored'), n.mobility_profile, n.active_time_slots, COALESCE(n.active_until_star_timestamp, 0),
+		       COALESCE(n.mobility, 'anchored'), COALESCE(n.companion_tier, ''), COALESCE(n.companion_purpose, ''), n.mobility_profile, n.active_time_slots, COALESCE(n.active_until_star_timestamp, 0),
 		       COALESCE(n.home_location, ''),
 		       COALESCE(n.appearance_summary, ''), COALESCE(n.appearance_seed_prompt, ''),
 		       COALESCE(n.visual_seed, 0), COALESCE(n.is_dynamic, 0),
@@ -1145,11 +1145,15 @@ func (r *TiDBMessageRepository) ListRoomNPCs(ctx context.Context, roomID string)
 			&npc.OutwardDemeanor,
 			&npc.InnerMotivation,
 			&npc.LifeGoal,
+			&npc.CurrentActivity,
 			&npc.ShortTermGoal,
+			&npc.ActivityState,
 			&profileRaw,
 			&npc.SurfacePersona,
 			&anomaliesRaw,
 			&npc.Mobility,
+			&npc.CompanionTier,
+			&npc.CompanionPurpose,
 			&mobilityProfRaw,
 			&timeSlotsRaw,
 			&npc.ActiveUntilStarTimestamp,
@@ -1361,11 +1365,11 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npcs (
 			id, world_id, canonical_name, name, translations, race, gender, body_type, size_tier, adult_height_cm, adult_weight_kg, base_attributes, appearance_profile, base_allure, base_presence, base_threat, entity_kind, can_speak, age_at_spawn, birth_star_timestamp, natural_lifespan_years, expected_death_star_timestamp, death_star_timestamp,
-			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, short_term_goal,
-			personality_profile, surface_persona, anomalies, mobility, mobility_profile, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
+			rpg_class, persona_prompt, speaking_style, outward_demeanor, inner_motivation, life_goal, current_activity, short_term_goal, activity_state,
+			personality_profile, surface_persona, anomalies, mobility, companion_tier, companion_purpose, mobility_profile, active_time_slots, active_until_star_timestamp, home_location, appearance_summary,
 			appearance_seed_prompt, visual_seed,
 			is_dynamic, spawned_room_id, avatar_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			world_id = VALUES(world_id),
 			canonical_name = COALESCE(NULLIF(VALUES(canonical_name), ''), canonical_name),
@@ -1395,11 +1399,15 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 			outward_demeanor = COALESCE(NULLIF(VALUES(outward_demeanor), ''), outward_demeanor),
 			inner_motivation = COALESCE(NULLIF(VALUES(inner_motivation), ''), inner_motivation),
 			life_goal = VALUES(life_goal),
+			current_activity = COALESCE(NULLIF(VALUES(current_activity), ''), current_activity),
 			short_term_goal = COALESCE(NULLIF(VALUES(short_term_goal), ''), short_term_goal),
+			activity_state = COALESCE(NULLIF(VALUES(activity_state), ''), activity_state),
 			personality_profile = VALUES(personality_profile),
 			surface_persona = COALESCE(NULLIF(VALUES(surface_persona), ''), surface_persona),
 			anomalies = COALESCE(VALUES(anomalies), anomalies),
 			mobility = VALUES(mobility),
+			companion_tier = COALESCE(NULLIF(VALUES(companion_tier), ''), companion_tier),
+			companion_purpose = COALESCE(NULLIF(VALUES(companion_purpose), ''), companion_purpose),
 			mobility_profile = COALESCE(VALUES(mobility_profile), mobility_profile),
 			active_time_slots = COALESCE(VALUES(active_time_slots), active_time_slots),
 			active_until_star_timestamp = COALESCE(VALUES(active_until_star_timestamp), active_until_star_timestamp),
@@ -1411,8 +1419,8 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 	`, npc.ID, worldID, nullableStr(npc.CanonicalName), npc.Name, nullableBytes(translationsBytes), race,
 		nullableStr(npc.Gender), nullableStr(npc.BodyType), nullableStr(sizeTier), adultHeightVal, adultWeightVal, nullableBytes(baseAttrsBytes), nullableBytes(appProfileBytes), baseAllure, basePresence, baseThreat,
 		entityKind, canSpeak, ageAtSpawn, birthTs, lifespanYears, expectedDeathTs, deathTs,
-		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.ShortTermGoal),
-		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableBytes(mobilityProfBytes), nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
+		rpgClass, npc.PersonaPrompt, npc.SpeakingStyle, nullableStr(npc.OutwardDemeanor), nullableStr(npc.InnerMotivation), nullableStr(npc.LifeGoal), nullableStr(npc.CurrentActivity), nullableStr(npc.ShortTermGoal), nullableStr(npc.ActivityState),
+		nullableBytes(profileBytes), nullableStr(surfacePersona), nullableBytes(anomaliesBytes), mobility, nullableStr(npc.CompanionTier), nullableStr(npc.CompanionPurpose), nullableBytes(mobilityProfBytes), nullableBytes(timeSlotsBytes), activeUntilTs, nullableStr(npc.HomeLocation), nullableStr(npc.AppearanceSummary),
 		nullableStr(npc.AppearanceSeedPrompt), visualSeed,
 		npc.IsDynamic, nullableStr(npc.SpawnedRoomID), nullableStr(npc.AvatarURL), now, now)
 	if err != nil {
@@ -1458,26 +1466,39 @@ func (r *TiDBMessageRepository) UpdateNPCAnomalies(ctx context.Context, npcID st
 }
 
 func (r *TiDBMessageRepository) GetRelationship(ctx context.Context, worldID, npcID, targetCharacterID string) (*domain.NPCPlayerRelationship, error) {
-	if npcID == "" || targetCharacterID == "" {
+	return r.GetRelationshipByTarget(ctx, worldID, npcID, domain.RelTargetCharacter, targetCharacterID)
+}
+
+func (r *TiDBMessageRepository) GetRelationshipByTarget(ctx context.Context, worldID, npcID, targetType, targetID string) (*domain.NPCPlayerRelationship, error) {
+	if npcID == "" || targetID == "" {
 		return nil, nil
 	}
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
+	if targetType == "" {
+		targetType = domain.RelTargetCharacter
+	}
 	var (
-		rel      domain.NPCPlayerRelationship
-		tagsRaw  []byte
-		thRaw    []byte
+		rel     domain.NPCPlayerRelationship
+		tagsRaw []byte
+		thRaw   []byte
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, world_id, npc_id, target_character_id, COALESCE(acquaintance_status, 'stranger'),
-		       COALESCE(affinity, 0), impression_tags, recent_thoughts, COALESCE(last_interaction_star_timestamp, 0)
+		SELECT id, world_id, npc_id, COALESCE(target_type, 'character'), target_character_id,
+		       COALESCE(acquaintance_status, 'stranger'), COALESCE(affinity, 0), COALESCE(trust, 0),
+		       COALESCE(evaluation_summary, ''), COALESCE(short_term_agenda, ''), COALESCE(pending_hook, ''),
+		       COALESCE(pending_debt, 0), COALESCE(pending_debt_currency_id, ''),
+		       impression_tags, recent_thoughts, COALESCE(last_interaction_star_timestamp, 0)
 		FROM npc_player_relationships
-		WHERE world_id = ? AND npc_id = ? AND target_character_id = ?
+		WHERE world_id = ? AND npc_id = ? AND target_type = ? AND target_character_id = ?
 		LIMIT 1
-	`, worldID, npcID, targetCharacterID).Scan(
-		&rel.ID, &rel.WorldID, &rel.NPCID, &rel.TargetCharacterID,
-		&rel.AcquaintanceStatus, &rel.Affinity, &tagsRaw, &thRaw, &rel.LastInteractionStarTimestamp,
+	`, worldID, npcID, targetType, targetID).Scan(
+		&rel.ID, &rel.WorldID, &rel.NPCID, &rel.TargetType, &rel.TargetCharacterID,
+		&rel.AcquaintanceStatus, &rel.Affinity, &rel.Trust,
+		&rel.EvaluationSummary, &rel.ShortTermAgenda, &rel.PendingHook,
+		&rel.PendingDebt, &rel.PendingDebtCurrencyID,
+		&tagsRaw, &thRaw, &rel.LastInteractionStarTimestamp,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1492,7 +1513,76 @@ func (r *TiDBMessageRepository) GetRelationship(ctx context.Context, worldID, np
 		_ = json.Unmarshal(thRaw, &rel.RecentThoughts)
 	}
 	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	rel.Trust = domain.ClampTrust(rel.Trust)
 	return &rel, nil
+}
+
+func (r *TiDBMessageRepository) ListNPCToNPCRelationships(ctx context.Context, worldID string, npcIDs []string) ([]domain.NPCPlayerRelationship, error) {
+	if len(npcIDs) == 0 {
+		return nil, nil
+	}
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	placeholders := make([]string, 0, len(npcIDs))
+	args := make([]any, 0, 1+len(npcIDs)*2)
+	args = append(args, worldID)
+	for _, id := range npcIDs {
+		if id != "" {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil, nil
+	}
+	for _, id := range npcIDs {
+		if id != "" {
+			args = append(args, id)
+		}
+	}
+	inClause := strings.Join(placeholders, ", ")
+	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, world_id, npc_id, COALESCE(target_type, 'npc'), target_character_id,
+		       COALESCE(acquaintance_status, 'stranger'), COALESCE(affinity, 0), COALESCE(trust, 0),
+		       COALESCE(evaluation_summary, ''), COALESCE(short_term_agenda, ''), COALESCE(pending_hook, ''),
+		       COALESCE(pending_debt, 0), COALESCE(pending_debt_currency_id, ''),
+		       impression_tags, recent_thoughts, COALESCE(last_interaction_star_timestamp, 0)
+		FROM npc_player_relationships
+		WHERE world_id = ? AND target_type = 'npc' AND npc_id IN (%s) AND target_character_id IN (%s)
+		ORDER BY npc_id ASC, target_character_id ASC
+	`, inClause, inClause), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.NPCPlayerRelationship
+	for rows.Next() {
+		var (
+			rel     domain.NPCPlayerRelationship
+			tagsRaw []byte
+			thRaw   []byte
+		)
+		if err := rows.Scan(
+			&rel.ID, &rel.WorldID, &rel.NPCID, &rel.TargetType, &rel.TargetCharacterID,
+			&rel.AcquaintanceStatus, &rel.Affinity, &rel.Trust,
+			&rel.EvaluationSummary, &rel.ShortTermAgenda, &rel.PendingHook,
+			&rel.PendingDebt, &rel.PendingDebtCurrencyID,
+			&tagsRaw, &thRaw, &rel.LastInteractionStarTimestamp,
+		); err != nil {
+			return nil, err
+		}
+		if len(tagsRaw) > 0 {
+			_ = json.Unmarshal(tagsRaw, &rel.ImpressionTags)
+		}
+		if len(thRaw) > 0 {
+			_ = json.Unmarshal(thRaw, &rel.RecentThoughts)
+		}
+		rel.Affinity = domain.ClampAffinity(rel.Affinity)
+		rel.Trust = domain.ClampTrust(rel.Trust)
+		out = append(out, rel)
+	}
+	return out, rows.Err()
 }
 
 func (r *TiDBMessageRepository) UpsertRelationship(ctx context.Context, rel domain.NPCPlayerRelationship) error {
@@ -1502,6 +1592,9 @@ func (r *TiDBMessageRepository) UpsertRelationship(ctx context.Context, rel doma
 	if rel.WorldID == "" {
 		rel.WorldID = domain.DefaultWorldID
 	}
+	if rel.TargetType == "" {
+		rel.TargetType = domain.RelTargetCharacter
+	}
 	if rel.ID == "" {
 		rel.ID = domain.NewULID()
 	}
@@ -1509,6 +1602,7 @@ func (r *TiDBMessageRepository) UpsertRelationship(ctx context.Context, rel doma
 		rel.AcquaintanceStatus = domain.AcquaintanceStranger
 	}
 	rel.Affinity = domain.ClampAffinity(rel.Affinity)
+	rel.Trust = domain.ClampTrust(rel.Trust)
 	if len(rel.RecentThoughts) > domain.MaxRecentThoughts {
 		rel.RecentThoughts = rel.RecentThoughts[len(rel.RecentThoughts)-domain.MaxRecentThoughts:]
 	}
@@ -1518,17 +1612,25 @@ func (r *TiDBMessageRepository) UpsertRelationship(ctx context.Context, rel doma
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO npc_player_relationships (
-			id, world_id, npc_id, target_character_id, acquaintance_status, affinity,
+			id, world_id, npc_id, target_type, target_character_id, acquaintance_status, affinity, trust,
+			evaluation_summary, short_term_agenda, pending_hook, pending_debt, pending_debt_currency_id,
 			impression_tags, recent_thoughts, last_interaction_star_timestamp, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			acquaintance_status = VALUES(acquaintance_status),
 			affinity = VALUES(affinity),
+			trust = VALUES(trust),
+			evaluation_summary = VALUES(evaluation_summary),
+			short_term_agenda = VALUES(short_term_agenda),
+			pending_hook = VALUES(pending_hook),
+			pending_debt = VALUES(pending_debt),
+			pending_debt_currency_id = VALUES(pending_debt_currency_id),
 			impression_tags = VALUES(impression_tags),
 			recent_thoughts = VALUES(recent_thoughts),
 			last_interaction_star_timestamp = VALUES(last_interaction_star_timestamp),
 			updated_at = VALUES(updated_at)
-	`, rel.ID, rel.WorldID, rel.NPCID, rel.TargetCharacterID, rel.AcquaintanceStatus, rel.Affinity,
+	`, rel.ID, rel.WorldID, rel.NPCID, rel.TargetType, rel.TargetCharacterID, rel.AcquaintanceStatus, rel.Affinity, rel.Trust,
+		nullableStr(rel.EvaluationSummary), nullableStr(rel.ShortTermAgenda), nullableStr(rel.PendingHook), rel.PendingDebt, nullableStr(rel.PendingDebtCurrencyID),
 		nullableBytes(tagsBytes), nullableBytes(thBytes), rel.LastInteractionStarTimestamp, now, now)
 	return err
 }
@@ -1542,13 +1644,32 @@ func (r *TiDBMessageRepository) UpdateRelationshipDelta(
 	acquaintanceStatus string,
 	starTs int64,
 ) (*domain.NPCPlayerRelationship, error) {
-	if npcID == "" || targetCharacterID == "" {
+	return r.ApplyRelationshipEvaluation(ctx, RelationshipEvaluationUpdate{
+		WorldID:            worldID,
+		NPCID:              npcID,
+		TargetType:         domain.RelTargetCharacter,
+		TargetID:           targetCharacterID,
+		AffinityDelta:      affinityDelta,
+		ImpressionTags:     impressionTags,
+		Thought:            thought,
+		AcquaintanceStatus: acquaintanceStatus,
+		StarTimestamp:      starTs,
+	})
+}
+
+func (r *TiDBMessageRepository) ApplyRelationshipEvaluation(ctx context.Context, req RelationshipEvaluationUpdate) (*domain.NPCPlayerRelationship, error) {
+	if req.NPCID == "" || req.TargetID == "" {
 		return nil, nil
 	}
+	worldID := req.WorldID
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
 	}
-	existing, err := r.GetRelationship(ctx, worldID, npcID, targetCharacterID)
+	targetType := req.TargetType
+	if targetType == "" {
+		targetType = domain.RelTargetCharacter
+	}
+	existing, err := r.GetRelationshipByTarget(ctx, worldID, req.NPCID, targetType, req.TargetID)
 	if err != nil {
 		return nil, err
 	}
@@ -1556,21 +1677,45 @@ func (r *TiDBMessageRepository) UpdateRelationshipDelta(
 		existing = &domain.NPCPlayerRelationship{
 			ID:                 domain.NewULID(),
 			WorldID:            worldID,
-			NPCID:              npcID,
-			TargetCharacterID:  targetCharacterID,
+			NPCID:              req.NPCID,
+			TargetType:         targetType,
+			TargetCharacterID:  req.TargetID,
 			AcquaintanceStatus: domain.AcquaintanceStranger,
 		}
 	}
-	existing.Affinity = domain.ClampAffinity(existing.Affinity + domain.ClampAffinityDelta(affinityDelta))
-	if acquaintanceStatus != "" {
-		existing.AcquaintanceStatus = acquaintanceStatus
+	existing.TargetType = targetType
+	existing.Affinity = domain.ClampAffinity(existing.Affinity + domain.ClampAffinityDelta(req.AffinityDelta))
+	existing.Trust = domain.ClampTrust(existing.Trust + domain.ClampTrustDelta(req.TrustDelta))
+	if req.AcquaintanceStatus != "" {
+		existing.AcquaintanceStatus = req.AcquaintanceStatus
 	} else {
 		existing.AcquaintanceStatus = domain.DeriveAcquaintanceStatus(existing.AcquaintanceStatus, existing.Affinity)
 	}
-	existing.ImpressionTags = mergeUniqueTags(existing.ImpressionTags, impressionTags, 8)
-	existing.RecentThoughts = domain.AppendRecentThought(existing.RecentThoughts, thought)
-	if starTs > 0 {
-		existing.LastInteractionStarTimestamp = starTs
+	if strings.TrimSpace(req.EvaluationSummary) != "" {
+		existing.EvaluationSummary = strings.TrimSpace(req.EvaluationSummary)
+	}
+	if req.ShortTermAgenda != nil {
+		existing.ShortTermAgenda = strings.TrimSpace(*req.ShortTermAgenda)
+	}
+	if req.PendingHook != nil {
+		existing.PendingHook = strings.TrimSpace(*req.PendingHook)
+	}
+	if req.ClearPendingDebt {
+		existing.PendingDebt = 0
+		existing.PendingDebtCurrencyID = ""
+	} else if req.PendingDebtDelta != 0 {
+		existing.PendingDebt += req.PendingDebtDelta
+		if existing.PendingDebt <= 0 {
+			existing.PendingDebt = 0
+			existing.PendingDebtCurrencyID = ""
+		} else if strings.TrimSpace(req.PendingDebtCurrencyID) != "" {
+			existing.PendingDebtCurrencyID = strings.TrimSpace(req.PendingDebtCurrencyID)
+		}
+	}
+	existing.ImpressionTags = mergeUniqueTags(existing.ImpressionTags, req.ImpressionTags, 8)
+	existing.RecentThoughts = domain.AppendRecentThought(existing.RecentThoughts, req.Thought)
+	if req.StarTimestamp > 0 {
+		existing.LastInteractionStarTimestamp = req.StarTimestamp
 	}
 	if err := r.UpsertRelationship(ctx, *existing); err != nil {
 		return nil, err
