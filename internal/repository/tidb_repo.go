@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -1443,12 +1444,13 @@ func (r *TiDBMessageRepository) UpsertRoomNPC(ctx context.Context, roomID string
 }
 
 func (r *TiDBMessageRepository) SaveRoomNPCStates(ctx context.Context, roomID string, npcs []domain.NPC) error {
+	var errs []error
 	for _, npc := range npcs {
 		if err := r.UpsertRoomNPC(ctx, roomID, npc); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("npc %s: %w", npc.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *TiDBMessageRepository) UpdateNPCAnomalies(ctx context.Context, npcID string, anomalies []domain.NPCAnomaly) error {

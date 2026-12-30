@@ -874,7 +874,14 @@ func (d *SceneDirector) ResolveDueCompanionErrands(
 			factNotes = append(factNotes, fmt.Sprintf("%s has returned from %s and reunited here with you. %s", npc.DisplayCanonicalName(), errandLocName, decision.FactNote))
 		}
 		if d.roomNPCRepo != nil {
-			_ = d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, *npc)
+			if err := d.roomNPCRepo.UpsertRoomNPC(ctx, rc.RoomID, *npc); err != nil && d.logger != nil {
+				d.logger.Error("director.upsert_room_npc_failed",
+					"context", "errand_reunion",
+					"room_id", rc.RoomID,
+					"npc_id", npc.ID,
+					"error", err.Error(),
+				)
+			}
 		}
 		changed = true
 	}
