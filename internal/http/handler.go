@@ -31,11 +31,16 @@ type Handler struct {
 	broker        repository.PubSubBroker
 	logger        *slog.Logger
 	internalToken string
+	authVerifier  *AppSessionVerifier
 	upgrader      websocket.Upgrader
 }
 
 func (h *Handler) SetInternalToken(token string) {
 	h.internalToken = strings.TrimSpace(token)
+}
+
+func (h *Handler) SetAuthVerifier(v *AppSessionVerifier) {
+	h.authVerifier = v
 }
 
 func NewHandler(
@@ -53,7 +58,11 @@ func NewHandler(
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 			CheckOrigin: func(r *http.Request) bool {
-				return true
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				return IsAllowedOrigin(origin)
 			},
 		},
 	}
@@ -112,16 +121,11 @@ func otelHTTPMiddleware(next http.Handler) http.Handler {
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
-	allowed := map[string]bool{
-		"https://app-uat.azurlane.uk": true,
-		"https://app.azurlane.uk":     true,
-		"https://azurlane.uk":         true,
-		"http://localhost:5173":       true,
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if allowed[origin] {
+		if IsAllowedOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
@@ -432,6 +436,29 @@ func (h *Handler) handleGetLocationState(w http.ResponseWriter, r *http.Request)
 
 func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("roomId")
+
+	var authClaims *AppTokenClaims
+	if h.authVerifier != nil && h.authVerifier.Configured() {
+		claims, authErr := h.authVerifier.AuthenticateRequest(r)
+		if authErr != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"message": "Authentication required.",
+				"code":    "UNAUTHENTICATED",
+			})
+			return
+		}
+		authClaims = claims
+
+		initialCharID := strings.TrimSpace(r.URL.Query().Get("character_id"))
+		if initialCharID != "" && !h.director.VerifyCharacterOwner(r.Context(), initialCharID, authClaims.Sub) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"message": "Character ownership mismatch.",
+				"code":    "CHARACTER_FORBIDDEN",
+			})
+			return
+		}
+	}
+
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		if h.logger != nil {
@@ -678,6 +705,15 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 		// Dispatch asynchronously so the WebSocket read loop stays non-blocking
 		go func(evt domain.WSEvent) {
+			if authClaims != nil {
+				if evt.CharacterID != "" && !h.director.VerifyCharacterOwner(ctx, evt.CharacterID, authClaims.Sub) {
+					if h.logger != nil {
+						h.logger.Warn("ws.character_ownership_rejected", "room_id", roomID, "character_id", evt.CharacterID, "sub", authClaims.Sub)
+					}
+					return
+				}
+				evt.SenderID = authClaims.Sub
+			}
 			switch evt.Type {
 			case "session.locale":
 				nextLoc := setConnLocale(evt.Locale)
@@ -1026,6 +1062,18 @@ func (h *Handler) handleEstimateTravel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
 		return
 	}
+	var authClaims *AppTokenClaims
+	if h.authVerifier != nil && h.authVerifier.Configured() {
+		claims, authErr := h.authVerifier.AuthenticateRequest(r)
+		if authErr != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"message": "Authentication required.",
+				"code":    "UNAUTHENTICATED",
+			})
+			return
+		}
+		authClaims = claims
+	}
 	worldID := strings.TrimSpace(r.PathValue("worldId"))
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
@@ -1033,6 +1081,13 @@ func (h *Handler) handleEstimateTravel(w http.ResponseWriter, r *http.Request) {
 	var req director.TravelEstimateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	if authClaims != nil && strings.TrimSpace(req.CharacterID) != "" && !h.director.VerifyCharacterOwner(r.Context(), req.CharacterID, authClaims.Sub) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"message": "Character ownership mismatch.",
+			"code":    "CHARACTER_FORBIDDEN",
+		})
 		return
 	}
 	if strings.TrimSpace(req.Locale) == "" {

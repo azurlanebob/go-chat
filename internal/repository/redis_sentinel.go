@@ -60,6 +60,18 @@ func (s *RedisSentinelStore) Close() error {
 	return s.client.Close()
 }
 
+// IsTokenRevoked checks the shared unprefixed Redis DB 1 key `auth:revoked:{jti}` written by laravel-api on logout.
+func (s *RedisSentinelStore) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
+	if s == nil || s.client == nil || jti == "" {
+		return false, nil
+	}
+	n, err := s.client.Exists(ctx, "auth:revoked:"+jti).Result()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 const defaultVRAMLockKey = "lock:gpu:win11"
 
 var releaseVRAMLockScript = redis.NewScript(`
@@ -428,6 +440,7 @@ type MemoryCacheAndBroker struct {
 	termCache   map[string]string
 	worldPacks  map[string]domain.WorldPack
 	subs        map[string]map[chan domain.WSEvent]struct{}
+	revokedJTIs map[string]time.Time
 }
 
 func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
@@ -439,7 +452,36 @@ func NewMemoryCacheAndBroker() *MemoryCacheAndBroker {
 		termCache:   make(map[string]string),
 		worldPacks:  make(map[string]domain.WorldPack),
 		subs:        make(map[string]map[chan domain.WSEvent]struct{}),
+		revokedJTIs: make(map[string]time.Time),
 	}
+}
+
+func (m *MemoryCacheAndBroker) RevokeToken(_ context.Context, jti string, ttl time.Duration) {
+	if jti == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.revokedJTIs == nil {
+		m.revokedJTIs = make(map[string]time.Time)
+	}
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	m.revokedJTIs[jti] = time.Now().Add(ttl)
+}
+
+func (m *MemoryCacheAndBroker) IsTokenRevoked(_ context.Context, jti string) (bool, error) {
+	if jti == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	exp, ok := m.revokedJTIs[jti]
+	if !ok {
+		return false, nil
+	}
+	return time.Now().Before(exp), nil
 }
 
 func (m *MemoryCacheAndBroker) AcquireVRAMLock(ctx context.Context, _ string, _ time.Duration) (func(context.Context) error, error) {

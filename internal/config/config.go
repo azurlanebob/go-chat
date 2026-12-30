@@ -63,6 +63,9 @@ type Config struct {
 	OtelEndpoint        string
 	ServiceName         string
 	InternalAPIToken    string
+	AuthJWTSecret       string
+	AuthCookieName      string
+	AuthMaxLifetimeDays int
 }
 
 func Load() Config {
@@ -237,6 +240,16 @@ func Load() Config {
 		OtelEndpoint:        strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
 		ServiceName:         getEnv("NEW_RELIC_APP_NAME", "azurlanebob-go-chat"),
 		InternalAPIToken:    strings.TrimSpace(os.Getenv("INTERNAL_API_TOKEN")),
+		AuthJWTSecret:       strings.TrimSpace(os.Getenv("APP_AUTH_JWT_SECRET")),
+		AuthCookieName:      getEnv("APP_AUTH_COOKIE_NAME", "tw_session"),
+		AuthMaxLifetimeDays: func() int {
+			if v := strings.TrimSpace(os.Getenv("APP_AUTH_MAX_LIFETIME_DAYS")); v != "" {
+				if parsed, err := strconv.Atoi(v); err == nil && parsed >= 1 && parsed <= 365 {
+					return parsed
+				}
+			}
+			return 30
+		}(),
 	}
 }
 
