@@ -25,6 +25,7 @@ const (
 	ErrandSettlementShortfallSecretHook = "shortfall_front_secret_hook"
 	ErrandSettlementShortfallRefuse     = "shortfall_refuse_return"
 	ErrandSettlementSurplusHonest       = "surplus_honest_return"
+	ErrandSettlementSurplusGiftTreat    = "surplus_gift_treat"
 	ErrandSettlementSurplusEmbezzle     = "surplus_embezzle"
 	ErrandSettlementExactMatch          = "exact_match"
 	ErrandSettlementShopRuined          = "shop_ruined_refund"
@@ -74,6 +75,7 @@ type ErrandSettlementDecision struct {
 	NPCAdvanceFromWallet     int64
 	PendingDebtDelta         int64
 	EmbezzledSurplus         int64
+	GiftTreatSpent           int64
 	AskDebtAloud             bool
 	SecretFavorHook          string
 	InternalThought          string
@@ -129,8 +131,8 @@ func ComputeErrandFinancialSettlement(
 
 	if repairCost > entrustedAmount {
 		shortfall := repairCost - entrustedAmount
-		// Case 4: Refusal (insufficient NPC wallet OR cold selfish low-affinity)
-		if npcWalletBalance < shortfall || (eff.Altruism < 35 && affinity < 20) {
+		// Case 4: Refusal (insufficient NPC wallet OR low effective altruism < 35 OR high effective suspicion >= 75)
+		if npcWalletBalance < shortfall || eff.Altruism < 35 || eff.Suspicion >= 75 {
 			return ErrandSettlementDecision{
 				Outcome:        ErrandSettlementShortfallRefuse,
 				PerformRepair:  false,
@@ -138,8 +140,8 @@ func ComputeErrandFinancialSettlement(
 				FactNote:       "Layer 1 Errand Settlement (Case 4 Refuse): Entrusted coin did not cover shop quote and NPC declined/could not front the shortfall; un-repaired item and original coin returned.",
 			}
 		}
-		// Case 1: Generous high-altruism close friend pays shortfall without tracking debt
-		if eff.Altruism >= 75 && affinity >= 40 {
+		// Case 1: Generous high-altruism & direct friend pays shortfall without tracking debt
+		if eff.Altruism >= 75 && eff.Directness >= 60 {
 			return ErrandSettlementDecision{
 				Outcome:              ErrandSettlementShortfallWaiveGift,
 				PerformRepair:        true,
@@ -149,8 +151,8 @@ func ComputeErrandFinancialSettlement(
 				FactNote:             fmt.Sprintf("Layer 1 Errand Settlement (Case 1 Generous Cover): Repaired item delivered; NPC gladly covered the %d shortfall out of pocket with zero debt expected.", shortfall),
 			}
 		}
-		// Case 2: High/normal directness advances shortfall, logs pending_debt, asks aloud directly
-		if eff.Directness >= 40 {
+		// Case 2: Mid altruism + direct + proactive advances shortfall, logs pending_debt, asks aloud directly
+		if eff.Altruism >= 35 && eff.Altruism < 75 && eff.Directness >= 60 && eff.Proactivity >= 50 {
 			return ErrandSettlementDecision{
 				Outcome:              ErrandSettlementShortfallFrontDebt,
 				PerformRepair:        true,
@@ -161,16 +163,25 @@ func ComputeErrandFinancialSettlement(
 				FactNote:             fmt.Sprintf("Layer 1 Errand Settlement (Case 2 Direct Advance): Repaired item delivered; NPC fronted %d extra coin from own pocket and MUST bring up the exact unpaid shortfall candidly.", shortfall),
 			}
 		}
-		// Case 3: Low directness covers shortfall politely aloud while storing a secret favor hook
+		// Case 3: Mid-high altruism + low directness covers shortfall politely aloud while storing a secret favor hook
+		if eff.Altruism >= 50 && eff.Directness < 40 {
+			return ErrandSettlementDecision{
+				Outcome:              ErrandSettlementShortfallSecretHook,
+				PerformRepair:        true,
+				ShopPaymentFromNPC:   repairCost,
+				NPCAdvanceFromWallet: shortfall,
+				PendingDebtDelta:     shortfall,
+				SecretFavorHook:      fmt.Sprintf("Quietly expects a future favor after advancing %d coin on the repair errand.", shortfall),
+				InternalThought:      fmt.Sprintf("Smiles politely and brushes it off, mentally noting this traveler owes %d coin and a future favor.", shortfall),
+				FactNote:             fmt.Sprintf("Layer 1 Errand Settlement (Case 3 Polished Advance): Repaired item delivered; NPC covered %d shortfall and waves it off gracefully in dialogue while silently logging a future favor hook.", shortfall),
+			}
+		}
+		// Remaining shortfall combinations fall back safely to Case 4 refusal
 		return ErrandSettlementDecision{
-			Outcome:              ErrandSettlementShortfallSecretHook,
-			PerformRepair:        true,
-			ShopPaymentFromNPC:   repairCost,
-			NPCAdvanceFromWallet: shortfall,
-			PendingDebtDelta:     shortfall,
-			SecretFavorHook:      fmt.Sprintf("Quietly expects a future favor after advancing %d coin on the repair errand.", shortfall),
-			InternalThought:      fmt.Sprintf("Smiles politely and brushes it off, mentally noting this traveler owes %d coin and a future favor.", shortfall),
-			FactNote:             fmt.Sprintf("Layer 1 Errand Settlement (Case 3 Polished Advance): Repaired item delivered; NPC covered %d shortfall and waves it off gracefully in dialogue while silently logging a future favor hook.", shortfall),
+			Outcome:        ErrandSettlementShortfallRefuse,
+			PerformRepair:  false,
+			RefundToPlayer: entrustedAmount,
+			FactNote:       "Layer 1 Errand Settlement (Case 4 Refuse): Entrusted coin did not cover shop quote and NPC chose not to front the shortfall; un-repaired item and original coin returned.",
 		}
 	}
 
@@ -186,7 +197,17 @@ func ComputeErrandFinancialSettlement(
 				FactNote:           fmt.Sprintf("Layer 1 Errand Settlement (Case 5 Honest Return): Repaired item and full remaining change (%d) returned honestly.", surplus),
 			}
 		}
-		// Case 6: Embezzlement into NPC wallet
+		// Case 6': Low integrity + high altruism (>= 50) -> spends leftover change on a small gift/treat for the player
+		if eff.Altruism >= 50 {
+			return ErrandSettlementDecision{
+				Outcome:            ErrandSettlementSurplusGiftTreat,
+				PerformRepair:      true,
+				ShopPaymentFromNPC: repairCost,
+				GiftTreatSpent:     surplus,
+				FactNote:           fmt.Sprintf("Layer 1 Errand Settlement (Case 6' Generous Treat): Repaired item delivered; NPC impulsively spent the %d leftover change to buy a small treat/drink/trinket for the traveler.", surplus),
+			}
+		}
+		// Case 6: Low integrity + low altruism (< 50) -> embezzlement into NPC wallet
 		if eff.Directness < 40 {
 			return ErrandSettlementDecision{
 				Outcome:                  ErrandSettlementSurplusEmbezzle,
@@ -228,6 +249,30 @@ func ProjectErrandScheduleAt(
 	if len(payload) == 0 {
 		return ErrandProjection{}, false
 	}
+	timeoutResolved, _ := payload["timeout_resolved"].(bool)
+	if timeoutResolved {
+		ownerCharID := strings.TrimSpace(errandStr(payload, "owner_character_id"))
+		timeoutCardLoc := strings.TrimSpace(errandStr(payload, "timeout_card_location"))
+		actualLoc := strings.TrimSpace(errandStr(payload, "location"))
+		isOwner := viewerCharID != "" && viewerCharID == ownerCharID
+		if isOwner && timeoutCardLoc != "" &&
+			matchLocIDOrName(currentLocID, currentLocName, "", timeoutCardLoc) &&
+			(actualLoc == "" || !matchLocIDOrName(currentLocID, currentLocName, "", actualLoc)) {
+			return ErrandProjection{
+				Phase:                  domain.ErrandStatusTimedOut,
+				OwnerCharacterID:       ownerCharID,
+				ShowErrandCardForOwner: true,
+				ErrandView: &domain.NPCErrandView{
+					Status:                      domain.ErrandStatusTimedOut,
+					ErrandLocation:              strings.TrimSpace(errandStr(payload, "errand_location")),
+					ErrandLocationTranslations:  errandTranslations(payload, "errand_location_translations"),
+					ReunionLocation:             strings.TrimSpace(errandStr(payload, "reunion_location")),
+					ReunionLocationTranslations: errandTranslations(payload, "reunion_location_translations"),
+				},
+			}, true
+		}
+		return ErrandProjection{Phase: domain.ErrandStatusTimedOut}, false
+	}
 	pres, _ := payload["presence_status"].(string)
 	if !strings.EqualFold(strings.TrimSpace(pres), ErrandPresenceStatus) {
 		return ErrandProjection{}, false
@@ -235,10 +280,6 @@ func ProjectErrandScheduleAt(
 	settled, _ := payload["settled"].(bool)
 	if settled {
 		return ErrandProjection{Phase: "settled"}, false
-	}
-	timeoutResolved, _ := payload["timeout_resolved"].(bool)
-	if timeoutResolved {
-		return ErrandProjection{Phase: domain.ErrandStatusTimedOut}, false
 	}
 
 	ownerCharID := strings.TrimSpace(errandStr(payload, "owner_character_id"))
@@ -696,6 +737,23 @@ func (d *SceneDirector) ResolveDueCompanionErrands(
 					AuthorizationSource: repository.AuthSourceNPCIntent,
 				})
 			}
+			// Case 6': Spend leftover change on a small treat/gift at the errand/reunion venue
+			if proj.NeedsReunionResolve && decision.GiftTreatSpent > 0 {
+				treatDestID := fallbackStr(errandLocID, rc.Scene.LocationID)
+				if treatDestID != "" {
+					_, _ = d.economyRepo.TransferCurrencyACID(ctx, repository.CurrencyTransferRequest{
+						WorldID:             worldID,
+						FromOwnerType:       domain.OwnerTypeNPC,
+						FromOwnerID:         npc.ID,
+						ToOwnerType:         domain.OwnerTypeLocation,
+						ToOwnerID:           treatDestID,
+						CurrencyID:          currencyID,
+						AmountBaseUnits:     decision.GiftTreatSpent,
+						StarTimestamp:       starTs,
+						AuthorizationSource: repository.AuthSourceNPCIntent,
+					})
+				}
+			}
 			// Refund leftover/returned coin on timely reunion (kept by NPC on timeout until player finds them)
 			if proj.NeedsReunionResolve && decision.RefundToPlayer > 0 {
 				_, _ = d.economyRepo.TransferCurrencyACID(ctx, repository.CurrencyTransferRequest{
@@ -761,6 +819,7 @@ func (d *SceneDirector) ResolveDueCompanionErrands(
 		if proj.NeedsTimeoutResolve {
 			newPayload["presence_status"] = fallbackStr(npc.Mobility, domain.NPCMobilityAnchored)
 			newPayload["location"] = fallbackStr(npc.HomeLocation, errandLocName)
+			newPayload["timeout_card_location"] = rc.Scene.Location
 			_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
 				WorldID:                worldID,
 				EntityType:             domain.EntityTypeNPC,
@@ -775,8 +834,19 @@ func (d *SceneDirector) ResolveDueCompanionErrands(
 			npc.Mobility = domain.NPCMobilityAnchored
 			npc.IsActive = false
 			npc.IsEngaged = false
-			npc.Errand = nil
-			npc.SceneTier = ""
+			if proj.ErrandView != nil {
+				ev := *proj.ErrandView
+				ev.Status = domain.ErrandStatusTimedOut
+				npc.Errand = &ev
+				npc.SceneTier = domain.NPCSceneTierErrand
+			} else {
+				npc.Errand = &domain.NPCErrandView{
+					Status:          domain.ErrandStatusTimedOut,
+					ErrandLocation:  errandLocName,
+					ReunionLocation: reunionLocName,
+				}
+				npc.SceneTier = domain.NPCSceneTierErrand
+			}
 			factNotes = append(factNotes, fmt.Sprintf("Errand Timeout Notice: %s waited past the 3-hour window at %s and returned to %s while still safeguarding the entrusted item/coins.", npc.DisplayCanonicalName(), reunionLocName, fallbackStr(npc.HomeLocation, errandLocName)))
 		} else {
 			newPayload["presence_status"] = domain.NPCMobilityCompanion
@@ -902,9 +972,11 @@ func maxInt64Val(a, b int64) int64 {
 }
 
 var (
-	reErrandCoinHint     = regexp.MustCompile(`(?i)(\d+)\s*(?:枚|個|塊)?\s*(?:銅幣|銀幣|金幣|copper|silver|gold|coins?)`)
-	reErrandDestPattern  = regexp.MustCompile(`(?:去|前往|跑一趟|送到)\s*([\p{Han}A-Za-z0-9・]{2,14}(?:鋪|店|坊|行|攤|堂|館|市場|市集|碼頭|神殿))`)
-	reErrandDestEnglish  = regexp.MustCompile(`(?i)\b(?:to|at)\s+(?:the\s+)?([a-z][a-z\s]{1,24}(?:smithy|forge|blacksmith|market|shop|tavern|inn|guild|temple))\b`)
+	reErrandCoinHint        = regexp.MustCompile(`(?i)(\d+)\s*(?:枚|個|塊)?\s*(銅幣|銀幣|金幣|copper|silver|gold|coins?)`)
+	reErrandDestPattern     = regexp.MustCompile(`(?:去|前往|跑一趟|送到)\s*([\p{Han}A-Za-z0-9・]{2,14}(?:鋪|店|坊|行|攤|堂|館|市場|市集|碼頭|神殿))`)
+	reErrandDestEnglish     = regexp.MustCompile(`(?i)\b(?:to|at)\s+(?:the\s+)?([a-z][a-z\s]{1,24}(?:smithy|forge|blacksmith|market|shop|tavern|inn|guild|temple))\b`)
+	reErrandReunionPattern  = regexp.MustCompile(`(?:在|於|到|去)\s*([\p{Han}A-Za-z0-9・]{2,14}(?:酒館|旅店|旅館|客棧|廣場|碼頭|市場|市集|神殿|鋪|店|堂|館))\s*(?:等你|會合|匯合|碰面|見面)`)
+	reErrandReunionEnglish  = regexp.MustCompile(`(?i)\bmeet\s+(?:me\s+)?(?:back\s+)?(?:at|in)\s+(?:the\s+)?([a-z][a-z\s]{1,24}(?:tavern|inn|square|dock|harbor|market|smithy|temple))\b`)
 )
 
 // MaybeDispatchCompanionErrandFromMessage detects an explicit player instruction sending an addressed
@@ -967,12 +1039,21 @@ func (d *SceneDirector) MaybeDispatchCompanionErrandFromMessage(
 	}
 
 	var entrustedAmount int64
-	if m := reErrandCoinHint.FindStringSubmatch(combined); len(m) > 1 {
+	if m := reErrandCoinHint.FindStringSubmatch(combined); len(m) > 2 {
 		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
-			entrustedAmount = n
+			unit := strings.ToLower(strings.TrimSpace(m[2]))
+			switch unit {
+			case "銀幣", "silver":
+				entrustedAmount = n * 100
+			case "金幣", "gold":
+				entrustedAmount = n * 10000
+			default:
+				entrustedAmount = n
+			}
 		}
 	}
-	var itemID, itemName string
+	var itemID, itemName, itemTemplateCode string
+	var itemCondition int
 	worldID := fallbackStr(rc.WorldID, pack.ID)
 	if worldID == "" {
 		worldID = domain.DefaultWorldID
@@ -987,6 +1068,8 @@ func (d *SceneDirector) MaybeDispatchCompanionErrandFromMessage(
 			if (cn != "" && strings.Contains(lower, cn)) || (on != "" && strings.Contains(lower, on)) {
 				itemID = it.ID
 				itemName = fallbackStr(it.CanonicalName, it.TemplateCode)
+				itemTemplateCode = it.TemplateCode
+				itemCondition = it.ConditionScore
 				break
 			}
 		}
@@ -995,14 +1078,31 @@ func (d *SceneDirector) MaybeDispatchCompanionErrandFromMessage(
 		return "", false
 	}
 
-	repairCost := entrustedAmount
-	if itemID != "" && repairCost == 0 {
-		repairCost = 15
+	reunionName := rc.Scene.Location
+	if m := reErrandReunionPattern.FindStringSubmatch(combined); len(m) > 1 {
+		if cand := strings.TrimSpace(m[1]); cand != "" && !LocationsMatch(cand, destName) {
+			reunionName = cand
+		}
+	} else if m := reErrandReunionEnglish.FindStringSubmatch(combined); len(m) > 1 {
+		if cand := strings.TrimSpace(m[1]); cand != "" && !LocationsMatch(cand, destName) {
+			reunionName = cand
+		}
+	}
+
+	var repairCost int64
+	if itemID != "" {
+		var baseVal int64
+		if itemTemplateCode != "" {
+			if tpl, tErr := d.economyRepo.GetItemTemplateByCode(ctx, worldID, itemTemplateCode); tErr == nil && tpl != nil && tpl.BaseValue > 0 {
+				baseVal = tpl.BaseValue
+			}
+		}
+		repairCost = pack.EstimateRepairCostCopper(baseVal, itemCondition)
 	}
 
 	res, err := d.DispatchCompanionErrand(ctx, rc, speaker, candidate.ID, ErrandDispatchRequest{
 		ErrandLocationName:  destName,
-		ReunionLocationName: rc.Scene.Location,
+		ReunionLocationName: reunionName,
 		ItemID:              itemID,
 		Quantity:            1,
 		EntrustedAmount:     entrustedAmount,

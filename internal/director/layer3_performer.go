@@ -658,10 +658,8 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			presentByID[n.ID] = n
 		}
 	}
-	if d.relRepo != nil && len(presentNPCIDs) >= 2 {
-		if list, err := d.relRepo.ListNPCToNPCRelationships(ctx, pack.ID, presentNPCIDs); err == nil {
-			npcToNPCRels = list
-		}
+	if len(presentNPCIDs) >= 2 {
+		npcToNPCRels = d.listNPCToNPCRelationshipsAt(ctx, pack.ID, presentNPCIDs, rc.Scene.StarTimestamp)
 	}
 
 	var sb strings.Builder

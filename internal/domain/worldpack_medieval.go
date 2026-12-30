@@ -113,6 +113,12 @@ func DefaultMedievalWorldPack() WorldPack {
 				sc := DefaultMedievalSpatialConfig()
 				return &sc
 			}(),
+			RepairPricing: &RepairPricingPolicy{
+				MinFeeCopper:         5,
+				BaseValueMultiplier:  0.5,
+				DefaultItemBaseValue: 60,
+				TargetConditionScore: 100,
+			},
 			InitialResidents: []WorldDefaultNPC{
 				{
 					ID:                   "npc-innkeeper",

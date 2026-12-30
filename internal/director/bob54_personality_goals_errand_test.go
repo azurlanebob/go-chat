@@ -255,29 +255,48 @@ func TestBOB54_Errand6CaseFinancialSettlement(t *testing.T) {
 	}
 
 	// Case 2: Direct acquaintance covers shortfall & logs debt + asks aloud
-	effDirect := domain.EffectivePersonality{Altruism: 55, Directness: 70, Integrity: 80}
+	effDirect := domain.EffectivePersonality{Altruism: 55, Directness: 70, Proactivity: 65, Integrity: 80}
 	d2 := ComputeErrandFinancialSettlement(effDirect, 20, 20, 35, 50, false)
 	if d2.Outcome != ErrandSettlementShortfallFrontDebt || d2.PendingDebtDelta != 15 || !d2.AskDebtAloud {
 		t.Fatalf("Case 2 mismatch: %+v", d2)
 	}
 
 	// Case 3: Masked low-directness NPC covers shortfall & logs silent favor hook
-	effMasked := domain.EffectivePersonality{Altruism: 50, Directness: 25, Integrity: 60}
+	effMasked := domain.EffectivePersonality{Altruism: 55, Directness: 25, Integrity: 60}
 	d3 := ComputeErrandFinancialSettlement(effMasked, 15, 20, 35, 50, false)
 	if d3.Outcome != ErrandSettlementShortfallSecretHook || d3.PendingDebtDelta != 15 || d3.SecretFavorHook == "" || d3.AskDebtAloud {
 		t.Fatalf("Case 3 mismatch: %+v", d3)
 	}
 
-	// Case 4: Insufficient wallet (or selfish cold stranger) refuses & returns original item + coin
+	// Case 4: Insufficient wallet, high suspicion, low proactivity, or low altruism+low directness refuses
 	d4 := ComputeErrandFinancialSettlement(effDirect, 10, 20, 35, 5, false)
 	if d4.Outcome != ErrandSettlementShortfallRefuse || d4.PerformRepair || d4.RefundToPlayer != 20 {
-		t.Fatalf("Case 4 mismatch: %+v", d4)
+		t.Fatalf("Case 4 wallet mismatch: %+v", d4)
+	}
+	d4Susp := ComputeErrandFinancialSettlement(domain.EffectivePersonality{Altruism: 80, Directness: 70, Suspicion: 80}, 50, 20, 35, 100, false)
+	if d4Susp.Outcome != ErrandSettlementShortfallRefuse || d4Susp.PerformRepair {
+		t.Fatalf("Case 4 high-suspicion mismatch: %+v", d4Susp)
+	}
+	d4LowProact := ComputeErrandFinancialSettlement(domain.EffectivePersonality{Altruism: 55, Directness: 70, Proactivity: 30}, 10, 20, 35, 100, false)
+	if d4LowProact.Outcome != ErrandSettlementShortfallRefuse || d4LowProact.PerformRepair {
+		t.Fatalf("Case 4 low-proactivity fallback mismatch: %+v", d4LowProact)
+	}
+	d4ColdMasked := ComputeErrandFinancialSettlement(domain.EffectivePersonality{Altruism: 40, Directness: 25}, 0, 20, 35, 100, false)
+	if d4ColdMasked.Outcome != ErrandSettlementShortfallRefuse || d4ColdMasked.PerformRepair {
+		t.Fatalf("Case 4 low-altruism masked fallback mismatch: %+v", d4ColdMasked)
 	}
 
 	// Case 5: Honest surplus return (effective_integrity >= 45)
 	d5 := ComputeErrandFinancialSettlement(effDirect, 0, 50, 30, 100, false)
 	if d5.Outcome != ErrandSettlementSurplusHonest || d5.RefundToPlayer != 20 || d5.EmbezzledSurplus != 0 {
 		t.Fatalf("Case 5 mismatch: %+v", d5)
+	}
+
+	// Case 6': Low integrity + high altruism (>= 50) spends leftover change on a small treat/gift
+	effGenerousRogue := domain.EffectivePersonality{Altruism: 60, Directness: 65, Integrity: 25}
+	d6Prime := ComputeErrandFinancialSettlement(effGenerousRogue, 10, 50, 30, 0, false)
+	if d6Prime.Outcome != ErrandSettlementSurplusGiftTreat || d6Prime.GiftTreatSpent != 20 || d6Prime.RefundToPlayer != 0 || d6Prime.EmbezzledSurplus != 0 {
+		t.Fatalf("Case 6' mismatch: %+v", d6Prime)
 	}
 
 	// Case 6a: Low-integrity, low-directness covert embezzlement (falsified invoice)
@@ -495,5 +514,113 @@ func TestBOB54_CompanionErrand3DTrajectoryPhasesAndTimeout(t *testing.T) {
 	heldByNPC, _ := repo.GetInventoryItemByID(ctx, wp.ID, charOtherSword)
 	if heldByNPC == nil || heldByNPC.OwnerType != domain.OwnerTypeNPC || heldByNPC.OwnerID != "npc-innkeeper" || heldByNPC.ItemStatus != "maintained" {
 		t.Fatalf("expected timed-out errand to repair item and retain it in NPC inventory, got %+v", heldByNPC)
+	}
+	// Timed-out errand card must remain visible in current scene until player moves away
+	var timedOutNPC *domain.NPC
+	for i := range rcTimeout.NPCs {
+		if rcTimeout.NPCs[i].ID == "npc-innkeeper" {
+			timedOutNPC = &rcTimeout.NPCs[i]
+		}
+	}
+	if timedOutNPC == nil || timedOutNPC.Errand == nil || timedOutNPC.Errand.Status != domain.ErrandStatusTimedOut || timedOutNPC.SceneTier != domain.NPCSceneTierErrand {
+		t.Fatalf("expected timed_out errand card retained in current scene, got %+v", timedOutNPC)
+	}
+	// Moving to another scene clears the timed_out card
+	rcMoved := rcTimeout.Clone()
+	rcMoved.Scene.LocationID = smithy.ID
+	rcMoved.Scene.Location = smithy.Name
+	dir.applyNPCTimelineAndSchedule(ctx, &rcMoved, wp.ID, rcMoved.Scene.StarTimestamp, nil, &wp)
+	for _, n := range rcMoved.NPCs {
+		if n.ID == "npc-innkeeper" && n.Errand != nil {
+			t.Fatalf("expected timed_out card cleared after moving to another scene, got %+v", n.Errand)
+		}
+	}
+}
+
+func TestBOB54_CausalityIsolationRepairPricingAndExitResolver(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	wp := domain.DefaultMedievalWorldPack()
+	mem := repository.NewMemoryCacheAndBroker()
+	dir := NewSceneDirector(repo, mem, mem, nil, 3, nil)
+
+	// 1. WorldPack repair pricing policy + min fee
+	if cost := wp.EstimateRepairCostCopper(100, 40); cost != 30 {
+		t.Fatalf("expected repair cost ceil(100*0.6*0.5)=30, got %d", cost)
+	}
+	if minCost := wp.EstimateRepairCostCopper(10, 95); minCost != 5 {
+		t.Fatalf("expected min repair fee 5 copper, got %d", minCost)
+	}
+
+	// 2. NPC->NPC evaluation <= T causal isolation via world_entity_states (npc_relation)
+	tEarly := int64(570240000)
+	tLate := int64(570241000)
+	_, err := repo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+		WorldID:                wp.ID,
+		EntityType:             domain.EntityTypeNPCRelation,
+		EntityID:               npcRelationEntityID("npc-innkeeper", "npc-knight"),
+		TargetStatus:           domain.EntityStatusRelationUpdated,
+		EffectiveStarTimestamp: tLate,
+		StatePayload: map[string]any{
+			"npc_id":              "npc-innkeeper",
+			"target_npc_id":       "npc-knight",
+			"affinity":            -30,
+			"trust":               -40,
+			"acquaintance_status": domain.AcquaintanceHostile,
+			"evaluation_summary":  "Future feud that has not happened yet at tEarly.",
+		},
+	})
+	if err != nil {
+		t.Fatalf("append npc_relation: %v", err)
+	}
+	earlyRels := dir.listNPCToNPCRelationshipsAt(ctx, wp.ID, []string{"npc-innkeeper", "npc-knight"}, tEarly)
+	if len(earlyRels) != 0 {
+		t.Fatalf("expected zero NPC->NPC relations before tLate, got %+v", earlyRels)
+	}
+	lateRels := dir.listNPCToNPCRelationshipsAt(ctx, wp.ID, []string{"npc-innkeeper", "npc-knight"}, tLate)
+	if len(lateRels) != 1 || lateRels[0].Trust != -40 || !strings.Contains(lateRels[0].EvaluationSummary, "Future feud") {
+		t.Fatalf("expected NPC->NPC relation projected at tLate, got %+v", lateRels)
+	}
+
+	// 3. Per-character short_term_agenda must NOT overwrite master npc.ShortTermGoal;
+	//    hallucinated move_to_location degrades to leave_scene (departed)
+	st := domain.StarTime{Year: 1085, Month: 1, Day: 1, Hour: 15, Minute: 0}
+	rc := domain.RoomContext{
+		RoomID:  "room-guard",
+		WorldID: wp.ID,
+		Scene:   domain.SceneSnapshot{Location: "港邊酒館", StarTime: &st, StarTimestamp: st.ToTimestamp()},
+		NPCs: []domain.NPC{{
+			ID:            "npc-guard-1",
+			WorldID:       wp.ID,
+			Name:          "老水手",
+			ShortTermGoal: "原始全域目標",
+			HomeLocation:  "港邊酒館",
+			Location:      "港邊酒館",
+			IsActive:      true,
+			IsEngaged:     true,
+		}},
+	}
+	speaker := &domain.PlayerCharacterContext{ID: "char-1", WorldID: wp.ID, CurrentStarTimestamp: st.ToTimestamp()}
+	// Inquiry without question mark or directly addressing NPC must block abrupt exit
+	if shouldAllowAutonomousExit(rc.NPCs[0], SceneBeatOutput{ExitIntent: "leave_scene"}, "老水手，告訴我昨晚發生的事。", nil, &wp) {
+		t.Fatalf("expected guardrail to block exit when NPC is addressed with inquiry without question mark")
+	}
+	// Allowed exit with hallucinated destination must degrade to leave_scene (empty DepartedToLocation)
+	npcRels := map[string]*domain.NPCPlayerRelationship{}
+	dir.applyBeatPersonalityAndExitUpdates(ctx, &rc, speaker, SceneBeatOutput{
+		BeatType:              BeatTypeDialogue,
+		SpeakerID:             "npc-guard-1",
+		ShortTermAgendaUpdate: "私人對角色1的短期盤算",
+		ExitIntent:            "move_to_location",
+		ExitDestination:       "不存在的幽靈星際塔",
+	}, "Farewell.", "再見，你先去忙吧", npcRels, &wp)
+	if rc.NPCs[0].ShortTermGoal != "原始全域目標" {
+		t.Fatalf("master npc.ShortTermGoal must NOT be overwritten by per-character agenda, got %q", rc.NPCs[0].ShortTermGoal)
+	}
+	if rc.NPCs[0].DepartedToLocation != "" {
+		t.Fatalf("hallucinated exit destination should degrade to leave_scene, got %q", rc.NPCs[0].DepartedToLocation)
+	}
+	if stOut, _ := repo.GetEntityStateAt(ctx, wp.ID, domain.EntityTypeNPC, "npc-guard-1", st.ToTimestamp()); stOut == nil || stOut.Status != "departed" {
+		t.Fatalf("expected degraded exit status 'departed', got %+v", stOut)
 	}
 }

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -127,21 +128,30 @@ type WorldDefaultNPC struct {
 	CharmProfile             *NPCCharmProfile        `json:"charm_profile,omitempty"`
 }
 
+// RepairPricingPolicy externalizes deterministic item repair quotes per WorldPack (BOB-54).
+type RepairPricingPolicy struct {
+	MinFeeCopper         int64   `json:"min_fee_copper"`
+	BaseValueMultiplier  float64 `json:"base_value_multiplier"`
+	DefaultItemBaseValue int64   `json:"default_item_base_value"`
+	TargetConditionScore int     `json:"target_condition_score"`
+}
+
 // WorldGenreRules holds genre-specific storytelling rules, guardrails, and baseline scene/NPCs.
 type WorldGenreRules struct {
-	WorldPrompt               string              `json:"world_prompt"`
-	NarratorStyle             string              `json:"narrator_style"`
-	ForbiddenConcepts         []string            `json:"forbidden_concepts"`
-	NonLocationNouns          []string            `json:"non_location_nouns"`
-	CausalityInterventionStyle string             `json:"causality_intervention_style"`
-	SceneClues                []string            `json:"scene_clues"`
-	KnownLocations             []KnownLocationRule `json:"known_locations"`
-	RoleAliases                []RoleAliasRule     `json:"role_aliases"`
-	WeatherCatalog             []WeatherPreset     `json:"weather_catalog,omitempty"`
-	DefaultScene               WorldDefaultScene   `json:"default_scene"`
-	SpatialConfig              *SpatialConfig      `json:"spatial_config,omitempty"`
-	InitialResidents           []WorldDefaultNPC   `json:"initial_residents,omitempty"`
-	DefaultNPCs                []WorldDefaultNPC   `json:"default_npcs,omitempty"`
+	WorldPrompt                string               `json:"world_prompt"`
+	NarratorStyle              string               `json:"narrator_style"`
+	ForbiddenConcepts          []string             `json:"forbidden_concepts"`
+	NonLocationNouns           []string             `json:"non_location_nouns"`
+	CausalityInterventionStyle string               `json:"causality_intervention_style"`
+	SceneClues                 []string             `json:"scene_clues"`
+	KnownLocations             []KnownLocationRule  `json:"known_locations"`
+	RoleAliases                []RoleAliasRule      `json:"role_aliases"`
+	WeatherCatalog             []WeatherPreset      `json:"weather_catalog,omitempty"`
+	DefaultScene               WorldDefaultScene    `json:"default_scene"`
+	SpatialConfig              *SpatialConfig       `json:"spatial_config,omitempty"`
+	RepairPricing              *RepairPricingPolicy `json:"repair_pricing,omitempty"`
+	InitialResidents           []WorldDefaultNPC    `json:"initial_residents,omitempty"`
+	DefaultNPCs                []WorldDefaultNPC    `json:"default_npcs,omitempty"`
 }
 
 // WorldCalendarSeason defines a seasonal month grouping.
@@ -690,6 +700,46 @@ func (w WorldPack) BuildInitialNPCs(sceneLocation string) []NPC {
 // BuildDefaultNPCs is a compatibility alias for BuildInitialNPCs.
 func (w WorldPack) BuildDefaultNPCs(sceneLocation string) []NPC {
 	return w.BuildInitialNPCs(sceneLocation)
+}
+
+// EstimateRepairCostCopper computes a deterministic repair quote in base copper units
+// from WorldPack.GenreRules.RepairPricing, item base value, and current condition score.
+func (w WorldPack) EstimateRepairCostCopper(itemBaseValue int64, currentCondition int) int64 {
+	minFee := int64(5)
+	mult := 0.5
+	defaultBase := int64(60)
+	targetCond := 100
+	if p := w.GenreRules.RepairPricing; p != nil {
+		if p.MinFeeCopper > 0 {
+			minFee = p.MinFeeCopper
+		}
+		if p.BaseValueMultiplier > 0 {
+			mult = p.BaseValueMultiplier
+		}
+		if p.DefaultItemBaseValue > 0 {
+			defaultBase = p.DefaultItemBaseValue
+		}
+		if p.TargetConditionScore > 0 && p.TargetConditionScore <= 100 {
+			targetCond = p.TargetConditionScore
+		}
+	}
+	baseVal := itemBaseValue
+	if baseVal <= 0 {
+		baseVal = defaultBase
+	}
+	cond := currentCondition
+	if cond < 0 {
+		cond = 0
+	}
+	if cond >= targetCond {
+		return minFee
+	}
+	damageRatio := float64(targetCond-cond) / 100.0
+	cost := int64(math.Ceil(float64(baseVal) * damageRatio * mult))
+	if cost < minFee {
+		cost = minFee
+	}
+	return cost
 }
 
 // SeasonForMonth resolves a season label using the WorldPack's calendar_config.seasons.

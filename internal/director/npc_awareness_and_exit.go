@@ -197,9 +197,25 @@ func hasFarewellOrDismissalCue(content string) bool {
 	return false
 }
 
-// shouldAllowAutonomousExit prevents an NPC from rudely vanishing mid-question unless
-// dismissed, hostile/snapping, or gracefully concluding a quest_companion purpose.
-func shouldAllowAutonomousExit(npc domain.NPC, beat SceneBeatOutput, userContent string, rel *domain.NPCPlayerRelationship) bool {
+func hasInquiryOrConfrontationCue(content string) bool {
+	lower := strings.ToLower(strings.TrimSpace(content))
+	if strings.Contains(lower, "?") || strings.Contains(lower, "？") {
+		return true
+	}
+	for _, kw := range []string{
+		"請問", "告訴我", "為什麼", "怎麼", "哪裡", "什麼", "是誰", "解釋", "老實說", "說清楚", "別走", "站住",
+		"tell me", "where ", "what ", "why ", "who ", "how ", "explain", "hold on", "wait a second",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldAllowAutonomousExit prevents an NPC from rudely vanishing mid-question, mid-confrontation,
+// or while directly addressed unless dismissed, hostile/snapping, or concluding a quest_companion purpose.
+func shouldAllowAutonomousExit(npc domain.NPC, beat SceneBeatOutput, userContent string, rel *domain.NPCPlayerRelationship, wp ...*domain.WorldPack) bool {
 	if beat.ExitIntent != "leave_scene" && beat.ExitIntent != "move_to_location" {
 		return false
 	}
@@ -210,11 +226,139 @@ func shouldAllowAutonomousExit(npc domain.NPC, beat SceneBeatOutput, userContent
 	if rel != nil {
 		aff = rel.Affinity
 	}
-	isQuestion := strings.Contains(userContent, "?") || strings.Contains(userContent, "？")
-	if isQuestion && !hasFarewellOrDismissalCue(userContent) && aff > -20 && beat.TrustDelta > -10 {
+	if hasFarewellOrDismissalCue(userContent) || aff <= -20 || beat.TrustDelta <= -10 {
+		return true
+	}
+	var pack *domain.WorldPack
+	if len(wp) > 0 {
+		pack = wp[0]
+	}
+	if hasInquiryOrConfrontationCue(userContent) || isNPCAddressedInMessageWithWorld(npc, userContent, pack) {
 		return false
 	}
 	return true
+}
+
+// resolveExistingExitDestination resolves an autonomous move_to_location destination against
+// the NPC's home_location, WorldPack known locations, or existing persisted locations at <= asOfTs.
+// Unresolved destinations return "" so move_to_location safely degrades to leave_scene without
+// fabricating ghost locations.
+func (d *SceneDirector) resolveExistingExitDestination(
+	ctx context.Context,
+	worldID, rawDest, currentLoc, npcHomeLoc string,
+	asOfTs int64,
+	wp *domain.WorldPack,
+) string {
+	clean := strings.TrimSpace(rawDest)
+	if clean == "" || isOutOfWorldTextWithWorld(clean, wp) || LocationsMatch(clean, currentLoc) {
+		return ""
+	}
+	if strings.TrimSpace(npcHomeLoc) != "" && LocationsMatch(clean, npcHomeLoc) {
+		return strings.TrimSpace(npcHomeLoc)
+	}
+	if wp != nil {
+		for _, kl := range wp.GenreRules.KnownLocations {
+			if LocationsMatch(clean, kl.Location) {
+				return kl.Location
+			}
+			if strings.TrimSpace(kl.Keyword) != "" && LocationsMatch(clean, kl.Keyword) {
+				return kl.Location
+			}
+		}
+	}
+	if d != nil && d.timelineRepo != nil {
+		if locs, _, _, err := d.timelineRepo.ListWorldMapLocations(ctx, worldID, asOfTs, nil, nil, 0); err == nil {
+			for _, loc := range locs {
+				if LocationsMatch(clean, loc.Name) || (loc.CanonicalName != "" && LocationsMatch(clean, loc.CanonicalName)) {
+					return loc.Name
+				}
+				for _, alias := range loc.Aliases {
+					if strings.TrimSpace(alias) != "" && LocationsMatch(clean, alias) {
+						return loc.Name
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func npcRelationEntityID(npcID, targetNPCID string) string {
+	return strings.TrimSpace(npcID) + "->" + strings.TrimSpace(targetNPCID)
+}
+
+// listNPCToNPCRelationshipsAt projects NPC->NPC subjective evaluations strictly at <= asOfStarTs,
+// preferring Append-Only world_entity_states (entity_type='npc_relation') with timestamp-guarded
+// fallback to npc_player_relationships so earlier Star Calendar viewers never see future feuds.
+func (d *SceneDirector) listNPCToNPCRelationshipsAt(
+	ctx context.Context,
+	worldID string,
+	presentNPCIDs []string,
+	asOfStarTs int64,
+) []domain.NPCPlayerRelationship {
+	if len(presentNPCIDs) < 2 {
+		return nil
+	}
+	byPair := make(map[string]domain.NPCPlayerRelationship)
+
+	if d.relRepo != nil {
+		if list, err := d.relRepo.ListNPCToNPCRelationships(ctx, worldID, presentNPCIDs); err == nil {
+			for _, r := range list {
+				if asOfStarTs > 0 && r.LastInteractionStarTimestamp > asOfStarTs {
+					continue
+				}
+				byPair[npcRelationEntityID(r.NPCID, r.TargetCharacterID)] = r
+			}
+		}
+	}
+
+	if d.timelineRepo != nil && asOfStarTs > 0 {
+		pairIDs := make([]string, 0, len(presentNPCIDs)*(len(presentNPCIDs)-1))
+		for _, a := range presentNPCIDs {
+			for _, b := range presentNPCIDs {
+				if a != b {
+					pairIDs = append(pairIDs, npcRelationEntityID(a, b))
+				}
+			}
+		}
+		if statesMap, err := d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCRelation, pairIDs, asOfStarTs); err == nil {
+			for pairID, states := range statesMap {
+				if len(states) == 0 {
+					continue
+				}
+				latest := states[len(states)-1]
+				p := latest.StatePayload
+				if len(p) == 0 {
+					continue
+				}
+				npcID := strings.TrimSpace(errandStr(p, "npc_id"))
+				targetID := strings.TrimSpace(errandStr(p, "target_npc_id"))
+				if npcID == "" || targetID == "" {
+					continue
+				}
+				byPair[pairID] = domain.NPCPlayerRelationship{
+					WorldID:                      worldID,
+					NPCID:                        npcID,
+					TargetType:                   domain.RelTargetNPC,
+					TargetCharacterID:            targetID,
+					AcquaintanceStatus:           fallbackStr(strings.TrimSpace(errandStr(p, "acquaintance_status")), domain.AcquaintanceAcquainted),
+					Affinity:                     int(errandInt64(p, "affinity")),
+					Trust:                        int(errandInt64(p, "trust")),
+					EvaluationSummary:            strings.TrimSpace(errandStr(p, "evaluation_summary")),
+					LastInteractionStarTimestamp: latest.EffectiveStarTimestamp,
+				}
+			}
+		}
+	}
+
+	if len(byPair) == 0 {
+		return nil
+	}
+	out := make([]domain.NPCPlayerRelationship, 0, len(byPair))
+	for _, r := range byPair {
+		out = append(out, r)
+	}
+	return out
 }
 
 func (d *SceneDirector) applyBeatPersonalityAndExitUpdates(
@@ -291,10 +435,8 @@ func (d *SceneDirector) applyBeatPersonalityAndExitUpdates(
 			npc.ActivityState = bo.ActivityStateUpdate
 			npcDirty = true
 		}
-		if bo.ShortTermAgendaUpdate != "" && bo.ShortTermAgendaUpdate != npc.ShortTermGoal {
-			npc.ShortTermGoal = bo.ShortTermAgendaUpdate
-			npcDirty = true
-		}
+		// NOTE: Do NOT overwrite npc.ShortTermGoal master field with per-character bo.ShortTermAgendaUpdate
+		// (SKILL.md §3.3 & §5.6: per-character agenda lives in npc_player_relationships, never mutating master row).
 		if bo.CompanionRelease && npc.EffectiveMobility() == domain.NPCMobilityCompanion {
 			npc.Mobility = domain.NPCMobilityAnchored
 			if npc.HomeLocation == "" {
@@ -304,7 +446,7 @@ func (d *SceneDirector) applyBeatPersonalityAndExitUpdates(
 			npc.CompanionPurpose = ""
 			npcDirty = true
 		}
-		if shouldAllowAutonomousExit(*npc, bo, userContent, npcRels[npc.ID]) {
+		if shouldAllowAutonomousExit(*npc, bo, userContent, npcRels[npc.ID], wp) {
 			if npc.EffectiveMobility() == domain.NPCMobilityCompanion {
 				npc.Mobility = domain.NPCMobilityAnchored
 				if npc.HomeLocation == "" {
@@ -314,10 +456,8 @@ func (d *SceneDirector) applyBeatPersonalityAndExitUpdates(
 				npc.CompanionPurpose = ""
 			}
 			dest := ""
-			if bo.ExitIntent == "move_to_location" && bo.ExitDestination != "" &&
-				!isOutOfWorldTextWithWorld(bo.ExitDestination, wp) &&
-				!LocationsMatch(bo.ExitDestination, rc.Scene.Location) {
-				dest = bo.ExitDestination
+			if bo.ExitIntent == "move_to_location" && bo.ExitDestination != "" {
+				dest = d.resolveExistingExitDestination(ctx, worldID, bo.ExitDestination, rc.Scene.Location, npc.HomeLocation, rc.Scene.StarTimestamp, wp)
 			}
 			npc.MarkDepartedInScene(rc.Scene.Location, dest, rc.Scene.StarTimestamp)
 			npcDirty = true
@@ -454,7 +594,7 @@ Rules: max 2 entries, affinity_delta/trust_delta in [-10, 10], empty array {"upd
 			if _, ok := npcByID[u.TargetNPCID]; !ok {
 				continue
 			}
-			_, _ = d.relRepo.ApplyRelationshipEvaluation(tCtx, repository.RelationshipEvaluationUpdate{
+			updated, err := d.relRepo.ApplyRelationshipEvaluation(tCtx, repository.RelationshipEvaluationUpdate{
 				WorldID:           worldID,
 				NPCID:             u.NPCID,
 				TargetType:        domain.RelTargetNPC,
@@ -464,6 +604,24 @@ Rules: max 2 entries, affinity_delta/trust_delta in [-10, 10], empty array {"upd
 				EvaluationSummary: strings.TrimSpace(u.EvaluationSummary),
 				StarTimestamp:     starTs,
 			})
+			if err == nil && updated != nil && d.timelineRepo != nil && starTs > 0 {
+				_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(tCtx, repository.EntityStateTransitionRequest{
+					WorldID:                worldID,
+					EntityType:             domain.EntityTypeNPCRelation,
+					EntityID:               npcRelationEntityID(u.NPCID, u.TargetNPCID),
+					TargetStatus:           domain.EntityStatusRelationUpdated,
+					EffectiveStarTimestamp: starTs,
+					StatePayload: map[string]any{
+						"npc_id":              u.NPCID,
+						"target_npc_id":       u.TargetNPCID,
+						"affinity":            updated.Affinity,
+						"trust":               updated.Trust,
+						"acquaintance_status": updated.AcquaintanceStatus,
+						"evaluation_summary":  updated.EvaluationSummary,
+					},
+					SummaryEN: fmt.Sprintf("%s updated private opinion of %s", u.NPCID, u.TargetNPCID),
+				})
+			}
 		}
 	}()
 }
