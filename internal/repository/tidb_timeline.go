@@ -652,6 +652,104 @@ func (r *TiDBMessageRepository) ListWorldNPCsAtLocation(ctx context.Context, wor
 	return out, rows.Err()
 }
 
+func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID string) ([]domain.NPC, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, world_id, COALESCE(canonical_name, ''), name, translations, COALESCE(race, ''),
+		       COALESCE(gender, ''), COALESCE(body_type, ''), COALESCE(size_tier, 'medium'),
+		       COALESCE(base_allure, 0), COALESCE(base_presence, 0), COALESCE(base_threat, 0),
+		       COALESCE(entity_kind, 'sentient'), COALESCE(can_speak, 1),
+		       COALESCE(age_at_spawn, 0), COALESCE(birth_star_timestamp, 0),
+		       COALESCE(natural_lifespan_years, 0), COALESCE(expected_death_star_timestamp, 0), COALESCE(death_star_timestamp, 0),
+		       COALESCE(rpg_class, ''), COALESCE(avatar_url, ''), COALESCE(persona_prompt, ''), COALESCE(speaking_style, ''),
+		       COALESCE(outward_demeanor, ''), COALESCE(inner_motivation, ''),
+		       COALESCE(life_goal, ''), COALESCE(current_activity, ''), COALESCE(short_term_goal, ''), COALESCE(activity_state, ''), personality_profile, COALESCE(surface_persona, ''),
+		       anomalies, COALESCE(mobility, 'anchored'), COALESCE(companion_tier, ''), COALESCE(companion_purpose, ''), active_time_slots, COALESCE(active_until_star_timestamp, 0),
+		       COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
+		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, '')
+		FROM npcs
+		WHERE world_id = ?
+		ORDER BY is_dynamic ASC, id ASC
+		LIMIT 200
+	`, worldID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.NPC
+	for rows.Next() {
+		var (
+			npc             domain.NPC
+			canSpeakFlag    bool
+			translationsRaw []byte
+			timeSlotsRaw    []byte
+			profileRaw      []byte
+			anomaliesRaw    []byte
+			baseAllure      int
+			basePresence    int
+			baseThreat      int
+		)
+		if err := rows.Scan(
+			&npc.ID, &npc.WorldID, &npc.CanonicalName, &npc.Name, &translationsRaw, &npc.Race,
+			&npc.Gender, &npc.BodyType, &npc.SizeTier,
+			&baseAllure, &basePresence, &baseThreat,
+			&npc.EntityKind, &canSpeakFlag,
+			&npc.AgeAtSpawn, &npc.BirthStarTimestamp,
+			&npc.NaturalLifespanYears, &npc.ExpectedDeathStarTimestamp, &npc.DeathStarTimestamp,
+			&npc.RPGClass, &npc.AvatarURL, &npc.PersonaPrompt, &npc.SpeakingStyle,
+			&npc.OutwardDemeanor, &npc.InnerMotivation,
+			&npc.LifeGoal, &npc.CurrentActivity, &npc.ShortTermGoal, &npc.ActivityState, &profileRaw, &npc.SurfacePersona,
+			&anomaliesRaw, &npc.Mobility, &npc.CompanionTier, &npc.CompanionPurpose, &timeSlotsRaw, &npc.ActiveUntilStarTimestamp,
+			&npc.HomeLocation, &npc.AppearanceSummary,
+			&npc.AppearanceSeedPrompt, &npc.VisualSeed, &npc.IsDynamic, &npc.SpawnedRoomID,
+		); err != nil {
+			return nil, err
+		}
+		if npc.EffectiveEntityKind() == domain.NPCEntityKindCreature {
+			canSpeakFlag = false
+		}
+		npc.CanSpeak = domain.BoolPtr(canSpeakFlag)
+		if baseAllure > 0 || basePresence > 0 || baseThreat > 0 {
+			npc.CharmProfile = &domain.NPCCharmProfile{
+				BaseAllure:   domain.ClampScore0To100(baseAllure),
+				BasePresence: domain.ClampScore0To100(basePresence),
+				BaseThreat:   domain.ClampScore0To100(baseThreat),
+			}
+		}
+		if len(translationsRaw) > 0 {
+			var trMap map[string]string
+			if json.Unmarshal(translationsRaw, &trMap) == nil && len(trMap) > 0 {
+				npc.Translations = trMap
+			}
+		}
+		if len(timeSlotsRaw) > 0 {
+			var slots []string
+			if json.Unmarshal(timeSlotsRaw, &slots) == nil {
+				npc.ActiveTimeSlots = slots
+			}
+		}
+		if len(profileRaw) > 0 {
+			var prof domain.NPCPersonalityProfile
+			if json.Unmarshal(profileRaw, &prof) == nil {
+				prof.NormalizeDimensions()
+				npc.PersonalityProfile = &prof
+			}
+		}
+		if len(anomaliesRaw) > 0 {
+			var anomalies []domain.NPCAnomaly
+			if json.Unmarshal(anomaliesRaw, &anomalies) == nil {
+				npc.Anomalies = anomalies
+			}
+		}
+		npc.Location = npc.HomeLocation
+		out = append(out, npc)
+	}
+	return out, rows.Err()
+}
+
 func (r *TiDBMessageRepository) ApplyEntityStateTransitionACID(ctx context.Context, req EntityStateTransitionRequest) (*EntityStateTransitionResult, error) {
 	if req.WorldID == "" {
 		req.WorldID = domain.DefaultWorldID

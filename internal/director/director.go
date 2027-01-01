@@ -1770,6 +1770,8 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
+	beforeEngaged := engagedNPCIDSet(rc)
+
 	// Promote any @-mentioned or directly addressed Nearby NPC into Focus before Layer 2 runs
 	promotedNearby := PromoteAddressedNearbyNPCs(&rc, effectiveStoryContent, canonicalContent, wp)
 	recentHistory := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, characterID, rc.Scene.StarTimestamp, 15)
@@ -1821,7 +1823,6 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
-	beforeEngaged := engagedNPCIDSet(rc)
 	prevNPCsSnapshot := prevNPCsBeforeMove
 	if !companionPreUpgraded && len(preDepartureNotes) == 0 {
 		prevNPCsSnapshot = append([]domain.NPC(nil), rc.NPCs...)
@@ -1971,6 +1972,18 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 
 	if sceneChanged || npcChanged || len(newlySpawned) > 0 {
 		if len(newlySpawned) > 0 {
+			failedIDs := d.persistRoomContextInPlace(ctx, &rc, newlySpawned)
+			if len(failedIDs) > 0 {
+				var survived []domain.NPC
+				for _, sp := range newlySpawned {
+					if _, failed := failedIDs[sp.ID]; !failed {
+						survived = append(survived, sp)
+					}
+				}
+				newlySpawned = survived
+			}
+		}
+		if len(newlySpawned) > 0 {
 			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
 		}
 		if blocked, notes := d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, newlySpawned, speaker, wp, ""); blocked && len(notes) > 0 {
@@ -2026,10 +2039,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		d.mu.Lock()
 		d.rooms[roomSessionKey(roomID, characterID)] = rc.Clone()
 		d.mu.Unlock()
-		if len(newlySpawned) > 0 {
-			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, roomID, newlySpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
-		}
-		d.persistRoomContext(ctx, rc.Clone(), newlySpawned)
+		d.persistRoomContextInPlace(ctx, &rc, nil)
 		if len(newlySpawned) > 0 && speaker != nil && speaker.ID != "" {
 			d.scheduleAnomalyBackstoryGeneration(ctx, rc, newlySpawned, wp)
 		}
@@ -2994,9 +3004,17 @@ func (d *SceneDirector) runRoundWithChoreography(
 				rc.NPCs = append(rc.NPCs, sp)
 			}
 		}
-		d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, layer1.SpawnedNPCs, speaker, rc.Scene.StarTime, asOfStarTs)
-		d.persistRoomContext(ctx, rc.Clone(), layer1.SpawnedNPCs)
-		d.scheduleAnomalyBackstoryGeneration(ctx, rc, layer1.SpawnedNPCs, wp)
+		failedIDs := d.persistRoomContextInPlace(ctx, &rc, layer1.SpawnedNPCs)
+		var survived []domain.NPC
+		for _, sp := range layer1.SpawnedNPCs {
+			if _, failed := failedIDs[sp.ID]; !failed {
+				survived = append(survived, sp)
+			}
+		}
+		if len(survived) > 0 {
+			d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, survived, speaker, rc.Scene.StarTime, asOfStarTs)
+			d.scheduleAnomalyBackstoryGeneration(ctx, rc, survived, wp)
+		}
 		sceneCopy := rc.Scene
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 			Type:            "scene.updated",
@@ -3169,7 +3187,8 @@ func (d *SceneDirector) runRoundWithChoreography(
 		var priorPublic []SceneBeatOutput
 		allOK := true
 		for _, grp := range groups {
-			beatsOut, gErr := d.generateSceneBeatsJSON(ctx, rc, effectiveHistory, grp.Beats, speaker, npcFacts, npcRels, npcMems, playerInv, layer1, priorPublic, reason, wp)
+			groupHistory := scopeHistoryForLayer3Beats(rc, effectiveHistory, grp.Beats)
+			beatsOut, gErr := d.generateSceneBeatsJSON(ctx, rc, groupHistory, grp.Beats, speaker, npcFacts, npcRels, npcMems, playerInv, layer1, priorPublic, reason, wp)
 			if gErr != nil {
 				if d.logger != nil {
 					d.logger.Warn("director.scene_beats_json_fallback", "room_id", rc.RoomID, "group", grp.Signature, "error", gErr.Error())
@@ -3177,7 +3196,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 				allOK = false
 				// Degrade remaining beats safely to sequential StreamTurn
 				remTurns := d.buildTurnSpecsWithContext(ctx, rc, grp.Beats, speaker, npcFacts, npcRels, npcMems, playerInv, passive, layer1.FactNotes, wp.ID)
-				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, effectiveHistory, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
+				seqMsgs, seqErr := d.executeSequentialTurns(ctx, &rc, groupHistory, remTurns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 				if seqErr != nil {
 					return append(generated, seqMsgs...), seqErr
 				}
@@ -3250,7 +3269,8 @@ func (d *SceneDirector) runRoundWithChoreography(
 	}
 
 	turns := d.buildTurnSpecsWithContext(ctx, rc, layer1.AllowedBeats, speaker, npcFacts, npcRels, npcMems, playerInv, passive, layer1.FactNotes, wp.ID)
-	generated, err = d.executeSequentialTurns(ctx, &rc, effectiveHistory, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
+	scopedSeqHistory := scopeHistoryForLayer3Beats(rc, effectiveHistory, layer1.AllowedBeats)
+	generated, err = d.executeSequentialTurns(ctx, &rc, scopedSeqHistory, turns, reason, speaker, asOfStarTs, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
 	if err != nil {
 		return generated, err
 	}
@@ -4820,10 +4840,12 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 		return h
 	}
 
+	worldNPCs := d.listWorldNPCsForScene(ctx, pack.ID)
+
 	if !forceEvaluate && !ShouldEvaluateSceneTransitionWithWorld(content, hasPassive, &pack) {
 		if isWaitingForReplyMessage(content) {
 			if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
+				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
 				return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
 			}
 		}
@@ -4840,7 +4862,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 	inCooldown := cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown
 	if inCooldown {
 		if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
+			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
 			return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
 		}
 		if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
@@ -4865,7 +4887,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 			history = reverseMessages(recentDesc)
 		}
 
-		sysPrompt, userPrompt := BuildSceneTransitionPromptsWithWorld(*rc, history, content, &pack)
+		sysPrompt, userPrompt := BuildSceneTransitionPromptsWithWorldAndRoster(*rc, history, content, worldNPCs, &pack)
 		if timeout <= 0 {
 			timeout = 2 * time.Second
 		}
@@ -4909,7 +4931,7 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 		}
 	}
 
-	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorld(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock, &pack)
+	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
 	if len(newlySpawned) > 0 {
 		d.enrichSpawnedNPCNames(ctx, rc, newlySpawned, &pack)
 	}
@@ -4963,7 +4985,27 @@ func (d *SceneDirector) applyCharacterScheduleAndLocationFilter(ctx context.Cont
 	return d.applyNPCTimelineAndSchedule(ctx, rc, worldID, asOfTs, rels, wp)
 }
 
+func (d *SceneDirector) listWorldNPCsForScene(ctx context.Context, worldID string) []domain.NPC {
+	if d == nil || d.timelineRepo == nil {
+		return nil
+	}
+	if lookup, ok := d.timelineRepo.(repository.WorldNPCLookupRepository); ok {
+		list, err := lookup.ListWorldNPCs(ctx, fallbackStr(worldID, domain.DefaultWorldID))
+		if err == nil {
+			return list
+		}
+	}
+	return nil
+}
+
 func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomContext, newlySpawned []domain.NPC) {
+	_ = d.persistRoomContextInPlace(ctx, &rc, newlySpawned)
+}
+
+func (d *SceneDirector) persistRoomContextInPlace(ctx context.Context, rc *domain.RoomContext, newlySpawned []domain.NPC) map[string]struct{} {
+	if rc == nil {
+		return nil
+	}
 	if d.knowledgeRepo != nil && rc.CharacterID == "" {
 		_ = d.knowledgeRepo.SaveRoomScene(ctx, rc.RoomID, rc.Scene)
 	}
@@ -5034,9 +5076,17 @@ func (d *SceneDirector) persistRoomContext(ctx context.Context, rc domain.RoomCo
 			}
 		}
 	}
-	if d.roomStateCache != nil {
-		_ = d.roomStateCache.PutRoomState(ctx, roomSessionKey(rc.RoomID, rc.CharacterID), rc, 6*time.Hour)
+	sessKey := roomSessionKey(rc.RoomID, rc.CharacterID)
+	d.mu.Lock()
+	if d.rooms == nil {
+		d.rooms = make(map[string]domain.RoomContext)
 	}
+	d.rooms[sessKey] = rc.Clone()
+	d.mu.Unlock()
+	if d.roomStateCache != nil {
+		_ = d.roomStateCache.PutRoomState(ctx, sessKey, rc.Clone(), 6*time.Hour)
+	}
+	return failedSpawnIDs
 }
 
 func reverseMessages(in []domain.Message) []domain.Message {
@@ -7086,7 +7136,7 @@ func (d *SceneDirector) seedInitialRelationshipsForSpawnedNPCs(
 	starTime *domain.StarTime,
 	starTs int64,
 ) {
-	if len(spawned) == 0 || speaker == nil || speaker.ID == "" {
+	if len(spawned) == 0 {
 		return
 	}
 	worldID := domain.DefaultWorldID
@@ -7098,52 +7148,119 @@ func (d *SceneDirector) seedInitialRelationshipsForSpawnedNPCs(
 			continue
 		}
 		hasRelSeed := npc.InitialAcquaintanceStatus != "" || npc.InitialAffinity != nil || strings.TrimSpace(npc.InitialRelationshipFact) != ""
-		if !hasRelSeed {
-			continue
-		}
-		if d.relRepo != nil {
-			existing, _ := d.relRepo.GetRelationship(ctx, worldID, npc.ID, speaker.ID)
-			if existing == nil {
-				acq := fallbackStr(npc.InitialAcquaintanceStatus, domain.AcquaintanceFamiliar)
-				aff := 0
-				if npc.InitialAffinity != nil {
-					aff = domain.ClampAffinity(*npc.InitialAffinity)
+		if hasRelSeed && speaker != nil && speaker.ID != "" {
+			if d.relRepo != nil {
+				existing, _ := d.relRepo.GetRelationship(ctx, worldID, npc.ID, speaker.ID)
+				if existing == nil {
+					acq := fallbackStr(npc.InitialAcquaintanceStatus, domain.AcquaintanceFamiliar)
+					aff := 0
+					if npc.InitialAffinity != nil {
+						aff = domain.ClampAffinity(*npc.InitialAffinity)
+					}
+					_ = d.relRepo.UpsertRelationship(ctx, domain.NPCPlayerRelationship{
+						ID:                           domain.NewULID(),
+						WorldID:                      worldID,
+						NPCID:                        npc.ID,
+						TargetCharacterID:            speaker.ID,
+						AcquaintanceStatus:           acq,
+						Affinity:                     aff,
+						LastInteractionStarTimestamp: starTs,
+					})
 				}
-				_ = d.relRepo.UpsertRelationship(ctx, domain.NPCPlayerRelationship{
-					ID:                           domain.NewULID(),
-					WorldID:                      worldID,
-					NPCID:                        npc.ID,
-					TargetCharacterID:            speaker.ID,
-					AcquaintanceStatus:           acq,
-					Affinity:                     aff,
-					LastInteractionStarTimestamp: starTs,
-				})
+			}
+			if d.knowledgeRepo != nil && strings.TrimSpace(npc.InitialRelationshipFact) != "" {
+				factText := strings.TrimSpace(npc.InitialRelationshipFact)
+				// Never leak unrevealed player personal name when seeding initial relationship fact
+				if speaker.Name != "" && !strings.HasPrefix(speaker.Name, "無名旅人") {
+					factText = stripHiddenName(factText, speaker.Name)
+				}
+				existingFacts, _ := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, worldID, npc.ID, speaker.ID, starTs)
+				cand := domain.NPCKnowledgeFact{
+					ID:                   domain.NewULID(),
+					WorldID:              worldID,
+					NPCID:                npc.ID,
+					TargetCharID:         speaker.ID,
+					FactCategory:         "story",
+					FactContent:          factText,
+					SourceType:           "story_initialized",
+					SourceActorName:      npc.Name,
+					RoomID:               roomID,
+					LearnedAt:            time.Now().UTC().Format(time.RFC3339),
+					LearnedStarTime:      starTime,
+					LearnedStarTimestamp: starTs,
+					IsSuspected:          false,
+				}
+				if !domain.IsDuplicateNPCKnowledgeFact(existingFacts, cand) {
+					_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, cand)
+				}
 			}
 		}
-		if d.knowledgeRepo != nil && strings.TrimSpace(npc.InitialRelationshipFact) != "" {
-			factText := strings.TrimSpace(npc.InitialRelationshipFact)
-			// Never leak unrevealed player personal name when seeding initial relationship fact
-			if speaker.Name != "" && !strings.HasPrefix(speaker.Name, "無名旅人") {
-				factText = stripHiddenName(factText, speaker.Name)
+
+		// Story-explicit bidirectional NPC <-> existing NPC initial relations (<= T_spawn, never mutates master npcs/memory/items)
+		for _, nr := range npc.InitialNPCRelations {
+			targetID := strings.TrimSpace(nr.TargetNPCID)
+			if targetID == "" || targetID == npc.ID {
+				continue
 			}
-			existingFacts, _ := d.knowledgeRepo.ListNPCKnowledgeInWorld(ctx, worldID, npc.ID, speaker.ID, starTs)
-			cand := domain.NPCKnowledgeFact{
-				ID:                   domain.NewULID(),
-				WorldID:              worldID,
-				NPCID:                npc.ID,
-				TargetCharID:         speaker.ID,
-				FactCategory:         "story",
-				FactContent:          factText,
-				SourceType:           "story_initialized",
-				SourceActorName:      npc.Name,
-				RoomID:               roomID,
-				LearnedAt:            time.Now().UTC().Format(time.RFC3339),
-				LearnedStarTime:      starTime,
-				LearnedStarTimestamp: starTs,
-				IsSuspected:          false,
+			acq := fallbackStr(strings.TrimSpace(nr.AcquaintanceStatus), domain.AcquaintanceAcquainted)
+			aff := 25
+			if acq == domain.AcquaintanceTrusted {
+				aff = 60
+			} else if acq == domain.AcquaintanceFamiliar {
+				aff = 40
+			} else if acq == domain.AcquaintanceHostile {
+				aff = -55
 			}
-			if !domain.IsDuplicateNPCKnowledgeFact(existingFacts, cand) {
-				_ = d.knowledgeRepo.SaveNPCKnowledge(ctx, cand)
+			if nr.InitialAffinity != nil {
+				aff = domain.ClampAffinity(*nr.InitialAffinity)
+			}
+			trust := aff / 2
+			if nr.InitialTrust != nil {
+				trust = domain.ClampTrust(*nr.InitialTrust)
+			}
+			summary := strings.TrimSpace(nr.RelationshipSummary)
+			pairs := [2][2]string{
+				{npc.ID, targetID},
+				{targetID, npc.ID},
+			}
+			for _, pair := range pairs {
+				srcID, dstID := pair[0], pair[1]
+				if d.relRepo != nil {
+					existing, _ := d.relRepo.GetRelationshipByTarget(ctx, worldID, srcID, domain.RelTargetNPC, dstID)
+					if existing == nil {
+						_ = d.relRepo.UpsertRelationship(ctx, domain.NPCPlayerRelationship{
+							ID:                           domain.NewULID(),
+							WorldID:                      worldID,
+							NPCID:                        srcID,
+							TargetType:                   domain.RelTargetNPC,
+							TargetCharacterID:            dstID,
+							AcquaintanceStatus:           acq,
+							Affinity:                     aff,
+							Trust:                        trust,
+							EvaluationSummary:            summary,
+							LastInteractionStarTimestamp: starTs,
+						})
+					}
+				}
+				if d.timelineRepo != nil && starTs > 0 {
+					_, _ = d.timelineRepo.ApplyEntityStateTransitionACID(ctx, repository.EntityStateTransitionRequest{
+						WorldID:                worldID,
+						EntityType:             domain.EntityTypeNPCRelation,
+						EntityID:               npcRelationEntityID(srcID, dstID),
+						TargetStatus:           domain.EntityStatusRelationUpdated,
+						EffectiveStarTime:      starTime,
+						EffectiveStarTimestamp: starTs,
+						StatePayload: map[string]any{
+							"npc_id":              srcID,
+							"target_npc_id":       dstID,
+							"affinity":            aff,
+							"trust":               trust,
+							"acquaintance_status": acq,
+							"evaluation_summary":  summary,
+						},
+						SummaryEN: fmt.Sprintf("Story-initialized acquaintance between %s and %s", srcID, dstID),
+					})
+				}
 			}
 		}
 	}

@@ -487,6 +487,16 @@ type NPCErrandView struct {
 	ReunionLocationTranslations map[string]string `json:"reunion_location_translations,omitempty"`
 }
 
+// InitialNPCRelationSeed captures story-explicit initial NPC-to-NPC acquaintance seeded at spawn.
+type InitialNPCRelationSeed struct {
+	TargetNPCID         string `json:"target_npc_id"`
+	TargetNPCName       string `json:"target_npc_name,omitempty"`
+	AcquaintanceStatus  string `json:"acquaintance_status,omitempty"`
+	InitialAffinity     *int   `json:"initial_affinity,omitempty"`
+	InitialTrust        *int   `json:"initial_trust,omitempty"`
+	RelationshipSummary string `json:"relationship_summary,omitempty"`
+}
+
 type NPC struct {
 	ID                         string                     `json:"id"`
 	WorldID                    string                     `json:"world_id,omitempty"`
@@ -549,10 +559,11 @@ type NPC struct {
 	DepartedStarTimestamp      int64                  `json:"departed_star_timestamp,omitempty"`
 
 	// Backend-only transient fields populated on dynamic spawn or in-scene tracking.
-	InitialAcquaintanceStatus string                  `json:"-"`
-	InitialAffinity           *int                    `json:"-"`
-	InitialRelationshipFact   string                  `json:"-"`
-	InitialMutableAppearance  *MutableAppearanceState `json:"-"`
+	InitialAcquaintanceStatus string                   `json:"-"`
+	InitialAffinity           *int                     `json:"-"`
+	InitialRelationshipFact   string                   `json:"-"`
+	InitialNPCRelations       []InitialNPCRelationSeed `json:"-"`
+	InitialMutableAppearance  *MutableAppearanceState  `json:"-"`
 	NeglectRounds             int                     `json:"-"`
 	EngagedOrder              int64  `json:"-"`
 	DepartedFromLocation      string `json:"-"`
@@ -1072,6 +1083,79 @@ func (n NPC) AllNames() []string {
 		add(al)
 		add(extractShortNPCName(al))
 	}
+	for _, autoAl := range ExtractAutoSpokenAliases(n.Name, n.CanonicalName) {
+		add(autoAl)
+	}
+	return out
+}
+
+// ExtractAutoSpokenAliases extracts natural colloquial address aliases from descriptive
+// un-named NPC labels (e.g. "疑似箭匠學徒的裸身女子" -> ["箭匠學徒", "裸身女子", "學徒", "女子"])
+// while strictly excluding reserved anonymous player placeholders.
+func ExtractAutoSpokenAliases(names ...string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	reserved := map[string]bool{
+		"無名旅人": true, "nameless_traveler": true, "nameless traveler": true,
+		"旅人": true, "traveler": true, "traveller": true, "stranger": true, "路人": true,
+	}
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if len([]rune(v)) < 2 {
+			return
+		}
+		k := strings.ToLower(v)
+		if reserved[k] {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	roleSuffixes := []string{
+		"箭匠學徒", "學徒", "箭匠", "鐵匠", "工匠", "匠人", "掌櫃", "老闆娘", "老闆",
+		"劍士", "戰士", "女戰士", "男戰士", "衛兵", "守衛", "騎士", "法師", "魔法師", "牧師",
+		"商人", "吟遊詩人", "詩人", "獵人", "傭兵", "農夫", "盜賊", "小偷", "拾荒者",
+		"女精靈", "男精靈", "半精靈", "精靈", "矮人", "獸人", "龍裔",
+		"小女孩", "小男孩", "女孩", "男孩", "少女", "少年", "女子", "女人", "男子", "男人", "老者", "老人", "老婆婆", "老奶奶", "老爺爺",
+		"apprentice", "fletcher", "blacksmith", "artisan", "craftsman", "merchant", "guard", "knight", "woman", "man", "girl", "boy",
+	}
+	for _, raw := range names {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		short := extractShortNPCName(s)
+		if short != "" && short != s {
+			add(short)
+		}
+		cleaned := s
+		for _, pfx := range []string{"疑似", "好像是", "似乎是", "像是"} {
+			cleaned = strings.TrimPrefix(cleaned, pfx)
+		}
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned != "" && cleaned != s {
+			add(cleaned)
+		}
+		if idx := strings.Index(cleaned, "的"); idx > 0 {
+			left := strings.TrimSpace(cleaned[:idx])
+			right := strings.TrimSpace(cleaned[idx+len("的"):])
+			if left != "" {
+				add(left)
+			}
+			if right != "" {
+				add(right)
+			}
+		}
+		lowerClean := strings.ToLower(cleaned)
+		for _, suf := range roleSuffixes {
+			if strings.Contains(lowerClean, strings.ToLower(suf)) {
+				add(suf)
+			}
+		}
+	}
 	return out
 }
 
@@ -1422,79 +1506,87 @@ func (rc RoomContext) Clone() RoomContext {
 	}
 	out.NPCs = make([]NPC, len(rc.NPCs))
 	for i, npc := range rc.NPCs {
-		copied := npc
-		if len(npc.Translations) > 0 {
-			trCopy := make(map[string]string, len(npc.Translations))
-			for k, v := range npc.Translations {
-				trCopy[k] = v
-			}
-			copied.Translations = trCopy
-		}
-		if len(npc.BaseTranslations) > 0 {
-			btrCopy := make(map[string]string, len(npc.BaseTranslations))
-			for k, v := range npc.BaseTranslations {
-				btrCopy[k] = v
-			}
-			copied.BaseTranslations = btrCopy
-		}
-		if len(npc.AppearanceTranslations) > 0 {
-			atrCopy := make(map[string]string, len(npc.AppearanceTranslations))
-			for k, v := range npc.AppearanceTranslations {
-				atrCopy[k] = v
-			}
-			copied.AppearanceTranslations = atrCopy
-		}
-		if len(npc.Aliases) > 0 {
-			copied.Aliases = append([]string(nil), npc.Aliases...)
-		}
-		if len(npc.NameTimeline) > 0 {
-			ntCopy := make([]NPCIdentityTimelineEntry, len(npc.NameTimeline))
-			for idx, ent := range npc.NameTimeline {
-				ntCopy[idx] = ent
-				if len(ent.Translations) > 0 {
-					tCopy := make(map[string]string, len(ent.Translations))
-					for k, v := range ent.Translations {
-						tCopy[k] = v
-					}
-					ntCopy[idx].Translations = tCopy
-				}
-				if len(ent.Aliases) > 0 {
-					ntCopy[idx].Aliases = append([]string(nil), ent.Aliases...)
-				}
-			}
-			copied.NameTimeline = ntCopy
-		}
-		if len(npc.Avatars) > 0 {
-			copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
-		}
-		if len(npc.Anomalies) > 0 {
-			copied.Anomalies = append([]NPCAnomaly(nil), npc.Anomalies...)
-		}
-		if npc.PersonalityProfile != nil {
-			profCopy := *npc.PersonalityProfile
-			if len(npc.PersonalityProfile.Traits) > 0 {
-				profCopy.Traits = append([]string(nil), npc.PersonalityProfile.Traits...)
-			}
-			copied.PersonalityProfile = &profCopy
-		}
-		if npc.CharmProfile != nil {
-			charmCopy := *npc.CharmProfile
-			copied.CharmProfile = &charmCopy
-		}
-		if npc.MobilityProfile != nil {
-			mobCopy := *npc.MobilityProfile
-			copied.MobilityProfile = &mobCopy
-		}
-		copied.BaseAttributes = cloneCoreAttributes(npc.BaseAttributes)
-		copied.AppearanceProfile = cloneAppearanceProfile(npc.AppearanceProfile)
-		if npc.InitialAffinity != nil {
-			affCopy := *npc.InitialAffinity
-			copied.InitialAffinity = &affCopy
-		}
-		out.NPCs[i] = copied
+		out.NPCs[i] = npc.Clone()
 	}
 	out.LocationHistory = append([]string(nil), rc.LocationHistory...)
 	return out
+}
+
+// Clone returns a deep copy of an NPC so callers never share slice/map backing state.
+func (npc NPC) Clone() NPC {
+	copied := npc
+	if len(npc.Translations) > 0 {
+		trCopy := make(map[string]string, len(npc.Translations))
+		for k, v := range npc.Translations {
+			trCopy[k] = v
+		}
+		copied.Translations = trCopy
+	}
+	if len(npc.BaseTranslations) > 0 {
+		btrCopy := make(map[string]string, len(npc.BaseTranslations))
+		for k, v := range npc.BaseTranslations {
+			btrCopy[k] = v
+		}
+		copied.BaseTranslations = btrCopy
+	}
+	if len(npc.AppearanceTranslations) > 0 {
+		atrCopy := make(map[string]string, len(npc.AppearanceTranslations))
+		for k, v := range npc.AppearanceTranslations {
+			atrCopy[k] = v
+		}
+		copied.AppearanceTranslations = atrCopy
+	}
+	if len(npc.Aliases) > 0 {
+		copied.Aliases = append([]string(nil), npc.Aliases...)
+	}
+	if len(npc.InitialNPCRelations) > 0 {
+		copied.InitialNPCRelations = append([]InitialNPCRelationSeed(nil), npc.InitialNPCRelations...)
+	}
+	if len(npc.NameTimeline) > 0 {
+		ntCopy := make([]NPCIdentityTimelineEntry, len(npc.NameTimeline))
+		for idx, ent := range npc.NameTimeline {
+			ntCopy[idx] = ent
+			if len(ent.Translations) > 0 {
+				tCopy := make(map[string]string, len(ent.Translations))
+				for k, v := range ent.Translations {
+					tCopy[k] = v
+				}
+				ntCopy[idx].Translations = tCopy
+			}
+			if len(ent.Aliases) > 0 {
+				ntCopy[idx].Aliases = append([]string(nil), ent.Aliases...)
+			}
+		}
+		copied.NameTimeline = ntCopy
+	}
+	if len(npc.Avatars) > 0 {
+		copied.Avatars = append([]NPCAvatar(nil), npc.Avatars...)
+	}
+	if len(npc.Anomalies) > 0 {
+		copied.Anomalies = append([]NPCAnomaly(nil), npc.Anomalies...)
+	}
+	if npc.PersonalityProfile != nil {
+		profCopy := *npc.PersonalityProfile
+		if len(npc.PersonalityProfile.Traits) > 0 {
+			profCopy.Traits = append([]string(nil), npc.PersonalityProfile.Traits...)
+		}
+		copied.PersonalityProfile = &profCopy
+	}
+	if npc.CharmProfile != nil {
+		charmCopy := *npc.CharmProfile
+		copied.CharmProfile = &charmCopy
+	}
+	if npc.MobilityProfile != nil {
+		mobCopy := *npc.MobilityProfile
+		copied.MobilityProfile = &mobCopy
+	}
+	copied.BaseAttributes = cloneCoreAttributes(npc.BaseAttributes)
+	copied.AppearanceProfile = cloneAppearanceProfile(npc.AppearanceProfile)
+	if npc.InitialAffinity != nil {
+		affCopy := *npc.InitialAffinity
+		copied.InitialAffinity = &affCopy
+	}
+	return copied
 }
 
 // ActiveNPCs returns a copy of NPCs currently present in the active scene location.

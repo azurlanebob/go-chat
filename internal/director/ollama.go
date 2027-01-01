@@ -24,6 +24,8 @@ const (
 
 type ollamaThinkKey struct{}
 type ollamaFormatKey struct{}
+type ollamaTemperatureKey struct{}
+type ollamaRepeatPenaltyKey struct{}
 type gpuWaitNotifierKey struct{}
 
 // WithOllamaThink controls whether Ollama reasoning (think: true) is enabled for complex GM choreography
@@ -55,6 +57,36 @@ func OllamaFormatFromContext(ctx context.Context) any {
 		return nil
 	}
 	return ctx.Value(ollamaFormatKey{})
+}
+
+// WithOllamaTemperature sets a sampling temperature override on ctx for Ollama Complete calls.
+func WithOllamaTemperature(ctx context.Context, temp float64) context.Context {
+	return context.WithValue(ctx, ollamaTemperatureKey{}, temp)
+}
+
+func ollamaTemperatureFromContext(ctx context.Context) float64 {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(ollamaTemperatureKey{}).(float64); ok {
+		return v
+	}
+	return 0
+}
+
+// WithOllamaRepeatPenalty sets a repeat_penalty override on ctx for Ollama Complete calls.
+func WithOllamaRepeatPenalty(ctx context.Context, penalty float64) context.Context {
+	return context.WithValue(ctx, ollamaRepeatPenaltyKey{}, penalty)
+}
+
+func ollamaRepeatPenaltyFromContext(ctx context.Context) float64 {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(ollamaRepeatPenaltyKey{}).(float64); ok {
+		return v
+	}
+	return 0
 }
 
 // WithGPUWaitNotifier attaches a callback invoked immediately before waiting on the distributed VRAM lock.
@@ -282,6 +314,14 @@ func (o *OllamaProvider) Complete(ctx context.Context, systemPrompt, userPrompt 
 		cancel()
 	}()
 
+	options := map[string]any{
+		"temperature": ollamaTemperatureFromContext(ctx),
+		"num_ctx":     8192,
+		"num_predict": 768,
+	}
+	if rp := ollamaRepeatPenaltyFromContext(ctx); rp > 0 {
+		options["repeat_penalty"] = rp
+	}
 	payload := map[string]any{
 		"model":  o.model,
 		"stream": false,
@@ -290,11 +330,7 @@ func (o *OllamaProvider) Complete(ctx context.Context, systemPrompt, userPrompt 
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
-		"options": map[string]any{
-			"temperature": 0,
-			"num_ctx":     8192,
-			"num_predict": 768,
-		},
+		"options": options,
 	}
 	if format := OllamaFormatFromContext(ctx); format != nil {
 		payload["format"] = format
@@ -376,9 +412,10 @@ func (o *OllamaProvider) StreamTurn(ctx context.Context, room domain.RoomContext
 			{"role": "user", "content": userPrompt},
 		},
 		"options": map[string]any{
-			"temperature": 0.6,
-			"num_ctx":     8192,
-			"num_predict": 512,
+			"temperature":    0.6,
+			"repeat_penalty": 1.15,
+			"num_ctx":        8192,
+			"num_predict":    512,
 		},
 	}
 
