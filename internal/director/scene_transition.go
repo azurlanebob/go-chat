@@ -41,10 +41,12 @@ type SpawnedNPCSpec struct {
 	BaseAllure                int               `json:"base_allure,omitempty"`
 	BasePresence              int               `json:"base_presence,omitempty"`
 	BaseThreat                int               `json:"base_threat,omitempty"`
-	InitialAcquaintanceStatus string            `json:"initial_acquaintance_status,omitempty"`
-	InitialAffinity           *int              `json:"initial_affinity,omitempty"`
-	InitialRelationshipFact   string            `json:"initial_relationship_fact,omitempty"`
-	Traits                    []string          `json:"traits"`
+	InitialAcquaintanceStatus string                          `json:"initial_acquaintance_status,omitempty"`
+	InitialAffinity           *int                            `json:"initial_affinity,omitempty"`
+	InitialRelationshipFact   string                          `json:"initial_relationship_fact,omitempty"`
+	InitialNPCRelations       []domain.InitialNPCRelationSeed `json:"initial_npc_relations,omitempty"`
+	Aliases                   []string                        `json:"aliases,omitempty"`
+	Traits                    []string                        `json:"traits"`
 }
 
 type SceneTransitionDelta struct {
@@ -209,13 +211,23 @@ func BuildSceneTransitionPrompts(
 	latestContent string,
 ) (string, string) {
 	wp := domain.DefaultMedievalWorldPack()
-	return BuildSceneTransitionPromptsWithWorld(rc, history, latestContent, &wp)
+	return BuildSceneTransitionPromptsWithWorldAndRoster(rc, history, latestContent, nil, &wp)
 }
 
 func BuildSceneTransitionPromptsWithWorld(
 	rc domain.RoomContext,
 	history []domain.Message,
 	latestContent string,
+	wp *domain.WorldPack,
+) (string, string) {
+	return BuildSceneTransitionPromptsWithWorldAndRoster(rc, history, latestContent, nil, wp)
+}
+
+func BuildSceneTransitionPromptsWithWorldAndRoster(
+	rc domain.RoomContext,
+	history []domain.Message,
+	latestContent string,
+	worldNPCs []domain.NPC,
 	wp *domain.WorldPack,
 ) (string, string) {
 	worldLabel := "多題材動態敘事世界"
@@ -255,15 +267,20 @@ func BuildSceneTransitionPromptsWithWorld(
    - weather 若有變化，優先使用標準天候：「晴朗微風」、「陰雲密佈」、「微風轉涼」、「狂風呼嘯」、「細雨綿綿」、「傾盆大雨」、「雷鳴暴雨」、「暴風驟雨」、「薄霧瀰漫」、「濃霧瀰漫」、「初雪飄落」、「大雪紛飛」、「狂風暴雪」（或留空 ""）；如有明確持續長度可填入 weather_duration_minutes（否則填 0）。
 3. time_of_day 僅允許使用：「清晨」、「正午」、「黃昏」、「深夜」或 ""。
 4. 動態建立與跨場景指代（spawned_npcs / reactivated_npc_ids）：
-   - 先檢查「同區近期互動或暫時離場的 NPC」名單：若玩家描述的對象（如「精靈依然在門口等」）其實是名單中既有的 NPC（例如「美麗的精靈」），**嚴禁建立重複新角**，請將該既有 NPC 的 id 填入 reactivated_npc_ids（若玩家有對話或等候回應，亦將其名稱填入 engaged_npc_names / responding_npc_names），spawned_npcs 留空 []！
-   - 只有在確認該人物／生物尚未存在於「目前在場 NPC」與「暫時離場 NPC」名單時，才建立新項目填入 spawned_npcs！
-   - **重要補建規則**：即使某位人物在前幾輪「最近對話」中已經被提及過、但尚未列於「目前在場／暫時離場」名單中，只要本輪玩家對其打招呼、搭話、互動或等待回應，都**必須**立即為其建立 spawned_npcs，並將其名稱填入 engaged_npc_names！
+   - **禁止使用「無名旅人」或「旅人」作為 NPC 名稱**：嚴禁將任何 NPC 命名為「無名旅人」、「Nameless Traveler」或單純「旅人」（這些是玩家匿名專用標籤）。當新登場的智慧 NPC 尚未自報真名時，必須依據「當前場景＋肉眼可見外貌／當下行為」推測出一個具區辨度的稱呼（例如在造箭場遇到剛停下手邊工作的裸身女子 ➔「疑似箭匠學徒的裸身女子」，canonical_name 填 "Bare-bodied Woman Suspected to Be a Fletcher's Apprentice"），同時不要把未揭露的隱藏職業寫成確定事實；並可於 aliases 附上 2–4 個自然口語簡稱（例如 ["箭匠學徒", "裸身女子", "學徒"]），方便玩家直接對話或 @ 點名。
+   - **口頭提及／打聽不在場人物 ≠ 人物到場（嚴禁瞬移或建出分身）**：
+     - 檢查「本場景近期互動或暫時離場的 NPC」名單：唯有故事明確寫出該名原屬本場景的人物實際回到現場／重新現身時，才將其 id 填入 reactivated_npc_ids。
+     - 檢查「世界其他地點已知人物」名單：如果玩家只是在對話中**口頭呼喊、打聽、回憶或轉述**不在本場景的人物（例如在造箭場喊「馬拉你在這嗎？」、「你知道馬拉在哪裡嗎？」、「剛馬拉給了我一把弓」），**嚴禁**將該不在場 NPC 填入 reactivated_npc_ids 瞬移過來，也**嚴禁**在 spawned_npcs 建出同名分身！唯有玩家或旁白明確描寫對方真的走進或抵達本場景時才處理到場。
+   - 只有在確認該人物／生物尚未存在於「目前在場」、「本場景離場」與「世界其他地點已知人物」名單時，才建立新項目填入 spawned_npcs！
+   - **重要補建規則**：即使某位新登場人物在前幾輪「最近對話」中已經被提及過、但尚未建檔於任何已知 NPC 名單中，只要本輪玩家對其打招呼、搭話、互動或等待回應，都**必須**立即為其建立 spawned_npcs，並將其名稱填入 engaged_npc_names！
    - **智慧能力 vs 外觀形態（徹底解耦）**：
      - **凡俗非智慧生物／動物（creature）**：若登場對象是無智慧的普通動物、寵物、坐騎或野獸（如狗、馬、普通野狼），必須設 entity_kind="creature"、can_speak=false、race 填入對應生物種族（「狗」／「馬」／「野獸」），rpg_class 留空 ""，絕不可填「人類」！outward_demeanor 填純感官外在習性（如「豎耳低鳴、夾尾警戒」），inner_motivation 填極簡非擬人化動物本能（如 "guarded of unfamiliar scent; seeks food"）。
      - **非人形智慧存在（sentient + can_speak=true）**：若登場對象外貌非人形（如狼形風精靈、會說話的元素靈體或奇幻異獸），但具備智慧與說話能力，必須設 entity_kind="sentient"、can_speak=true、race 填入其真實奇幻種族（如「風精靈」），不可誤設為啞巴 creature，且 appearance_seed_en 與 initial_attire_en 必須忠實描寫其非人形／靈體形態，嚴禁硬塞 "humanoid"、"woman/man" 或人類服飾！
    - **常駐居民 vs 流動過客（mobility）**：動態登場的酒客、路人、旅人、街頭動物一律設 mobility="transient"（僅表示臨時相遇、非固定駐點或未同行，不會憑空倒數消失），並依情境填入 active_time_slots（例如酒客主要活躍於 ["黃昏","深夜"]，日常路人或動物可填 ["清晨","正午","黃昏","深夜"]）；僅與特定據點永久綁定的核心店主／鐵匠等設 "anchored"。
    - **體型結構與外顯氣場（gender / body_type / size_tier / base_*）**：填入正確性別（人類／類人優先 "female" / "male"，非二元或動物可填 "neutral"）、外觀體格 body_type（如 "slender" / "muscular" / "heavy" / "stocky"）與體型尺度 size_tier（僅限 "tiny" / "small" / "medium" / "large" / "huge" / "colossal"；熊、獅子、重型戰馬等大型猛獸設 "large" 以上，飛龍／巨龍／古龍設 "huge" 或 "colossal"）。可選填 base_allure、base_presence、base_threat (0-100)；無關或預設時填 0 交由系統依種族基準推算。
-   - **故事專屬關係初始化（initial_acquaintance_status / initial_affinity / initial_relationship_fact）**：若故事或玩家脈絡明確新登場了「親人、摯友、昔日恩師、家族世仇、青梅竹馬」等既有關係人物（例如重病的父親、多年不見的姊妹、誓死追殺的宿敵），必須依脈絡填入 initial_acquaintance_status（"stranger" / "met" / "familiar" / "trusted"）、initial_affinity (-100..100，親近家人可填 50..85、宿敵可填 -80..-40）與簡短事實（例如「是對方的親生父親，多年相依為命」）；嚴禁把所有人都初始化為好感 0 的陌生人！無關新陌生人則留空 "" / 0 / null。
+   - **故事專屬關係初始化（玩家關係 initial_* ＋ NPC 之間關係 initial_npc_relations）**：
+     - 若故事或玩家脈絡明確新登場了與玩家本就認識的「親人、摯友、昔日恩師、家族世仇、青梅竹馬」等既有關係人物（例如重病的父親、多年不見的姊妹、誓死追殺的宿敵），必須依脈絡填入 initial_acquaintance_status（"stranger" / "met" / "familiar" / "trusted"）、initial_affinity (-100..100，親近家人可填 50..85、宿敵可填 -80..-40）與簡短事實（例如「是對方的親生父親，多年相依為命」）；無關新陌生人則留空 "" / 0 / null。
+     - 若玩家發言或旁白在該新角登場時**明確交代**其與「世界其他地點已知人物」原本就相識（例如「造箭場的女子其實是馬拉的學徒／妹妹」、「她笑著問我是不是馬拉派來的」），請在 initial_npc_relations 填入目標既有 NPC 的 target_npc_id、acquaintance_status（"acquainted" / "familiar" / "trusted" / "hostile"）、initial_affinity 與 1 句關係摘要。**嚴格防錯規則**：若玩家只是問「馬拉你在這嗎？」、「妳有見過馬拉嗎？」而故事**沒有交代**新角認識馬拉，initial_npc_relations 必須留空 []！
    - **複數群體描述預設建立 1 位代表性 NPC**，唯有玩家明確分別描寫不同個體時才各自建檔。
    - %s，且不可預先填入玩家秘密姓名、年齡或隱藏能力（即使建立親人，也只能記彼此關係定位，不可在未知名字時泄露未公開本名）。
 5. engaged_npc_names：若玩家本輪發言明確向目前未互動（passive）的現場 NPC 或剛登場的新 NPC 主動搭話、走過去遞東西、問候或互動，請將該 NPC 名稱填入 engaged_npc_names；若玩家只是「注意到／看了看」或僅向其他人打聽對方而尚未直接與對方交談，則不要填入（讓旁白帶過即可）。
@@ -288,8 +305,9 @@ func BuildSceneTransitionPromptsWithWorld(
   "responding_npc_names": [],
   "spawned_npcs": [
     {
-      "name": "稱呼",
-      "canonical_name": "English canonical name or title (e.g. Beautiful Elf, Wandering Merchant · Gareth)",
+      "name": "場景觀察稱呼或真名（嚴禁填 無名旅人／旅人；未報真名請填如「疑似箭匠學徒的裸身女子」）",
+      "canonical_name": "English canonical name or inferred descriptor (NEVER 'Nameless Traveler' or 'Traveler')",
+      "aliases": ["選填自然口語別名，如 箭匠學徒、裸身女子"],
       "race": "%s",
       "gender": "female|male|neutral",
       "body_type": "slender|average|athletic|muscular|heavy",
@@ -320,22 +338,27 @@ func BuildSceneTransitionPromptsWithWorld(
       "initial_acquaintance_status": "",
       "initial_affinity": 0,
       "initial_relationship_fact": "",
+      "initial_npc_relations": [],
       "traits": ["沉穩", "謹慎"]
     }
   ]
 }`, worldLabel, worldRules, forbiddenHint, sampleRace, sampleClass)
 
 	var ub strings.Builder
+	curLoc := fallbackStr(rc.Scene.Location, defaultLoc)
 	ub.WriteString(fmt.Sprintf("【當前場景快照】地點=%s；天氣=%s；時辰=%s；氛圍=%s\n",
-		fallbackStr(rc.Scene.Location, defaultLoc),
+		curLoc,
 		fallbackStr(rc.Scene.Weather, "晴朗微風"),
 		fallbackStr(rc.Scene.TimeOfDay, "黃昏"),
 		fallbackStr(rc.Scene.Atmosphere, "平靜"),
 	))
 	ub.WriteString("【目前在場 NPC】\n")
 	presentCount := 0
-	var departed []domain.NPC
+	var sameLocDeparted []domain.NPC
+	var elsewhereKnown []domain.NPC
+	seenWorldID := make(map[string]bool, len(rc.NPCs)+len(worldNPCs))
 	for _, npc := range rc.NPCs {
+		seenWorldID[npc.ID] = true
 		if !npc.IsAliveAt(rc.Scene.StarTimestamp) {
 			continue
 		}
@@ -347,20 +370,43 @@ func BuildSceneTransitionPromptsWithWorld(
 			}
 			mob := fallbackStr(npc.Mobility, domain.NPCMobilityAnchored)
 			ub.WriteString(fmt.Sprintf("- id=%q name=%q canonical_name=%q kind=%s race=%s mobility=%s home=%s state=%s appearance=%q\n",
-				npc.ID, npc.Name, npc.DisplayCanonicalName(), npc.EffectiveEntityKind(), npc.Race, mob, fallbackStr(npc.HomeLocation, rc.Scene.Location), stateLabel, npc.AppearanceSummary))
+				npc.ID, npc.Name, npc.DisplayCanonicalName(), npc.EffectiveEntityKind(), npc.Race, mob, fallbackStr(npc.HomeLocation, curLoc), stateLabel, npc.AppearanceSummary))
 		} else {
-			departed = append(departed, npc)
+			lastLoc := fallbackStr(npc.DepartedFromLocation, fallbackStr(npc.Location, npc.HomeLocation))
+			if lastLoc == "" || LocationsMatch(lastLoc, curLoc) {
+				sameLocDeparted = append(sameLocDeparted, npc)
+			} else {
+				elsewhereKnown = append(elsewhereKnown, npc)
+			}
 		}
+	}
+	for _, wn := range worldNPCs {
+		if wn.ID == "" || seenWorldID[wn.ID] || !wn.IsAliveAt(rc.Scene.StarTimestamp) {
+			continue
+		}
+		if rc.Scene.StarTimestamp > 0 && wn.IsDynamic && wn.DiscoveredStarTimestamp > rc.Scene.StarTimestamp {
+			continue
+		}
+		seenWorldID[wn.ID] = true
+		elsewhereKnown = append(elsewhereKnown, wn)
 	}
 	if presentCount == 0 {
 		ub.WriteString("- （無）\n")
 	}
-	if len(departed) > 0 {
-		ub.WriteString("【同區近期互動或暫時離場的 NPC（若故事指涉他們，請填入 reactivated_npc_ids 勿重複建檔）】\n")
-		for _, npc := range departed {
-			lastLoc := fallbackStr(npc.Location, fallbackStr(npc.HomeLocation, rc.Scene.Location))
+	if len(sameLocDeparted) > 0 {
+		ub.WriteString("【本場景近期互動或暫時離場的 NPC（僅當對方實際重新現身本場景時才填入 reactivated_npc_ids；僅口頭提及請勿喚醒）】\n")
+		for _, npc := range sameLocDeparted {
+			lastLoc := fallbackStr(npc.Location, fallbackStr(npc.HomeLocation, curLoc))
 			ub.WriteString(fmt.Sprintf("- id=%q name=%q canonical_name=%q kind=%s race=%s last_location=%s appearance=%q\n",
 				npc.ID, npc.Name, npc.DisplayCanonicalName(), npc.EffectiveEntityKind(), npc.Race, lastLoc, npc.AppearanceSummary))
+		}
+	}
+	if len(elsewhereKnown) > 0 {
+		ub.WriteString("【世界其他地點已知人物（目前不在本場景！嚴禁因口頭詢問/提及而填入 reactivated_npc_ids 或重複建檔；唯有明確交代新角原本就認識對方時才可於 initial_npc_relations 關聯 ID）】\n")
+		for _, npc := range elsewhereKnown {
+			lastLoc := fallbackStr(npc.Location, npc.HomeLocation)
+			ub.WriteString(fmt.Sprintf("- id=%q name=%q canonical_name=%q kind=%s race=%s class=%q location=%s appearance=%q\n",
+				npc.ID, npc.Name, npc.DisplayCanonicalName(), npc.EffectiveEntityKind(), npc.Race, npc.RPGClass, lastLoc, npc.AppearanceSummary))
 		}
 	}
 
@@ -371,7 +417,11 @@ func BuildSceneTransitionPromptsWithWorld(
 			start = len(history) - 6
 		}
 		for _, m := range history[start:] {
-			ub.WriteString(fmt.Sprintf("[%s]: %s\n", m.SenderType, truncateRunes(m.Content, 120)))
+			locTag := ""
+			if m.SceneSnapshot != nil && strings.TrimSpace(m.SceneSnapshot.Location) != "" {
+				locTag = "@" + strings.TrimSpace(m.SceneSnapshot.Location) + " "
+			}
+			ub.WriteString(fmt.Sprintf("[%s%s]: %s\n", locTag, m.SenderType, truncateRunes(m.EffectiveText(), 120)))
 		}
 	}
 	ub.WriteString(fmt.Sprintf("\n【本輪玩家最新發言】\n%s\n", latestContent))
@@ -853,7 +903,7 @@ func ApplySceneTransitionToRoom(
 	advanceClock bool,
 ) (sceneChanged bool, newlySpawned []domain.NPC, npcChanged bool) {
 	wp := domain.DefaultMedievalWorldPack()
-	return ApplySceneTransitionToRoomWithWorld(rc, delta, content, starTs, cal, advanceClock, &wp)
+	return ApplySceneTransitionToRoomWithWorldAndRoster(rc, delta, content, starTs, cal, advanceClock, nil, &wp)
 }
 
 func ApplySceneTransitionToRoomWithWorld(
@@ -863,6 +913,19 @@ func ApplySceneTransitionToRoomWithWorld(
 	starTs int64,
 	cal domain.CalendarConfig,
 	advanceClock bool,
+	wp *domain.WorldPack,
+) (sceneChanged bool, newlySpawned []domain.NPC, npcChanged bool) {
+	return ApplySceneTransitionToRoomWithWorldAndRoster(rc, delta, content, starTs, cal, advanceClock, nil, wp)
+}
+
+func ApplySceneTransitionToRoomWithWorldAndRoster(
+	rc *domain.RoomContext,
+	delta *SceneTransitionDelta,
+	content string,
+	starTs int64,
+	cal domain.CalendarConfig,
+	advanceClock bool,
+	worldNPCs []domain.NPC,
 	wp *domain.WorldPack,
 ) (sceneChanged bool, newlySpawned []domain.NPC, npcChanged bool) {
 	if rc == nil || delta == nil {
@@ -1008,6 +1071,7 @@ func ApplySceneTransitionToRoomWithWorld(
 	}
 
 	// Cross-scene coreference reactivation: move existing NPCs referenced by delta.ReactivatedNPCIDs
+	// ONLY when they belong to this scene or explicitly arrived/appeared here (never teleport absent NPCs on mere inquiry/mention).
 	if len(delta.ReactivatedNPCIDs) > 0 {
 		reactSet := make(map[string]bool, len(delta.ReactivatedNPCIDs))
 		for _, id := range delta.ReactivatedNPCIDs {
@@ -1020,10 +1084,21 @@ func ApplySceneTransitionToRoomWithWorld(
 			if !reactSet[npc.ID] || !npc.IsAliveAt(starTs) {
 				continue
 			}
+			lastLoc := fallbackStr(npc.Location, npc.HomeLocation)
+			if npc.EffectiveMobility() == domain.NPCMobilityAnchored && npc.HomeLocation != "" {
+				lastLoc = npc.HomeLocation
+			}
+			remoteLocMismatch := lastLoc != "" && targetLoc != "" && !LocationsMatch(lastLoc, targetLoc)
+			if remoteLocMismatch && !hasExplicitArrivalCueForNPC(content, *npc) {
+				continue
+			}
+			if npc.EffectiveMobility() == domain.NPCMobilityAnchored && npc.HomeLocation != "" && !LocationsMatch(npc.HomeLocation, targetLoc) && !locationChanged {
+				continue
+			}
 			npc.ClearDepartureState()
 			npc.IsActive = true
 			npc.Location = targetLoc
-			if npc.IsDynamic {
+			if npc.IsDynamic && npc.EffectiveMobility() != domain.NPCMobilityAnchored {
 				npc.HomeLocation = targetLoc
 			}
 			if npc.EffectiveMobility() == domain.NPCMobilityTransient && starTs > 0 {
@@ -1048,37 +1123,88 @@ func ApplySceneTransitionToRoomWithWorld(
 				break
 			}
 			name := strings.TrimSpace(spec.Name)
-			if name == "" || isNarrativeClauseNotNPCName(name) || isOutOfWorldTextWithWorld(name, wp) || isOutOfWorldTextWithWorld(spec.RPGClass, wp) || isOutOfWorldTextWithWorld(spec.Race, wp) || isOutOfWorldTextWithWorld(spec.PersonaPrompt, wp) || isOutOfWorldTextWithWorld(spec.AppearanceSummary, wp) {
+			if isReservedPlayerOrGenericNPCName(name, wp) {
+				synthZH, synthEN := synthesizeContextualNPCName(spec, targetLoc, wp)
+				if synthZH != "" {
+					name = synthZH
+					spec.Name = synthZH
+				}
+				if isReservedPlayerOrGenericNPCName(spec.CanonicalName, wp) || strings.TrimSpace(spec.CanonicalName) == "" {
+					spec.CanonicalName = synthEN
+				}
+			} else if isReservedPlayerOrGenericNPCName(spec.CanonicalName, wp) {
+				_, synthEN := synthesizeContextualNPCName(spec, targetLoc, wp)
+				spec.CanonicalName = synthEN
+			}
+			if name == "" || isReservedPlayerOrGenericNPCName(name, wp) || isNarrativeClauseNotNPCName(name) || isOutOfWorldTextWithWorld(name, wp) || isOutOfWorldTextWithWorld(spec.RPGClass, wp) || isOutOfWorldTextWithWorld(spec.Race, wp) || isOutOfWorldTextWithWorld(spec.PersonaPrompt, wp) || isOutOfWorldTextWithWorld(spec.AppearanceSummary, wp) {
 				continue
 			}
 			// Check exact/class match AND cross-scene coreference against ALL room NPCs (including departed/inactive)
 			if idx := findMatchingNPCIndex(rc.NPCs, name, targetLoc, spec.RPGClass); idx >= 0 {
-				if rc.NPCs[idx].IsAliveAt(starTs) && (!rc.NPCs[idx].IsActive || !LocationsMatch(rc.NPCs[idx].Location, targetLoc)) {
-					rc.NPCs[idx].ClearDepartureState()
-					rc.NPCs[idx].IsActive = true
-					rc.NPCs[idx].Location = targetLoc
-					if rc.NPCs[idx].IsDynamic {
-						rc.NPCs[idx].HomeLocation = targetLoc
+				ex := &rc.NPCs[idx]
+				exLoc := fallbackStr(ex.Location, ex.HomeLocation)
+				if ex.EffectiveMobility() == domain.NPCMobilityAnchored && ex.HomeLocation != "" {
+					exLoc = ex.HomeLocation
+				}
+				remoteMismatch := exLoc != "" && targetLoc != "" && !LocationsMatch(exLoc, targetLoc)
+				if ex.IsAliveAt(starTs) && (!remoteMismatch || hasExplicitArrivalCueForNPC(content, *ex)) {
+					if !ex.IsActive || !LocationsMatch(ex.Location, targetLoc) {
+						ex.ClearDepartureState()
+						ex.IsActive = true
+						ex.Location = targetLoc
+						if ex.IsDynamic && ex.EffectiveMobility() != domain.NPCMobilityAnchored {
+							ex.HomeLocation = targetLoc
+						}
+						npcChanged = true
+					}
+				}
+				continue
+			}
+			if idx := findCoreferentNPCIndex(rc.NPCs, name, spec, targetLoc, wp); idx >= 0 {
+				ex := &rc.NPCs[idx]
+				exLoc := fallbackStr(ex.Location, ex.HomeLocation)
+				if ex.EffectiveMobility() == domain.NPCMobilityAnchored && ex.HomeLocation != "" {
+					exLoc = ex.HomeLocation
+				}
+				remoteMismatch := exLoc != "" && targetLoc != "" && !LocationsMatch(exLoc, targetLoc)
+				if ex.IsAliveAt(starTs) && (!remoteMismatch || hasExplicitArrivalCueForNPC(content, *ex)) {
+					ex.ClearDepartureState()
+					ex.IsActive = true
+					ex.Location = targetLoc
+					if ex.IsDynamic && ex.EffectiveMobility() != domain.NPCMobilityAnchored {
+						ex.HomeLocation = targetLoc
+					}
+					if isNPCAliasInList(*ex, delta.EngagedNPCNames) {
+						ex.IsEngaged = true
+						ex.EngagedOrder = nextNPCEngagedOrder()
 					}
 					npcChanged = true
 				}
 				continue
 			}
-			if idx := findCoreferentNPCIndex(rc.NPCs, name, spec, targetLoc, wp); idx >= 0 {
-				if rc.NPCs[idx].IsAliveAt(starTs) {
-					rc.NPCs[idx].ClearDepartureState()
-					rc.NPCs[idx].IsActive = true
-					rc.NPCs[idx].Location = targetLoc
-					if rc.NPCs[idx].IsDynamic {
-						rc.NPCs[idx].HomeLocation = targetLoc
+			// World-wide deduplication across all rooms in world_id to prevent clone spawns
+			if len(worldNPCs) > 0 {
+				if wIdx := findMatchingNPCIndex(worldNPCs, name, targetLoc, spec.RPGClass); wIdx >= 0 {
+					wn := worldNPCs[wIdx]
+					wnLoc := fallbackStr(wn.Location, wn.HomeLocation)
+					remoteMismatch := wnLoc != "" && targetLoc != "" && !LocationsMatch(wnLoc, targetLoc)
+					if remoteMismatch && !hasExplicitArrivalCueForNPC(content, wn) {
+						continue
 					}
-					if isNPCAliasInList(rc.NPCs[idx], delta.EngagedNPCNames) {
-						rc.NPCs[idx].IsEngaged = true
-						rc.NPCs[idx].EngagedOrder = nextNPCEngagedOrder()
+					if wn.IsAliveAt(starTs) && (wn.DiscoveredStarTimestamp == 0 || wn.DiscoveredStarTimestamp <= starTs) {
+						attached := wn.Clone()
+						attached.ClearDepartureState()
+						attached.IsActive = true
+						attached.Location = targetLoc
+						if isNPCAliasInList(attached, delta.EngagedNPCNames) || isNPCAliasInList(attached, delta.RespondingNPCNames) {
+							attached.IsEngaged = true
+							attached.EngagedOrder = nextNPCEngagedOrder()
+						}
+						rc.NPCs = append(rc.NPCs, attached)
+						npcChanged = true
 					}
-					npcChanged = true
+					continue
 				}
-				continue
 			}
 
 			npcID := "npc-dyn-" + strings.ToLower(domain.NewULID())
@@ -1185,12 +1311,16 @@ func ApplySceneTransitionToRoomWithWorld(
 				initAttireEN = strings.Join(mutCues, ", ")
 			}
 
+			initNPCRels := resolveSpawnedInitialNPCRelations(spec.InitialNPCRelations, npcID, rc.NPCs, worldNPCs, starTs)
+			autoAliases := buildCombinedSpawnAliases(name, canonicalName, spec.Aliases)
+
 			newNPC := domain.NPC{
 				ID:                        npcID,
 				WorldID:                   worldID,
 				CanonicalName:             canonicalName,
 				Name:                      name,
 				Translations:              npcTranslations,
+				Aliases:                   autoAliases,
 				Race:                      resolvedRace,
 				Gender:                    resolvedGender,
 				BodyType:                  resolvedBodyType,
@@ -1236,6 +1366,7 @@ func ApplySceneTransitionToRoomWithWorld(
 				InitialAcquaintanceStatus: initAcq,
 				InitialAffinity:           initAff,
 				InitialRelationshipFact:   initRelFact,
+				InitialNPCRelations:       initNPCRels,
 			}
 			AssignNPCAgeAndLifespan(&newNPC, spec.Age, starTs, personalitySeed, wp)
 			for i := range newNPC.Anomalies {
@@ -1365,12 +1496,24 @@ func ApplyNPCScheduleAndLocationFilterWithTimeline(
 
 	for i := range rc.NPCs {
 		npc := &rc.NPCs[i]
-		// Normalize legacy dynamic creature records (e.g. "小白狗" previously tagged as human)
-		if npc.IsDynamic && strings.TrimSpace(npc.EntityKind) == "" {
-			if isCreature, cRace := inferCreatureFromText(npc.Name+" "+npc.AppearanceSummary, wp); isCreature {
+		// Normalize legacy dynamic creature records (e.g. "小白狗" with race="犬類" / entity_kind="" or mis-tagged sentient)
+		if npc.IsDynamic {
+			rawRace := strings.TrimSpace(npc.Race)
+			rawKind := strings.TrimSpace(npc.EntityKind)
+			if rawKind == "" {
+				if isCreature, cRace := inferCreatureFromText(npc.Name+" "+rawRace+" "+npc.AppearanceSummary, wp); isCreature {
+					npc.EntityKind = domain.NPCEntityKindCreature
+					npc.CanSpeak = domain.BoolPtr(false)
+					if cRace != "" {
+						npc.Race = cRace
+					}
+					npc.RPGClass = ""
+				}
+			} else if strings.EqualFold(rawRace, "犬類") || strings.EqualFold(rawRace, "canine") ||
+				(wp != nil && wp.IsCreatureRace(rawRace) && npc.EffectiveEntityKind() != domain.NPCEntityKindCreature) {
 				npc.EntityKind = domain.NPCEntityKindCreature
 				npc.CanSpeak = domain.BoolPtr(false)
-				if cRace != "" {
+				if _, cRace := inferCreatureFromText(npc.Name+" "+rawRace+" "+npc.AppearanceSummary, wp); cRace != "" {
 					npc.Race = cRace
 				}
 				npc.RPGClass = ""
@@ -1730,7 +1873,7 @@ func inferCreatureFromText(text string, wp *domain.WorldPack) (bool, string) {
 			beastLabel = r.Label
 		}
 	}
-	for _, kw := range []string{"小白狗", "白狗", "黑狗", "黃狗", "小狗", "獵犬", "牧羊犬", "狗", "hound", "puppy", "dog"} {
+	for _, kw := range []string{"小白狗", "白狗", "黑狗", "黃狗", "小狗", "獵犬", "牧羊犬", "犬類", "狗", "hound", "puppy", "dog", "canine"} {
 		if strings.Contains(lower, kw) {
 			return true, dogLabel
 		}
@@ -2223,4 +2366,230 @@ func normalizeCompanionTier(raw, mobility, entityKind, acqStatus string) string 
 		return domain.CompanionTierBonded
 	}
 	return domain.CompanionTierQuest
+}
+
+func isReservedPlayerOrGenericNPCName(raw string, wp *domain.WorldPack) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "無名旅人", "nameless_traveler", "nameless traveler", "nameless", "旅人", "traveler", "traveller", "stranger", "路人", "unknown":
+		return true
+	}
+	if wp != nil {
+		for _, lbl := range []string{wp.DefaultActorLabel, wp.DefaultActorLabelEN, wp.DefaultOriginLabel, wp.DefaultOriginLabelEN} {
+			t := strings.TrimSpace(lbl)
+			if t != "" && strings.EqualFold(s, t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func synthesizeContextualNPCName(spec SpawnedNPCSpec, targetLoc string, wp *domain.WorldPack) (string, string) {
+	loc := strings.TrimSpace(targetLoc)
+	app := strings.TrimSpace(spec.AppearanceSummary)
+	rpgClass := strings.TrimSpace(spec.RPGClass)
+	combined := strings.ToLower(app + " " + spec.AppearanceSeedEN + " " + spec.PersonaPrompt + " " + spec.Gender)
+
+	noun := "身影"
+	nounEN := "Figure"
+	isFemale := strings.Contains(combined, "女") || strings.Contains(combined, "female") || strings.Contains(combined, "woman") || strings.Contains(combined, "girl")
+	isMale := !isFemale && (strings.Contains(combined, "男") || strings.Contains(combined, "male") || strings.Contains(combined, "man") || strings.Contains(combined, "boy"))
+	if isFemale {
+		noun = "女子"
+		nounEN = "Woman"
+	} else if isMale {
+		noun = "男子"
+		nounEN = "Man"
+	}
+
+	appMod := ""
+	appModEN := ""
+	if strings.Contains(combined, "未穿") || strings.Contains(combined, "裸") || strings.Contains(combined, "赤裸") || strings.Contains(combined, "naked") || strings.Contains(combined, "nude") {
+		appMod = "裸身"
+		appModEN = "Bare-bodied "
+	} else if strings.Contains(combined, "斗篷") || strings.Contains(combined, "cloak") {
+		appMod = "披斗篷的"
+		appModEN = "Cloaked "
+	} else if strings.Contains(combined, "圍裙") || strings.Contains(combined, "apron") {
+		appMod = "繫圍裙的"
+		appModEN = "Aproned "
+	} else if strings.Contains(combined, "傷") || strings.Contains(combined, "血") {
+		appMod = "帶傷的"
+		appModEN = "Wounded "
+	}
+
+	if rpgClass != "" && !isReservedPlayerOrGenericNPCName(rpgClass, wp) {
+		zh := fmt.Sprintf("疑似%s的%s%s", rpgClass, appMod, noun)
+		en := fmt.Sprintf("%s%s Suspected to Be a %s", appModEN, nounEN, rpgClass)
+		if isPureASCII(rpgClass) {
+			en = fmt.Sprintf("%s%s (%s?)", appModEN, nounEN, rpgClass)
+		}
+		return zh, strings.TrimSpace(en)
+	}
+	if loc != "" {
+		zh := fmt.Sprintf("%s的%s%s", loc, fallbackStr(appMod, "陌生"), noun)
+		en := fmt.Sprintf("%s%s at %s", fallbackStr(appModEN, "Unfamiliar "), nounEN, loc)
+		return zh, strings.TrimSpace(en)
+	}
+	return fmt.Sprintf("陌生的%s%s", appMod, noun), strings.TrimSpace(fmt.Sprintf("Unfamiliar %s%s", appModEN, nounEN))
+}
+
+func hasExplicitArrivalCueForNPC(content string, npc domain.NPC) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	// Reject pure questions/searches like "馬拉你在這嗎？" or "你知道馬拉在哪嗎？"
+	isInquiryOnly := (strings.Contains(lower, "嗎") || strings.Contains(lower, "在哪") || strings.Contains(lower, "where is") || strings.Contains(lower, "have you seen") || strings.Contains(lower, "is ") && strings.Contains(lower, " here")) &&
+		!strings.Contains(lower, "走進") && !strings.Contains(lower, "進來") && !strings.Contains(lower, "出現") && !strings.Contains(lower, "依然在") && !strings.Contains(lower, "看到")
+	if isInquiryOnly {
+		return false
+	}
+	arrivalCues := []string{
+		"走進", "走來", "走過來", "進來", "推門", "出現", "趕來", "抵達", "來到", "站出來", "依然在", "還在門口", "在門口等", "看到",
+		"walked in", "walked over", "came in", "arrived", "appeared", "stepped in", "still waiting",
+	}
+	hasCue := false
+	for _, cue := range arrivalCues {
+		if strings.Contains(lower, cue) {
+			hasCue = true
+			break
+		}
+	}
+	if !hasCue {
+		return false
+	}
+	for _, alias := range npc.AllNames() {
+		a := strings.ToLower(strings.TrimSpace(alias))
+		if a != "" && strings.Contains(lower, a) {
+			return true
+		}
+	}
+	if npc.Race != "" && strings.Contains(lower, strings.ToLower(npc.Race)) {
+		return true
+	}
+	return false
+}
+
+func buildCombinedSpawnAliases(name, canonicalName string, specAliases []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || isReservedPlayerOrGenericNPCName(v, nil) {
+			return
+		}
+		k := strings.ToLower(v)
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	for _, a := range specAliases {
+		add(a)
+	}
+	for _, a := range domain.ExtractAutoSpokenAliases(name, canonicalName) {
+		add(a)
+	}
+	return out
+}
+
+func resolveSpawnedInitialNPCRelations(
+	specs []domain.InitialNPCRelationSeed,
+	selfNPCID string,
+	roomNPCs []domain.NPC,
+	worldNPCs []domain.NPC,
+	starTs int64,
+) []domain.InitialNPCRelationSeed {
+	if len(specs) == 0 {
+		return nil
+	}
+	byID := make(map[string]domain.NPC, len(roomNPCs)+len(worldNPCs))
+	all := make([]domain.NPC, 0, len(roomNPCs)+len(worldNPCs))
+	for _, list := range [][]domain.NPC{roomNPCs, worldNPCs} {
+		for _, n := range list {
+			if n.ID == "" || n.ID == selfNPCID {
+				continue
+			}
+			if _, ok := byID[n.ID]; !ok {
+				byID[n.ID] = n
+				all = append(all, n)
+			}
+		}
+	}
+
+	seenTarget := make(map[string]bool, len(specs))
+	var out []domain.InitialNPCRelationSeed
+	for _, sp := range specs {
+		targetID := strings.TrimSpace(sp.TargetNPCID)
+		targetName := strings.TrimSpace(sp.TargetNPCName)
+		var targetNPC domain.NPC
+		found := false
+		if targetID != "" {
+			if n, ok := byID[targetID]; ok {
+				targetNPC = n
+				found = true
+			}
+		}
+		if !found && targetName != "" {
+			var matches []domain.NPC
+			for _, cand := range all {
+				for _, al := range cand.AllNames() {
+					if strings.EqualFold(strings.TrimSpace(al), targetName) {
+						matches = append(matches, cand)
+						break
+					}
+				}
+			}
+			// Only bind by name when unambiguous (exactly 1 match)
+			if len(matches) == 1 {
+				targetNPC = matches[0]
+				targetID = targetNPC.ID
+				found = true
+			}
+		}
+		if !found || targetID == "" || targetID == selfNPCID || seenTarget[targetID] {
+			continue
+		}
+		if starTs > 0 && !targetNPC.IsAliveAt(starTs) {
+			continue
+		}
+		seenTarget[targetID] = true
+
+		acq := strings.ToLower(strings.TrimSpace(sp.AcquaintanceStatus))
+		switch acq {
+		case domain.AcquaintanceAcquainted, domain.AcquaintanceFamiliar, domain.AcquaintanceTrusted, domain.AcquaintanceHostile:
+		case "met", "friendly":
+			acq = domain.AcquaintanceFamiliar
+		case "close":
+			acq = domain.AcquaintanceTrusted
+		default:
+			acq = domain.AcquaintanceAcquainted
+		}
+		var affPtr, trustPtr *int
+		if sp.InitialAffinity != nil {
+			v := domain.ClampAffinity(*sp.InitialAffinity)
+			affPtr = &v
+		}
+		if sp.InitialTrust != nil {
+			v := domain.ClampTrust(*sp.InitialTrust)
+			trustPtr = &v
+		}
+		out = append(out, domain.InitialNPCRelationSeed{
+			TargetNPCID:         targetID,
+			TargetNPCName:       targetNPC.Name,
+			AcquaintanceStatus:  acq,
+			InitialAffinity:     affPtr,
+			InitialTrust:        trustPtr,
+			RelationshipSummary: strings.TrimSpace(sp.RelationshipSummary),
+		})
+	}
+	return out
 }

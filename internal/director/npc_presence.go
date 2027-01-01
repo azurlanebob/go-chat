@@ -31,8 +31,9 @@ var (
 		"只帶著", "只帶", "只要帶", "唯獨帶", "only bring", "just bring", "only take",
 	}
 	npcDescriptorTokens = []string{
-		"小女孩", "小男孩", "女孩", "男孩", "少女", "少年", "老者", "老人", "老婆婆", "老奶奶", "老爺爺",
-		"little girl", "young girl", "girl", "boy", "elder",
+		"小女孩", "小男孩", "女孩", "男孩", "少女", "少年", "女子", "女人", "男子", "男人",
+		"老者", "老人", "老婆婆", "老奶奶", "老爺爺", "箭匠學徒", "學徒", "箭匠", "工匠", "匠人",
+		"little girl", "young girl", "girl", "boy", "woman", "man", "elder", "apprentice", "fletcher", "artisan", "craftsman",
 	}
 )
 
@@ -402,6 +403,31 @@ func CollectNotPresentMentionedNPCs(
 			continue
 		}
 		out = append(out, npc)
+	}
+	return out
+}
+
+// CollectNotPresentMentionedNPCsScoped gathers non-present NPCs for Layer 3 anti-ghosting
+// while avoiding leaking real-time elsewhere locations or misleading unfamiliar local NPCs
+// into thinking a distant stranger just stepped out of this scene.
+func CollectNotPresentMentionedNPCsScoped(
+	rc domain.RoomContext,
+	history []domain.Message,
+	npcMems map[string]*domain.NPCMemorySummary,
+	acquaintedAbsentIDs map[string]bool,
+) []domain.NPC {
+	raw := CollectNotPresentMentionedNPCs(rc, history, npcMems)
+	if len(raw) == 0 {
+		return nil
+	}
+	curLoc := strings.TrimSpace(rc.Scene.Location)
+	var out []domain.NPC
+	for _, npc := range raw {
+		recentlyDepartedHere := npc.DepartedStarTimestamp > 0 &&
+			(curLoc == "" || npc.DepartedFromLocation == "" || LocationsMatch(npc.DepartedFromLocation, curLoc))
+		if recentlyDepartedHere || acquaintedAbsentIDs[npc.ID] {
+			out = append(out, npc)
+		}
 	}
 	return out
 }

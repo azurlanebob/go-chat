@@ -440,8 +440,14 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 
 	var lastErr error
 	attemptPrompt := userPrompt
-	callCtx := WithOllamaFormat(ctx, buildSceneBeatsJSONSchema(beats))
-	for attempt := 0; attempt < 2; attempt++ {
+	baseCtx := WithOllamaRepeatPenalty(WithOllamaTemperature(ctx, 0.45), 1.15)
+	callCtx := WithOllamaFormat(baseCtx, buildSceneBeatsJSONSchema(beats))
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// Escalate temperature & repeat_penalty on retries so local models break out of repetition/parse loops.
+			retryCtx := WithOllamaRepeatPenalty(WithOllamaTemperature(ctx, 0.78), 1.25)
+			callCtx = WithOllamaFormat(retryCtx, buildSceneBeatsJSONSchema(beats))
+		}
 		meta := &LLMCallMeta{}
 		attemptCtx := WithLLMCallMeta(callCtx, meta)
 		started := time.Now()
@@ -452,13 +458,20 @@ func (d *SceneDirector) generateSceneBeatsJSON(
 			return nil, err
 		}
 		parsed, err := parseAndValidateSceneBeats(raw, beats)
-		if err == nil {
-			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "ok", nil, elapsedMs)
-			return parsed, nil
+		if err != nil {
+			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "parse_error", err, elapsedMs)
+			lastErr = err
+			attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
+			continue
 		}
-		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "parse_error", err, elapsedMs)
-		lastErr = err
-		attemptPrompt = fmt.Sprintf("%s\n\n[Validation Error on previous JSON — fix and output ONLY valid JSON]: %s", userPrompt, err.Error())
+		if repNPCName, repeated := detectRepetitiveSceneBeats(parsed, history, rc.NPCs); repeated && attempt < 2 {
+			d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "repetition_retry", fmt.Errorf("repeated dialogue for %s", repNPCName), elapsedMs)
+			lastErr = fmt.Errorf("repeated dialogue for %s", repNPCName)
+			attemptPrompt = fmt.Sprintf("%s\n\n[ANTI-REPETITION ERROR: Your previous response for %s repeated an earlier turn almost word-for-word. Write a FRESH action and FRESH dialogue that directly responds to the player's latest message and advances the scene!]", userPrompt, repNPCName)
+			continue
+		}
+		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, "gm_scene_beats", "", meta, sysPrompt+"\n\n"+attemptPrompt, raw, "ok", nil, elapsedMs)
+		return parsed, nil
 	}
 	return nil, lastErr
 }
@@ -675,7 +688,13 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 			sb.WriteString("- " + note + "\n")
 		}
 	}
-	if notPresent := CollectNotPresentMentionedNPCs(rc, history, npcMems); len(notPresent) > 0 {
+	targetLoc := TurnTargetLocaleFromContext(ctx)
+	asOfTs := rc.Scene.StarTimestamp
+	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
+		asOfTs = speaker.CurrentStarTimestamp
+	}
+	absentAnalysis := d.analyzeMentionedAbsentNPCs(ctx, rc, history, beats, priorPublic, asOfTs, targetLoc, &pack)
+	if notPresent := CollectNotPresentMentionedNPCsScoped(rc, history, npcMems, absentAnalysis.acquaintedAbsentIDs); len(notPresent) > 0 {
 		sb.WriteString(FormatNotPresentConstraintBlock(rc.Scene.Location, notPresent))
 	}
 
@@ -688,7 +707,6 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 	if pack.Genre != "" && pack.Genre != "medieval_fantasy" {
 		roleplayStyle = "寫實沉浸式世界觀風格"
 	}
-	targetLoc := TurnTargetLocaleFromContext(ctx)
 	langRule := buildOutputLanguageRule(targetLoc)
 	if targetLoc == domain.DefaultLocale {
 		sb.WriteString(fmt.Sprintf("\n[風格鐵則]\n依%s扮演角色，不進行道德說教；以自然英文撰寫 action 與 dialogue。\n[Show, Don't Tell — STRICT SEPARATION]\n- Put ONLY externally observable physical expressions, gaze, posture, gestures, or audible sounds in \"action\". NEVER put inner thoughts, hidden motives, suspicions, or mental calculations inside \"action\" or \"dialogue\".\n- Put spoken words ONLY in \"dialogue\" (or null for action_only).\n- Put 1 brief private sentence of inner motive/thought (for sentient NPCs) or 1 short non-anthropomorphic animal instinct phrase (for creatures) in \"internal_thought\". It stays strictly backend-only and is NEVER shown to players or storybooks.\n", roleplayStyle))
@@ -766,6 +784,9 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				if len(anchors) > 0 {
 					sb.WriteString("   Backstory anchors: " + strings.Join(anchors, "; ") + "\n")
 				}
+			}
+			for _, line := range absentAnalysis.perSpeakerGuidance[npc.ID] {
+				sb.WriteString("   " + line + "\n")
 			}
 		}
 		if rel := npcRels[npc.ID]; rel != nil {
@@ -921,4 +942,281 @@ func formatDualTrackThoughtEntry(outward, thought string) string {
 		return t
 	}
 	return fmt.Sprintf("[Outward: %s] -> [Inner motive: %s]", truncateRunes(o, 140), truncateRunes(t, 160))
+}
+
+// scopeHistoryForLayer3Beats isolates non-companion local/newly-spawned NPCs from reading
+// cross-location conversation history or turns prior to their arrival at the current scene.
+func scopeHistoryForLayer3Beats(rc domain.RoomContext, history []domain.Message, beats []BeatPlan) []domain.Message {
+	if len(history) == 0 {
+		return history
+	}
+	hasLocalNonCompanion := false
+	var earliestNonCompanionSpawnTs int64
+	for _, b := range beats {
+		if b.BeatType == BeatTypeNarrator || b.NPC == nil {
+			continue
+		}
+		if b.NPC.EffectiveMobility() != domain.NPCMobilityCompanion {
+			hasLocalNonCompanion = true
+			if b.NPC.IsDynamic && b.NPC.DiscoveredStarTimestamp > 0 {
+				if earliestNonCompanionSpawnTs == 0 || b.NPC.DiscoveredStarTimestamp < earliestNonCompanionSpawnTs {
+					earliestNonCompanionSpawnTs = b.NPC.DiscoveredStarTimestamp
+				}
+			}
+		}
+	}
+	if !hasLocalNonCompanion {
+		return history
+	}
+
+	curLoc := strings.TrimSpace(rc.Scene.Location)
+	if curLoc == "" {
+		return history
+	}
+
+	// Walk backwards while messages belong to the current contiguous visit at curLoc.
+	// Always keep the latest user message (last element if SenderUser) so the triggering line is preserved.
+	startIdx := len(history) - 1
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.SceneSnapshot != nil && strings.TrimSpace(m.SceneSnapshot.Location) != "" && !LocationsMatch(m.SceneSnapshot.Location, curLoc) {
+			break
+		}
+		startIdx = i
+	}
+	locSlice := history[startIdx:]
+	if len(locSlice) == 0 {
+		return history[len(history)-1:]
+	}
+	if earliestNonCompanionSpawnTs <= 0 {
+		return locSlice
+	}
+	filtered := make([]domain.Message, 0, len(locSlice))
+	for i, m := range locSlice {
+		isTriggeringLatest := i == len(locSlice)-1 && m.SenderType == domain.SenderUser
+		if isTriggeringLatest || m.StarTimestamp <= 0 || m.StarTimestamp >= earliestNonCompanionSpawnTs {
+			filtered = append(filtered, m)
+		}
+	}
+	if len(filtered) == 0 {
+		return locSlice[len(locSlice)-1:]
+	}
+	return filtered
+}
+
+type absentNPCAnalysisResult struct {
+	acquaintedAbsentIDs map[string]bool
+	perSpeakerGuidance  map[string][]string
+}
+
+func (d *SceneDirector) analyzeMentionedAbsentNPCs(
+	ctx context.Context,
+	rc domain.RoomContext,
+	history []domain.Message,
+	beats []BeatPlan,
+	priorPublic []SceneBeatOutput,
+	asOfStarTs int64,
+	targetLocale string,
+	wp *domain.WorldPack,
+) absentNPCAnalysisResult {
+	res := absentNPCAnalysisResult{
+		acquaintedAbsentIDs: make(map[string]bool),
+		perSpeakerGuidance:  make(map[string][]string),
+	}
+
+	var texts []string
+	for _, m := range history {
+		if txt := strings.TrimSpace(m.EffectiveText()); txt != "" {
+			texts = append(texts, txt)
+		}
+	}
+	for _, pb := range priorPublic {
+		if strings.TrimSpace(pb.Action) != "" {
+			texts = append(texts, pb.Action)
+		}
+		if pb.Dialogue != nil && strings.TrimSpace(*pb.Dialogue) != "" {
+			texts = append(texts, *pb.Dialogue)
+		}
+	}
+	joinedLower := strings.ToLower(strings.Join(texts, "\n"))
+	if joinedLower == "" {
+		return res
+	}
+
+	presentIDs := make(map[string]bool, len(rc.NPCs))
+	seenAbsent := make(map[string]bool)
+	var absentPool []domain.NPC
+	for _, n := range rc.NPCs {
+		if n.IsPresentInScene() {
+			presentIDs[n.ID] = true
+		} else if n.ID != "" {
+			seenAbsent[n.ID] = true
+			absentPool = append(absentPool, n)
+		}
+	}
+	for _, wn := range d.listWorldNPCsForScene(ctx, wp.ID) {
+		if wn.ID == "" || presentIDs[wn.ID] || seenAbsent[wn.ID] {
+			continue
+		}
+		if asOfStarTs > 0 && wn.IsDynamic && wn.DiscoveredStarTimestamp > asOfStarTs {
+			continue
+		}
+		seenAbsent[wn.ID] = true
+		absentPool = append(absentPool, wn)
+	}
+
+	var mentionedAbsent []domain.NPC
+	for _, abs := range absentPool {
+		if isNPCMentionedInText(abs, joinedLower) {
+			mentionedAbsent = append(mentionedAbsent, abs)
+		}
+	}
+	if len(mentionedAbsent) == 0 {
+		return res
+	}
+
+	var speakingSentientIDs []string
+	for _, b := range beats {
+		if b.BeatType != BeatTypeNarrator && b.NPC != nil && b.NPC.CanSpeakDialogue() {
+			speakingSentientIDs = append(speakingSentientIDs, b.NPC.ID)
+		}
+	}
+	if len(speakingSentientIDs) == 0 {
+		return res
+	}
+
+	queryIDs := make([]string, 0, len(speakingSentientIDs)+len(mentionedAbsent))
+	queryIDs = append(queryIDs, speakingSentientIDs...)
+	for _, abs := range mentionedAbsent {
+		queryIDs = append(queryIDs, abs.ID)
+	}
+	rels := d.listNPCToNPCRelationshipsAt(ctx, wp.ID, queryIDs, asOfStarTs)
+	relByPair := make(map[string]domain.NPCPlayerRelationship, len(rels))
+	for _, r := range rels {
+		relByPair[npcRelationEntityID(r.NPCID, r.TargetCharacterID)] = r
+	}
+
+	for _, spID := range speakingSentientIDs {
+		for _, abs := range mentionedAbsent {
+			absDisplay := abs.LocalizedName(targetLocale)
+			if absDisplay == "" {
+				absDisplay = abs.DisplayCanonicalName()
+			}
+			rel, hasRel := relByPair[npcRelationEntityID(spID, abs.ID)]
+			if hasRel && strings.ToLower(strings.TrimSpace(rel.AcquaintanceStatus)) != domain.AcquaintanceStranger {
+				res.acquaintedAbsentIDs[abs.ID] = true
+				statusLabel := "alive"
+				if !abs.IsAliveAt(asOfStarTs) {
+					statusLabel = "publicly deceased prior to this time"
+				}
+				usualHaunt := fallbackStr(abs.HomeLocation, "unknown")
+				roleDesc := fallbackStr(abs.RPGClass, "traveler")
+				evalNote := strings.TrimSpace(rel.EvaluationSummary)
+				if evalNote == "" {
+					evalNote = fmt.Sprintf("acquaintance status: %s", rel.AcquaintanceStatus)
+				}
+				res.perSpeakerGuidance[spID] = append(res.perSpeakerGuidance[spID], fmt.Sprintf(
+					"Known Absent Acquaintance %q (%s): relationship=%s (%s); public profile: race=%s, role=%s, appearance=%q, usual haunt=%q, status=%s. ISOLATION RULE: You know ONLY your bond and their public profile — NEVER claim to know their exact real-time whereabouts right now or any private conversations they had elsewhere unless told here; they are NOT standing in this scene.",
+					absDisplay, abs.DisplayCanonicalName(), rel.AcquaintanceStatus, evalNote,
+					fallbackStr(abs.Race, "human"), roleDesc, abs.AppearanceSummary, usualHaunt, statusLabel,
+				))
+			} else {
+				res.perSpeakerGuidance[spID] = append(res.perSpeakerGuidance[spID], fmt.Sprintf(
+					"STRICT STRANGER ISOLATION (%q): You have NEVER met and do NOT know %q. Do NOT pretend to know them, do NOT call the traveler %q, and do NOT assume they were here earlier.",
+					absDisplay, absDisplay, absDisplay,
+				))
+			}
+		}
+	}
+	return res
+}
+
+func detectRepetitiveSceneBeats(beats []SceneBeatOutput, history []domain.Message, npcs []domain.NPC) (string, bool) {
+	if len(beats) == 0 || len(history) == 0 {
+		return "", false
+	}
+	npcNames := make(map[string]string, len(npcs))
+	for _, n := range npcs {
+		npcNames[n.ID] = n.Name
+	}
+
+	recentByNPC := make(map[string][]string)
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.SenderType != domain.SenderNPC || m.SenderID == "" {
+			continue
+		}
+		if len(recentByNPC[m.SenderID]) >= 3 {
+			continue
+		}
+		if txt := strings.TrimSpace(m.EffectiveText()); txt != "" {
+			recentByNPC[m.SenderID] = append(recentByNPC[m.SenderID], txt)
+		}
+	}
+
+	for _, b := range beats {
+		if b.BeatType == BeatTypeNarrator || b.SpeakerID == "" {
+			continue
+		}
+		priors := recentByNPC[b.SpeakerID]
+		if len(priors) == 0 {
+			continue
+		}
+		curDialogue := ""
+		if b.Dialogue != nil {
+			curDialogue = strings.TrimSpace(*b.Dialogue)
+		}
+		curFull := strings.TrimSpace(b.Action + " " + curDialogue)
+		for _, prev := range priors {
+			if curDialogue != "" && runeLen(curDialogue) >= 8 && strings.Contains(normalizeRepeatText(prev), normalizeRepeatText(curDialogue)) {
+				return fallbackStr(npcNames[b.SpeakerID], b.SpeakerID), true
+			}
+			if bigramJaccard(curFull, prev) >= 0.72 {
+				return fallbackStr(npcNames[b.SpeakerID], b.SpeakerID), true
+			}
+		}
+	}
+	return "", false
+}
+
+func normalizeRepeatText(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if r == '*' || r == ' ' || r == '\t' || r == '\n' || r == '。' || r == '！' || r == '？' || r == '，' || r == '.' || r == '!' || r == '?' || r == ',' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func runeLen(s string) int {
+	return len([]rune(normalizeRepeatText(s)))
+}
+
+func bigramJaccard(a, b string) float64 {
+	ra := []rune(normalizeRepeatText(a))
+	rb := []rune(normalizeRepeatText(b))
+	if len(ra) < 6 || len(rb) < 6 {
+		return 0
+	}
+	setA := make(map[string]bool, len(ra))
+	for i := 0; i+1 < len(ra); i++ {
+		setA[string(ra[i:i+2])] = true
+	}
+	setB := make(map[string]bool, len(rb))
+	for i := 0; i+1 < len(rb); i++ {
+		setB[string(rb[i:i+2])] = true
+	}
+	inter := 0
+	for k := range setA {
+		if setB[k] {
+			inter++
+		}
+	}
+	union := len(setA) + len(setB) - inter
+	if union <= 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
 }

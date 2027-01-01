@@ -540,7 +540,7 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	if turn.MemorySummary != nil && turn.NPC != nil {
 		turnMems = map[string]*domain.NPCMemorySummary{turn.NPC.ID: turn.MemorySummary}
 	}
-	if notPresent := CollectNotPresentMentionedNPCs(room, nil, turnMems); len(notPresent) > 0 {
+	if notPresent := CollectNotPresentMentionedNPCsScoped(room, nil, turnMems, nil); len(notPresent) > 0 {
 		sb.WriteString(FormatNotPresentConstraintBlock(room.Scene.Location, notPresent))
 	}
 
@@ -797,7 +797,11 @@ func buildHistoryPromptForLocale(history []domain.Message, wp *domain.WorldPack,
 				msgText = translations[m.ID]
 			}
 		}
-		sb.WriteString(fmt.Sprintf("[%s%s/%s]: %s\n", timePrefix, m.SenderType, name, msgText))
+		locPrefix := ""
+		if m.SceneSnapshot != nil && strings.TrimSpace(m.SceneSnapshot.Location) != "" {
+			locPrefix = "@" + strings.TrimSpace(m.SceneSnapshot.Location) + " "
+		}
+		sb.WriteString(fmt.Sprintf("[%s%s%s/%s]: %s\n", timePrefix, locPrefix, m.SenderType, name, msgText))
 	}
 	return sb.String()
 }

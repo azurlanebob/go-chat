@@ -490,6 +490,29 @@ func (r *MemoryMessageRepository) ListWorldNPCsAtLocation(_ context.Context, wor
 	return out, nil
 }
 
+func (r *MemoryMessageRepository) ListWorldNPCs(_ context.Context, worldID string) ([]domain.NPC, error) {
+	if worldID == "" {
+		worldID = domain.DefaultWorldID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []domain.NPC
+	for _, list := range r.roomNPCs {
+		for _, n := range list {
+			if seen[n.ID] {
+				continue
+			}
+			if n.WorldID != "" && n.WorldID != worldID {
+				continue
+			}
+			seen[n.ID] = true
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
 func (r *MemoryMessageRepository) ApplyEntityStateTransitionACID(_ context.Context, req EntityStateTransitionRequest) (*EntityStateTransitionResult, error) {
 	if req.WorldID == "" {
 		req.WorldID = domain.DefaultWorldID

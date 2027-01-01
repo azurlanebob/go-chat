@@ -214,6 +214,12 @@ type WorldTimelineRepository interface {
 	ListEntityTimelineStates(ctx context.Context, worldID, entityType string, entityIDs []string, maxStarTs int64) (map[string][]domain.WorldEntityState, error)
 }
 
+// WorldNPCLookupRepository provides world-wide NPC lookup across all rooms for deduplication
+// and cross-NPC initial acquaintance linking.
+type WorldNPCLookupRepository interface {
+	ListWorldNPCs(ctx context.Context, worldID string) ([]domain.NPC, error)
+}
+
 // LLMLogRepository persists 7-day retention LLM debug traces for prompt/raw JSON replay and latency diagnosis.
 type LLMLogRepository interface {
 	SaveLLMLog(ctx context.Context, entry domain.LLMLogEntry) error

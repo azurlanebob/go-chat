@@ -70,7 +70,7 @@ func main() {
 		if cfg.TiDBTLS {
 			tlsParam = "true"
 		}
-		dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&tls=%s&timeout=10s&readTimeout=30s&writeTimeout=30s",
+		dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4&collation=utf8mb4_unicode_ci&tls=%s&timeout=10s&readTimeout=30s&writeTimeout=30s",
 			cfg.TiDBUser, cfg.TiDBPassword, cfg.TiDBHost, cfg.TiDBPort, cfg.TiDBDatabase, tlsParam)
 		tidbRepo, err := repository.NewTiDBMessageRepositoryWithRetry(context.Background(), dsn, 5, 10*time.Second, time.Second)
 		if err != nil {

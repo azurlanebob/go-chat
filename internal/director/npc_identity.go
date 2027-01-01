@@ -383,8 +383,13 @@ func ApplyNPCIdentityAndAppearanceProjection(
 	}
 
 	if witnessedCount > 0 {
+		for _, autoAl := range domain.ExtractAutoSpokenAliases(npc.Name, npc.CanonicalName) {
+			addAlias(autoAl)
+		}
 		npc.Aliases = aliases
 		npc.NameTimeline = timeline
+	} else if autoAl := domain.ExtractAutoSpokenAliases(npc.BaseName, npc.BaseCanonicalName); len(autoAl) > 0 {
+		npc.Aliases = autoAl
 	}
 
 	if len(appearanceStates) > 0 {
