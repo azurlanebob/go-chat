@@ -440,9 +440,13 @@ func RollAppearanceProfile(
 	if len(allowedSkins) == 0 {
 		allowedSkins = []string{"tone_02", "tone_03", "tone_04", "tone_05", "tone_06"}
 	}
+	inferred := inferAppearanceCuesFromSummary(summaryText, gender, allowedSkins)
 	skinCode := ""
 	if rawApp != nil {
 		skinCode = strings.TrimSpace(rawApp.SkinToneCode)
+	}
+	if _, ok := LookupSkinTone(skinCode); !ok && inferred.skinToneCode != "" {
+		skinCode = inferred.skinToneCode
 	}
 	if _, ok := LookupSkinTone(skinCode); !ok {
 		skinCode = allowedSkins[int(h)%len(allowedSkins)]
@@ -540,6 +544,12 @@ func RollAppearanceProfile(
 	if isFemale {
 		defaultWaist = "hourglass_defined"
 	}
+	if strings.TrimSpace(inBody.BodyBuild) == "" && inferred.bodyBuild != "" {
+		inBody.BodyBuild = inferred.bodyBuild
+	}
+	if strings.TrimSpace(inBody.ChestSize) == "" && inferred.chestSize != "" {
+		inBody.ChestSize = inferred.chestSize
+	}
 	body := &BodyFeatures{
 		HeightTier:     heightTier,
 		BodyBuild:      pickEnumOr(inBody.BodyBuild, []string{"fragile_thin", "lean_lithe", "average_balanced", "curvy_soft", "toned_athletic", "broad_muscular", "burly_heavy"}, h, 41, defaultBuild),
@@ -583,6 +593,15 @@ func RollAppearanceProfile(
 	if rawMutable != nil {
 		inMut = *rawMutable
 	}
+	if strings.TrimSpace(inMut.HairColor) == "" && inferred.hairColor != "" {
+		inMut.HairColor = inferred.hairColor
+	}
+	if strings.TrimSpace(inMut.HairLength) == "" && inferred.hairLength != "" {
+		inMut.HairLength = inferred.hairLength
+	}
+	if strings.TrimSpace(inMut.FacialHair) == "" && inferred.facialHair != "" {
+		inMut.FacialHair = inferred.facialHair
+	}
 	mut := MutableAppearanceState{
 		HairColor:             pickEnumOr(inMut.HairColor, allowedHair, h, 67),
 		HairLength:            pickEnumOr(inMut.HairLength, []string{"bald", "buzz_short", "short", "shoulder", "long_waist"}, h, 71, defaultHairLen),
@@ -595,8 +614,131 @@ func RollAppearanceProfile(
 	if !isFemale {
 		mut.FacialHair = pickEnumOr(inMut.FacialHair, []string{"clean_shaven", "stubble", "trimmed_goatee", "full_beard", "braided_beard"}, h, 79, defaultFacialHair)
 	}
-	_ = summaryText
 	return prof, mut
+}
+
+type inferredSummaryAppearance struct {
+	skinToneCode string
+	bodyBuild    string
+	chestSize    string
+	hairColor    string
+	hairLength   string
+	facialHair   string
+}
+
+func inferAppearanceCuesFromSummary(summaryText, gender string, allowedSkins []string) inferredSummaryAppearance {
+	var out inferredSummaryAppearance
+	text := strings.TrimSpace(summaryText)
+	if text == "" {
+		return out
+	}
+	low := strings.ToLower(text)
+	hasAny := func(kws ...string) bool {
+		for _, kw := range kws {
+			if strings.Contains(text, kw) || strings.Contains(low, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	pickSkin := func(preferred ...string) string {
+		for _, p := range preferred {
+			for _, a := range allowedSkins {
+				if a == p {
+					return p
+				}
+			}
+		}
+		for _, p := range preferred {
+			if _, ok := LookupSkinTone(p); ok {
+				return p
+			}
+		}
+		return ""
+	}
+
+	// Skin tone
+	switch {
+	case hasAny("白人", "白皙", "蒼白", "雪白", "白皮膚", "porcelain", "pale skin", "fair skin", "white skin", "caucasian"):
+		out.skinToneCode = pickSkin("tone_01", "tone_02")
+	case hasAny("黑人", "黝黑", "深黑", "深棕膚", "dark skin", "ebony skin", "deep bronze skin"):
+		out.skinToneCode = pickSkin("tone_07", "tone_08", "tone_06")
+	case hasAny("小麥膚", "古銅膚", "古銅色", "tan skin", "olive skin", "sun-tanned"):
+		out.skinToneCode = pickSkin("tone_04", "tone_05")
+	}
+
+	// Body build
+	switch {
+	case hasAny("粗壯", "魁梧", "虎背熊腰", "壯漢", "burly", "thick-set"):
+		out.bodyBuild = "burly_heavy"
+	case hasAny("壯碩", "健壯", "肌肉", "寬肩", "muscular", "broad-shouldered"):
+		out.bodyBuild = "broad_muscular"
+	case hasAny("纖細", "苗條", "瘦弱", "消瘦", "修長", "slender", "lean", "lithe"):
+		out.bodyBuild = "lean_lithe"
+	case hasAny("豐腴", "肉感", "圓潤", "豐滿身材", "curvy"):
+		out.bodyBuild = "curvy_soft"
+	}
+
+	// Chest size (female adult cues; minors are still suppressed in BuildImmutableAppearanceTraitsEN)
+	lowG := strings.ToLower(strings.TrimSpace(gender))
+	isFemale := strings.Contains(gender, "女") || lowG == "female"
+	isMale := strings.Contains(gender, "男") || lowG == "male"
+	if isFemale {
+		switch {
+		case hasAny("巨大的乳房", "巨乳", "大胸", "豐滿", "傲人", "飽滿", "下垂", "voluptuous", "huge breast", "large breast", "huge bust", "large bust"):
+			out.chestSize = "voluptuous"
+		case hasAny("平胸", "貧乳", "flat chest"):
+			out.chestSize = "flat"
+		case hasAny("小胸", "嬌小胸"):
+			out.chestSize = "small"
+		}
+	}
+
+	// Hair color
+	isElderly := hasAny("老頭", "老人", "老翁", "老婦", "老奶奶", "老爺爺", "年邁", "年老", "白髮蒼蒼", "elderly", "old man", "old woman")
+	switch {
+	case hasAny("金髮", "金色頭髮", "金色長髮", "金色短髮", "golden blonde", "blonde hair", "golden hair"):
+		out.hairColor = "golden_blonde"
+	case hasAny("銀髮", "白髮", "銀白髮", "灰白髮", "silver hair", "white hair", "grey hair", "gray hair"):
+		out.hairColor = "silver_white"
+	case hasAny("黑髮", "烏黑", "jet black hair", "black hair"):
+		out.hairColor = "jet_black"
+	case hasAny("紅髮", "赤髮", "crimson hair", "red hair"):
+		out.hairColor = "crimson"
+	case hasAny("綠髮", "翠綠髮", "emerald hair", "green hair"):
+		out.hairColor = "emerald"
+	case hasAny("栗髮", "栗色", "chestnut hair"):
+		out.hairColor = "chestnut"
+	case hasAny("棕髮", "褐髮", "棕色頭髮", "brown hair"):
+		out.hairColor = "dark_brown"
+	case isElderly:
+		out.hairColor = "silver_white"
+	}
+
+	// Hair length
+	switch {
+	case hasAny("光頭", "禿頭", "bald"):
+		out.hairLength = "bald"
+	case hasAny("長髮", "長長的頭髮", "及腰", "long hair"):
+		out.hairLength = "long_waist"
+	case hasAny("短髮", "short hair"):
+		out.hairLength = "short"
+	case hasAny("及肩", "中長髮", "shoulder-length"):
+		out.hairLength = "shoulder"
+	}
+
+	// Facial hair (male)
+	if isMale {
+		switch {
+		case hasAny("大鬍子", "絡腮鬍", "長鬍", "白鬍", "full beard", "thick beard"):
+			out.facialHair = "full_beard"
+		case hasAny("山羊鬍", "goatee"):
+			out.facialHair = "trimmed_goatee"
+		case hasAny("鬍渣", "胡渣", "stubble"):
+			out.facialHair = "stubble"
+		}
+	}
+	return out
 }
 
 var (
@@ -813,6 +955,14 @@ func BuildImmutableAppearanceTraitsEN(
 	isAdult := adultAge <= 0 || ageYears >= float64(adultAge) || ageYears == 0
 	if !isAdult {
 		add("youthful young proportions")
+	} else if ageYears > 0 {
+		lifespan := race.NaturalLifespanYears
+		if lifespan <= 0 {
+			lifespan = 80
+		}
+		if ageYears >= float64(lifespan)*0.60 {
+			add("elderly aged weathered face, deep wrinkles")
+		}
 	}
 	if b := profile.BodyFeatures; b != nil {
 		if isAdult {
