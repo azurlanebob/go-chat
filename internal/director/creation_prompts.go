@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -1399,7 +1400,35 @@ func (d *SceneDirector) GetNPCDetailForViewer(
 		return nil, nil
 	}
 
-	projList := d.ProjectRoomNPCsForViewerAt(ctx, worldID, charID, []domain.NPC{*npc}, asOfStarTs, locale)
+	var (
+		projList []domain.NPC
+		rel      *domain.NPCPlayerRelationship
+		relErr   error
+		rawFacts []domain.NPCKnowledgeFact
+		factErr  error
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		projList = d.ProjectRoomNPCsForViewerAt(ctx, worldID, charID, []domain.NPC{*npc}, asOfStarTs, locale)
+	}()
+	if charID != "" && d.relRepo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, relErr = d.relRepo.GetRelationship(ctx, worldID, npc.ID, charID)
+		}()
+	}
+	if charID != "" && d.knowledgeRepo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rawFacts, factErr = d.knowledgeRepo.ListNPCKnowledge(ctx, npc.ID, charID, asOfStarTs)
+		}()
+	}
+	wg.Wait()
+
 	proj := *npc
 	if len(projList) > 0 {
 		proj = projList[0]
@@ -1407,24 +1436,20 @@ func (d *SceneDirector) GetNPCDetailForViewer(
 
 	knownByViewer := proj.KnownByViewer || !npc.IsDynamic
 	relLabel := localizedAcquaintanceLabel(domain.AcquaintanceStranger, locale)
-	if charID != "" && d.relRepo != nil {
-		if rel, err := d.relRepo.GetRelationship(ctx, worldID, npc.ID, charID); err == nil && rel != nil {
-			if rel.AcquaintanceStatus != "" && rel.AcquaintanceStatus != domain.AcquaintanceStranger {
-				knownByViewer = true
-			}
-			relLabel = localizedAcquaintanceLabel(rel.AcquaintanceStatus, locale)
+	if relErr == nil && rel != nil {
+		if rel.AcquaintanceStatus != "" && rel.AcquaintanceStatus != domain.AcquaintanceStranger {
+			knownByViewer = true
 		}
+		relLabel = localizedAcquaintanceLabel(rel.AcquaintanceStatus, locale)
 	}
 
 	var facts []domain.NPCKnowledgeFact
-	if charID != "" && d.knowledgeRepo != nil {
-		if list, err := d.knowledgeRepo.ListNPCKnowledge(ctx, npc.ID, charID, asOfStarTs); err == nil {
-			for _, f := range list {
-				if asOfStarTs > 0 && f.LearnedStarTimestamp > asOfStarTs {
-					continue
-				}
-				facts = append(facts, f)
+	if factErr == nil {
+		for _, f := range rawFacts {
+			if asOfStarTs > 0 && f.LearnedStarTimestamp > asOfStarTs {
+				continue
 			}
+			facts = append(facts, f)
 		}
 	}
 	if facts == nil {
@@ -1979,21 +2004,47 @@ func (d *SceneDirector) GetLocationDetailForViewer(ctx context.Context, worldID,
 	}
 	status := fallbackStr(loc.DefaultStatus, domain.EntityStatusIntact)
 	summary := loc.Description
-	if st, sErr := d.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocation, loc.ID, asOfStarTs); sErr == nil && st != nil {
+	visualURL := ""
+	var (
+		st          *domain.WorldEntityState
+		sErr        error
+		visuals     []domain.LocationVisual
+		vErr        error
+		objs        []domain.VisibleLocationObject
+		parentMacro *domain.MacroRegionFootprint
+		wg          sync.WaitGroup
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		st, sErr = d.timelineRepo.GetEntityStateAt(ctx, worldID, domain.EntityTypeLocation, loc.ID, asOfStarTs)
+	}()
+	go func() {
+		defer wg.Done()
+		visuals, vErr = d.timelineRepo.ListLocationVisuals(ctx, worldID, loc.ID, asOfStarTs)
+	}()
+	go func() {
+		defer wg.Done()
+		objs, _ = d.timelineRepo.ListLocationObjectsAt(ctx, worldID, loc.ID, asOfStarTs, 5)
+	}()
+	go func() {
+		defer wg.Done()
+		parentMacro = d.findMacroRegionAt(ctx, worldID, loc.CenterX, loc.CenterY, asOfStarTs, "")
+	}()
+	wg.Wait()
+
+	if sErr == nil && st != nil {
 		status = st.Status
 		if s := st.ResolveSummaryForLocale(normLoc); s != "" {
 			summary = s
 		}
 	}
-	visualURL := ""
-	if visuals, vErr := d.timelineRepo.ListLocationVisuals(ctx, worldID, loc.ID, asOfStarTs); vErr == nil && len(visuals) > 0 {
+	if vErr == nil && len(visuals) > 0 {
 		visualURL = visuals[len(visuals)-1].ImageURL
 	}
-	objs, _ := d.timelineRepo.ListLocationObjectsAt(ctx, worldID, loc.ID, asOfStarTs, 5)
 	if objs == nil {
 		objs = []domain.VisibleLocationObject{}
 	}
-	parentMacro := d.findMacroRegionAt(ctx, worldID, loc.CenterX, loc.CenterY, asOfStarTs, "")
 	canEdit := userSub != "" && loc.CreatedByUserSub != "" && loc.CreatedByUserSub == userSub
 	locCopy := *loc
 	locCopy.CanEdit = canEdit

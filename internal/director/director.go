@@ -1091,20 +1091,33 @@ func (d *SceneDirector) ProjectRoomNPCsForViewerAt(
 	for _, n := range npcs {
 		ids = append(ids, n.ID)
 	}
-	var avatarMap map[string][]domain.NPCAvatar
-	if d.avatarRepo != nil {
-		if loaded, err := d.avatarRepo.ListNPCAvatarsBatch(ctx, ids, -1); err == nil {
-			avatarMap = loaded
-		}
-	}
 	var (
+		avatarMap     map[string][]domain.NPCAvatar
 		identityMap   map[string][]domain.WorldEntityState
 		appearanceMap map[string][]domain.WorldEntityState
+		wg            sync.WaitGroup
 	)
-	if d.timelineRepo != nil {
-		identityMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCIdentity, ids, asOfStarTimestamp)
-		appearanceMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCAppearance, ids, asOfStarTimestamp)
+	if d.avatarRepo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if loaded, err := d.avatarRepo.ListNPCAvatarsBatch(ctx, ids, -1); err == nil {
+				avatarMap = loaded
+			}
+		}()
 	}
+	if d.timelineRepo != nil {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			identityMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCIdentity, ids, asOfStarTimestamp)
+		}()
+		go func() {
+			defer wg.Done()
+			appearanceMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCAppearance, ids, asOfStarTimestamp)
+		}()
+	}
+	wg.Wait()
 
 	out := make([]domain.NPC, 0, len(npcs))
 	for _, npc := range npcs {
