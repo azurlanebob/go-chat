@@ -1341,10 +1341,7 @@ func (d *SceneDirector) GetNPCDetailForViewer(
 	}
 
 	knownByViewer := proj.KnownByViewer || !npc.IsDynamic
-	var relLabel = "陌生人"
-	if locale == "en" {
-		relLabel = "Stranger"
-	}
+	relLabel := localizedAcquaintanceLabel(domain.AcquaintanceStranger, locale)
 	if charID != "" && d.relRepo != nil {
 		if rel, err := d.relRepo.GetRelationship(ctx, worldID, npc.ID, charID); err == nil && rel != nil {
 			if rel.AcquaintanceStatus != "" && rel.AcquaintanceStatus != domain.AcquaintanceStranger {
@@ -1400,34 +1397,49 @@ func (d *SceneDirector) GetNPCDetailForViewer(
 }
 
 func localizedAcquaintanceLabel(status, locale string) string {
-	isEN := strings.HasPrefix(strings.ToLower(locale), "en")
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case domain.AcquaintanceTrusted:
-		if isEN {
-			return "Trusted"
-		}
-		return "深交摯友"
+	norm := domain.NormalizeLocale(locale)
+	key := strings.ToLower(strings.TrimSpace(status))
+	switch key {
+	case domain.AcquaintanceTrusted, "close":
+		key = "trusted"
 	case domain.AcquaintanceFamiliar, "friendly":
-		if isEN {
-			return "Friendly"
-		}
-		return "友人"
+		key = "friendly"
 	case domain.AcquaintanceAcquainted, "met":
-		if isEN {
-			return "Acquainted"
-		}
-		return "舊識"
+		key = "acquainted"
 	case domain.AcquaintanceHostile:
-		if isEN {
-			return "Hostile"
-		}
-		return "敵對宿敵"
+		key = "hostile"
 	default:
-		if isEN {
-			return "Stranger"
-		}
-		return "陌生人"
+		key = "stranger"
 	}
+	table := map[string]map[string]string{
+		"stranger": {
+			"en": "Stranger", "zh-TW": "陌生人", "zh-CN": "陌生人", "ja": "初対面", "ko": "낯선 이",
+			"es": "Desconocido", "pt-BR": "Desconhecido", "fr": "Inconnu", "de": "Fremder", "ru": "Незнакомец", "id": "Orang Asing",
+		},
+		"acquainted": {
+			"en": "Acquainted", "zh-TW": "舊識", "zh-CN": "旧识", "ja": "顔見知り", "ko": "아는 사이",
+			"es": "Conocido", "pt-BR": "Conhecido", "fr": "Connaissance", "de": "Bekannter", "ru": "Знакомый", "id": "Kenalan",
+		},
+		"friendly": {
+			"en": "Friendly", "zh-TW": "友人", "zh-CN": "友人", "ja": "友人", "ko": "친구",
+			"es": "Amistoso", "pt-BR": "Amigável", "fr": "Amical", "de": "Freundlich", "ru": "Дружелюбный", "id": "Ramah",
+		},
+		"trusted": {
+			"en": "Trusted", "zh-TW": "深交摯友", "zh-CN": "深交挚友", "ja": "親しい間柄", "ko": "신뢰하는 벗",
+			"es": "De confianza", "pt-BR": "De confiança", "fr": "Proche de confiance", "de": "Vertrauter", "ru": "Близкий друг", "id": "Terpercaya",
+		},
+		"hostile": {
+			"en": "Hostile", "zh-TW": "敵對宿敵", "zh-CN": "敌对宿敌", "ja": "敵対", "ko": "적대적",
+			"es": "Hostil", "pt-BR": "Hostil", "fr": "Hostile", "de": "Feindselig", "ru": "Враждебный", "id": "Bermusuhan",
+		},
+	}
+	if row, ok := table[key]; ok {
+		if label, ok := row[norm]; ok {
+			return label
+		}
+		return row["en"]
+	}
+	return status
 }
 
 // EditCreatorNPC performs minimal-impact editing for the creator of a dynamic NPC:

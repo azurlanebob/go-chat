@@ -451,7 +451,7 @@ func NormalizeSizeTier(raw string) string {
 		return SizeTierLarge
 	case SizeTierHuge, "巨型":
 		return SizeTierHuge
-	case SizeTierColossal, "超巨型":
+	case SizeTierColossal, "gargantuan", "超巨型":
 		return SizeTierColossal
 	default:
 		return SizeTierMedium
