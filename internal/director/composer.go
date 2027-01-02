@@ -255,12 +255,32 @@ func splitSpeakerPrefix(line string) (prefix, body string, ok bool) {
 func resolveCoopNPCSpeaker(speakerID, speakerName string, activeNPCs []domain.NPC) (string, string) {
 	cleanID := strings.TrimSpace(speakerID)
 	cleanName := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(speakerName), "@"))
-	for _, npc := range activeNPCs {
-		if cleanID != "" && npc.ID == cleanID {
-			return npc.ID, npc.Name
+	if cleanID != "" {
+		for _, npc := range activeNPCs {
+			if npc.ID == cleanID {
+				return npc.ID, npc.Name
+			}
 		}
-		if cleanName != "" && isNPCAliasInList(npc, []string{cleanName}) {
-			return npc.ID, npc.Name
+	}
+	if cleanName != "" {
+		// Pass 1: exact match across displayed/numbered Name, CanonicalName, and known aliases
+		// so numbered callouts like "@港邊市集的女子 2" never falsely match "#1" via substring checks.
+		for _, npc := range activeNPCs {
+			if strings.EqualFold(strings.TrimSpace(npc.Name), cleanName) ||
+				strings.EqualFold(strings.TrimSpace(npc.CanonicalName), cleanName) {
+				return npc.ID, npc.Name
+			}
+			for _, alias := range npc.AllNames() {
+				if strings.EqualFold(strings.TrimSpace(alias), cleanName) {
+					return npc.ID, npc.Name
+				}
+			}
+		}
+		// Pass 2: fuzzy/partial alias fallback only if no exact match exists.
+		for _, npc := range activeNPCs {
+			if isNPCAliasInList(npc, []string{cleanName}) {
+				return npc.ID, npc.Name
+			}
 		}
 	}
 	return cleanID, cleanName

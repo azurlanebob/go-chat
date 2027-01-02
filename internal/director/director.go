@@ -1021,7 +1021,8 @@ func (d *SceneDirector) ResolveCharacterStarTimestamp(ctx context.Context, chara
 func (d *SceneDirector) ProjectSidebarNPCs(ctx context.Context, rc domain.RoomContext, asOfStarTimestamp int64) []domain.NPC {
 	history := d.loadCausalityHistoryForCharacter(ctx, rc.RoomID, rc.CharacterID, asOfStarTimestamp, 15)
 	projected := ProjectSidebarNPCList(rc, history, domain.DefaultFocusNPCsCap)
-	return d.ProjectRoomNPCsForViewerAt(ctx, rc.WorldID, rc.CharacterID, projected, asOfStarTimestamp, d.primaryRoomLocale(rc.RoomID))
+	viewNPCs := d.ProjectRoomNPCsForViewerAt(ctx, rc.WorldID, rc.CharacterID, projected, asOfStarTimestamp, d.primaryRoomLocale(rc.RoomID))
+	return disambiguateDuplicateDisplayNPCs(viewNPCs)
 }
 
 // EngageNPC promotes an in-scene Nearby NPC to Focus immediately when selected from the
@@ -2179,13 +2180,16 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		})
 	}
 
-	// Match any co-op NPC speakers against existing room NPCs (never auto-spawn)
+	// Match any co-op NPC speakers against projected (numbered) room NPCs (never auto-spawn)
+	projectedActive := disambiguateDuplicateDisplayNPCs(
+		d.ProjectRoomNPCsForViewerAt(ctx, rc.WorldID, rc.CharacterID, rc.ActiveNPCs(), rc.Scene.StarTimestamp, srcLocale),
+	)
 	for i := range parsedComposite.StorySegments {
 		seg := &parsedComposite.StorySegments[i]
 		if seg.Kind != SegmentKindNPC || seg.SpeakerID != "" {
 			continue
 		}
-		if spID, spName := resolveCoopNPCSpeaker("", seg.SpeakerName, rc.ActiveNPCs()); spID != "" {
+		if spID, spName := resolveCoopNPCSpeaker("", seg.SpeakerName, projectedActive); spID != "" {
 			seg.SpeakerID = spID
 			seg.SpeakerName = spName
 		}
@@ -2817,8 +2821,14 @@ func (d *SceneDirector) runBackgroundExtraction(
 	sysPrompt, userPrompt := BuildExtractionPromptsWithWorld(speaker, rc, history, userMsg.Content, inRoomKnowledge, wp)
 	meta := &LLMCallMeta{}
 	llmCtx := WithLLMCallMeta(WithOllamaFormat(ctx, "json"), meta)
+	d.mu.RLock()
+	comp := d.completer
+	d.mu.RUnlock()
+	if comp == nil {
+		return
+	}
 	started := time.Now()
-	rawJSON, err := d.completer.Complete(llmCtx, sysPrompt, userPrompt)
+	rawJSON, err := comp.Complete(llmCtx, sysPrompt, userPrompt)
 	elapsedMs := time.Since(started).Milliseconds()
 	if err != nil {
 		d.recordLLMLogFromMeta(worldID, rc.RoomID, "extractor", speaker.ID, meta, sysPrompt+"\n\n"+userPrompt, "", "error", err, elapsedMs)

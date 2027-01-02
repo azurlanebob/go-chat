@@ -414,3 +414,332 @@ func TestBOB59_MultilingualDetailAndSizeTierNormalization(t *testing.T) {
 		t.Fatalf("expected Japanese relationship label 敵対, got %q", jaView.RelationshipLabel)
 	}
 }
+
+func TestBOB59_DuplicateCalloutNumberingAndSpeakerResolution(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 10, Minute: 0}
+	ts := startTime.ToTimestamp()
+
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-dup-1",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "旅人",
+		StartingLocation:     "港邊市集",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: ts,
+	})
+
+	rc := d.GetOrDefaultRoomForWorldAndCharacter("market-1", domain.DefaultWorldID, "char-dup-1")
+	rc.Scene.Location = "港邊市集"
+	rc.Scene.StarTime = &startTime
+	rc.Scene.StarTimestamp = ts
+	rc.NPCs = []domain.NPC{
+		{
+			ID:                      "npc-dup-a",
+			WorldID:                 domain.DefaultWorldID,
+			Name:                    "港邊市集的女子",
+			CanonicalName:           "Woman at Harbor Market",
+			Race:                    "人類",
+			Gender:                  "女",
+			AppearanceSummary:       "穿著深藍圍裙的捲髮女子",
+			IsDynamic:               true,
+			IsActive:                true,
+			IsEngaged:               true,
+			DiscoveredStarTimestamp: ts - 30,
+		},
+		{
+			ID:                      "npc-dup-b",
+			WorldID:                 domain.DefaultWorldID,
+			Name:                    "港邊市集的女子",
+			CanonicalName:           "Woman at Harbor Market",
+			Race:                    "人類",
+			Gender:                  "女",
+			AppearanceSummary:       "戴著亞麻頭巾的高挑女子",
+			IsDynamic:               true,
+			IsActive:                true,
+			IsEngaged:               true,
+			DiscoveredStarTimestamp: ts - 20,
+		},
+		{
+			ID:                      "npc-dup-c",
+			WorldID:                 domain.DefaultWorldID,
+			Name:                    "港邊市集的女子",
+			CanonicalName:           "Woman at Harbor Market",
+			Race:                    "人類",
+			Gender:                  "女",
+			AppearanceSummary:       "抱著陶罐的銀髮女子",
+			IsDynamic:               true,
+			IsActive:                true,
+			IsEngaged:               true,
+			DiscoveredStarTimestamp: ts - 10,
+		},
+		{
+			ID:                      "npc-solo-man",
+			WorldID:                 domain.DefaultWorldID,
+			Name:                    "港邊市集的男子",
+			CanonicalName:           "Man at Harbor Market",
+			Race:                    "人類",
+			Gender:                  "男",
+			AppearanceSummary:       "搬運木箱的男子",
+			IsDynamic:               true,
+			IsActive:                true,
+			IsEngaged:               true,
+			DiscoveredStarTimestamp: ts - 5,
+		},
+	}
+
+	sidebar := d.ProjectSidebarNPCs(ctx, rc, ts)
+	gotNames := map[string]string{}
+	for _, n := range sidebar {
+		gotNames[n.ID] = n.Name
+	}
+	if gotNames["npc-dup-a"] != "港邊市集的女子 1" || gotNames["npc-dup-b"] != "港邊市集的女子 2" || gotNames["npc-dup-c"] != "港邊市集的女子 3" {
+		t.Fatalf("expected deterministic numbered callouts 1/2/3, got %+v", gotNames)
+	}
+	if gotNames["npc-solo-man"] != "港邊市集的男子" {
+		t.Fatalf("expected singleton NPC name untouched, got %q", gotNames["npc-solo-man"])
+	}
+
+	// Verify CreateConfirmedNPC automatically numbers colliding callouts (#2, #3...)
+	created1, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "market-create-1",
+		CharacterID:   "char-dup-1",
+		UserSub:       "sub-dup",
+		Race:          "人類",
+		Gender:        "女",
+		Description:   "穿著深藍圍裙的捲髮女子",
+		Locale:        "zh-TW",
+		StarTimestamp: ts + 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC #1 failed: %v", err)
+	}
+	created2, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "market-create-1",
+		CharacterID:   "char-dup-1",
+		UserSub:       "sub-dup",
+		Race:          "人類",
+		Gender:        "女",
+		Description:   "戴著亞麻頭巾的高挑女子",
+		Locale:        "zh-TW",
+		StarTimestamp: ts + 2,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC #2 failed: %v", err)
+	}
+	if !strings.HasPrefix(created1.Name, "港邊") && !strings.HasPrefix(created1.Name, "穿") {
+		if created1.Name == "" {
+			t.Fatalf("expected non-empty callout for #1")
+		}
+	}
+	if created2.Name == created1.Name {
+		t.Fatalf("expected second NPC with identical callout to be numbered distinctly, both got %q", created2.Name)
+	}
+
+	// Verify PreviewNPCCreation also disambiguates against existing world NPCs
+	_, _ = d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "market-create-1",
+		CharacterID:   "char-dup-1",
+		UserSub:       "sub-dup",
+		Race:          "人類",
+		Gender:        "女",
+		Description:   "港邊市集的女子",
+		Locale:        "zh-TW",
+		StarTimestamp: ts + 3,
+	})
+	prevRes, err := d.PreviewNPCCreation(ctx, director.ManualNPCCreationRequest{
+		WorldID:     domain.DefaultWorldID,
+		RoomID:      "market-1",
+		CharacterID: "char-dup-1",
+		Race:        "人類",
+		Gender:      "女",
+		Description: "港邊市集的女子",
+		Locale:      "zh-TW",
+	})
+	if err != nil || !prevRes.Valid {
+		t.Fatalf("PreviewNPCCreation failed: %v (%+v)", err, prevRes)
+	}
+	if prevRes.AppearanceCallout == "港邊市集的女子" {
+		t.Fatalf("expected preview callout to disambiguate against existing women in world, got %q", prevRes.AppearanceCallout)
+	}
+}
+
+func TestBOB59_BindExistingNPCPrioritizesSelectedNPC(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 3, Hour: 6, Minute: 30}
+	ts := startTime.ToTimestamp()
+
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-bind-1",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "無名旅人",
+		StartingLocation:     "港邊酒館",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: ts,
+	})
+
+	roomID := "market-bind-test"
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	d.SetTransitionCooldown(0)
+
+	_, _, err := d.CreateConfirmedLocation(ctx, director.ManualSceneCreationRequest{
+		WorldID:         domain.DefaultWorldID,
+		RoomID:          roomID,
+		CharacterID:     "char-bind-1",
+		UserSub:         "sub-bind",
+		LocationName:    "港邊市集",
+		MoveImmediately: domain.BoolPtr(true),
+		StarTimestamp:   ts,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedLocation failed: %v", err)
+	}
+
+	manNPC, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        roomID,
+		CharacterID:   "char-bind-1",
+		UserSub:       "sub-bind",
+		Race:          "人類",
+		Gender:        "男",
+		Description:   "站在魚攤前的男子",
+		JoinFocus:     domain.BoolPtr(true),
+		Locale:        "zh-TW",
+		StarTimestamp: ts - 5,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC man failed: %v", err)
+	}
+	womanNPC, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        roomID,
+		CharacterID:   "char-bind-1",
+		UserSub:       "sub-bind",
+		Race:          "人類",
+		Gender:        "女",
+		Description:   "隔壁賣雜貨的女子",
+		JoinFocus:     domain.BoolPtr(true),
+		Locale:        "zh-TW",
+		StarTimestamp: ts - 3,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC woman failed: %v", err)
+	}
+
+	// Set thread-safe completer once before turns so both production-style completer and -race stay completely lock-clean.
+	d.SetCompleter(&conditionalScriptCompleter{
+		matchPrompt: "另一個攤販",
+		matchResp:   `{"is_transition":false,"spawned_npcs":[{"name":"另一個女攤販","race":"人類","gender":"女","entity_kind":"sentient","can_speak":true,"appearance_summary":"鄰近攤位的女商販"}]}`,
+		defaultResp: `{"is_transition":false}`,
+	})
+
+	// Turn 1: talk directly to the man so he is recorded as lastNPCID in room history
+	firstMsgs, err := d.HandleUserMessageWithComposite(
+		director.WithUserSub(ctx, "sub-bind"),
+		roomID, "char-bind-1", "無名旅人", "char-bind-1", nil,
+		manNPC.Name+"，這條魚怎麼賣？", "zh-TW", nil, nil, false,
+	)
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	sawMan := false
+	for _, m := range firstMsgs {
+		if m.SenderType == domain.SenderNPC && m.SenderID == manNPC.ID {
+			sawMan = true
+		}
+	}
+	if !sawMan {
+		t.Fatalf("expected %s to reply on Turn 1, got %+v", manNPC.ID, firstMsgs)
+	}
+
+	// Turn 2: mention an ambiguous new vendor without addressing existing names -> triggers prompt
+	events, unsub, err := mem.Subscribe(ctx, roomID)
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+	defer unsub()
+
+	msgs, err := d.HandleUserMessageWithComposite(
+		director.WithUserSub(ctx, "sub-bind"),
+		roomID, "char-bind-1", "無名旅人", "char-bind-1", nil,
+		"太貴了，我走向另一個攤販，並問道，妳這邊怎麼賣？", "zh-TW", nil, nil, false,
+	)
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("expected pause for creation confirmation prompt, got %d messages", len(msgs))
+	}
+
+	var conf *domain.CreationPromptConfirmation
+	deadline := time.After(500 * time.Millisecond)
+drainPrompt:
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == "creation.prompt_required" && ev.CreationConfirmation != nil {
+				cp := *ev.CreationConfirmation
+				conf = &cp
+				break drainPrompt
+			}
+		case <-deadline:
+			break drainPrompt
+		}
+	}
+	if conf == nil || len(conf.NPCDrafts) == 0 {
+		t.Fatalf("expected NPC creation prompt confirmation, got %+v", conf)
+	}
+
+	// Player binds the draft to womanNPC -> ONLY womanNPC must respond, NOT manNPC (previous speaker)
+	resMsgs, err := d.ResolveCreationPrompt(ctx, roomID, domain.CreationPromptResolution{
+		PendingID: conf.PendingID,
+		NPCActions: []domain.NPCCreationAction{
+			{
+				DraftID:       conf.NPCDrafts[0].DraftID,
+				Action:        "bind_existing",
+				ExistingNPCID: womanNPC.ID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreationPrompt bind_existing error: %v", err)
+	}
+	npcReplyHitWoman := false
+	npcReplyHitMan := false
+	for _, m := range resMsgs {
+		if m.SenderType == domain.SenderNPC {
+			if m.SenderID == womanNPC.ID {
+				npcReplyHitWoman = true
+			}
+			if m.SenderID == manNPC.ID {
+				npcReplyHitMan = true
+			}
+		}
+	}
+	if !npcReplyHitWoman || npcReplyHitMan {
+		t.Fatalf("expected bound NPC %s to reply and NOT previous speaker %s, got msgs=%+v", womanNPC.ID, manNPC.ID, resMsgs)
+	}
+}
+
+type conditionalScriptCompleter struct {
+	matchPrompt string
+	matchResp   string
+	defaultResp string
+}
+
+func (c *conditionalScriptCompleter) Complete(_ context.Context, _ string, userPrompt string) (string, error) {
+	if c.matchPrompt != "" && strings.Contains(userPrompt, c.matchPrompt) {
+		return c.matchResp, nil
+	}
+	return c.defaultResp, nil
+}

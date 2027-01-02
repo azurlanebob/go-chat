@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -467,32 +468,135 @@ func prefixMacroIfMissing(userLocName, macroName, fusedDefault string) string {
 	return fusedDefault
 }
 
+func disambiguateDuplicateDisplayNPCs(npcs []domain.NPC) []domain.NPC {
+	if len(npcs) <= 1 {
+		return npcs
+	}
+	out := make([]domain.NPC, len(npcs))
+	copy(out, npcs)
+
+	// Group indices by exact trimmed display Name (case-insensitive).
+	groups := make(map[string][]int, len(out))
+	for i, n := range out {
+		key := strings.ToLower(strings.TrimSpace(n.Name))
+		if key == "" {
+			continue
+		}
+		groups[key] = append(groups[key], i)
+	}
+
+	// Reserve all non-duplicate display names so auto-numbering skips existing "... N" entries.
+	usedNames := make(map[string]bool, len(out))
+	for _, n := range out {
+		key := strings.ToLower(strings.TrimSpace(n.Name))
+		if key != "" && len(groups[key]) < 2 {
+			usedNames[key] = true
+		}
+	}
+
+	for key, idxs := range groups {
+		if len(idxs) < 2 {
+			continue
+		}
+		sort.SliceStable(idxs, func(a, b int) bool {
+			na, nb := out[idxs[a]], out[idxs[b]]
+			if na.DiscoveredStarTimestamp != nb.DiscoveredStarTimestamp {
+				return na.DiscoveredStarTimestamp < nb.DiscoveredStarTimestamp
+			}
+			return na.ID < nb.ID
+		})
+		_ = key
+		seq := 1
+		for _, idx := range idxs {
+			base := strings.TrimSpace(out[idx].Name)
+			var candidate string
+			for {
+				candidate = fmt.Sprintf("%s %d", base, seq)
+				seq++
+				if !usedNames[strings.ToLower(candidate)] {
+					break
+				}
+			}
+			usedNames[strings.ToLower(candidate)] = true
+			numSuffix := strings.TrimPrefix(candidate, base) // " 1", " 2", ...
+			out[idx].Name = candidate
+			if strings.TrimSpace(out[idx].CanonicalName) != "" && !strings.HasSuffix(strings.TrimSpace(out[idx].CanonicalName), numSuffix) {
+				out[idx].CanonicalName = strings.TrimSpace(out[idx].CanonicalName) + numSuffix
+			}
+			if len(out[idx].Translations) > 0 {
+				cloned := make(map[string]string, len(out[idx].Translations))
+				for loc, val := range out[idx].Translations {
+					trimmedVal := strings.TrimSpace(val)
+					if trimmedVal != "" && !strings.HasSuffix(trimmedVal, numSuffix) {
+						cloned[loc] = trimmedVal + numSuffix
+					} else {
+						cloned[loc] = val
+					}
+				}
+				out[idx].Translations = cloned
+			}
+		}
+	}
+	return out
+}
+
+func disambiguateCalloutName(baseCallout string, existing []domain.NPC) string {
+	base := strings.TrimSpace(baseCallout)
+	if base == "" || len(existing) == 0 {
+		return base
+	}
+	used := make(map[string]bool, len(existing)*2)
+	hasBase := false
+	baseLower := strings.ToLower(base)
+	for _, n := range existing {
+		for _, cand := range []string{n.Name, n.CanonicalName} {
+			c := strings.TrimSpace(cand)
+			if c == "" {
+				continue
+			}
+			cl := strings.ToLower(c)
+			used[cl] = true
+			if cl == baseLower {
+				hasBase = true
+			}
+		}
+		for _, tr := range n.Translations {
+			c := strings.TrimSpace(tr)
+			if c == "" {
+				continue
+			}
+			cl := strings.ToLower(c)
+			used[cl] = true
+			if cl == baseLower {
+				hasBase = true
+			}
+		}
+	}
+	if !hasBase && !used[baseLower] {
+		return base
+	}
+	for seq := 2; seq < 1000; seq++ {
+		cand := fmt.Sprintf("%s %d", base, seq)
+		if !used[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+	return base
+}
+
 func (d *SceneDirector) buildExistingNPCOptions(ctx context.Context, rc domain.RoomContext, worldID string, worldNPCs []domain.NPC, starTs int64, locale string) []domain.ExistingNPCOption {
 	seen := make(map[string]bool)
-	var out []domain.ExistingNPCOption
-	addOption := func(n domain.NPC, tier string) {
+	var rawList []domain.NPC
+	tiersByID := make(map[string]string)
+	locByID := make(map[string]string)
+	collect := func(n domain.NPC, tier string) {
 		if n.ID == "" || seen[n.ID] || !n.IsAliveAt(starTs) {
 			return
 		}
 		seen[n.ID] = true
-		projList := d.ProjectRoomNPCsForViewerAt(ctx, worldID, rc.CharacterID, []domain.NPC{n}, starTs, locale)
-		display := n.Name
-		appSum := n.AppearanceSummary
-		race := n.Race
-		if len(projList) > 0 {
-			display = projList[0].Name
-			appSum = projList[0].AppearanceSummary
-			race = projList[0].Race
-		}
-		out = append(out, domain.ExistingNPCOption{
-			ID:                n.ID,
-			Name:              display,
-			DisplayName:       display,
-			Race:              race,
-			AppearanceSummary: appSum,
-			Location:          fallbackStr(n.Location, n.HomeLocation),
-			SceneTier:         tier,
-		})
+		rawList = append(rawList, n)
+		tiersByID[n.ID] = tier
+		locByID[n.ID] = fallbackStr(n.Location, n.HomeLocation)
 	}
 	for _, n := range rc.NPCs {
 		tier := "nearby"
@@ -503,13 +607,30 @@ func (d *SceneDirector) buildExistingNPCOptions(ctx context.Context, rc domain.R
 		} else if n.DepartedStarTimestamp > 0 {
 			tier = "departed"
 		}
-		addOption(n, tier)
+		collect(n, tier)
 	}
 	for _, n := range worldNPCs {
-		if len(out) >= 24 {
+		if len(rawList) >= 80 {
 			break
 		}
-		addOption(n, "world")
+		collect(n, "world")
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	projList := d.ProjectRoomNPCsForViewerAt(ctx, worldID, rc.CharacterID, rawList, starTs, locale)
+	projList = disambiguateDuplicateDisplayNPCs(projList)
+	out := make([]domain.ExistingNPCOption, 0, len(projList))
+	for _, p := range projList {
+		out = append(out, domain.ExistingNPCOption{
+			ID:                p.ID,
+			Name:              p.Name,
+			DisplayName:       p.Name,
+			Race:              p.Race,
+			AppearanceSummary: p.AppearanceSummary,
+			Location:          locByID[p.ID],
+			SceneTier:         tiersByID[p.ID],
+		})
 	}
 	return out
 }
@@ -573,6 +694,9 @@ func (d *SceneDirector) detectPendingCreationDrafts(
 	var npcDrafts []domain.PendingNPCCreationDraft
 	seenDraftKeys := make(map[string]bool)
 
+	projectedActive := disambiguateDuplicateDisplayNPCs(
+		d.ProjectRoomNPCsForViewerAt(ctx, worldID, rc.CharacterID, rc.ActiveNPCs(), starTs, locale),
+	)
 	// 1. Co-op @NewNPC segments not matching any active or world NPC
 	for _, seg := range parsedComposite.StorySegments {
 		if seg.Kind != SegmentKindNPC || seg.SpeakerID != "" {
@@ -582,7 +706,7 @@ func (d *SceneDirector) detectPendingCreationDrafts(
 		if rawName == "" || isOutOfWorldTextWithWorld(rawName, wp) || isNarrativeClauseNotNPCName(rawName) {
 			continue
 		}
-		if spID, _ := resolveCoopNPCSpeaker("", rawName, rc.ActiveNPCs()); spID != "" {
+		if spID, _ := resolveCoopNPCSpeaker("", rawName, projectedActive); spID != "" {
 			continue
 		}
 		if idx := findMatchingNPCIndex(worldNPCs, rawName, rc.Scene.Location, ""); idx >= 0 {
@@ -682,8 +806,7 @@ func (d *SceneDirector) detectPendingCreationDrafts(
 			rGender, rBody, rSize, _ := ResolveSpawnedNPCPhysicalAndCharm(spec, resolvedRace, entKind, spec.RPGClass, seed, wp)
 			acq, _, _ := ResolveSpawnedNPCInitialRelationship(spec)
 			known := acq != domain.AcquaintanceStranger && acq != ""
-			// Distinguish proper name vs descriptive callout
-			callout := rawName
+			callout := disambiguateCalloutName(rawName, append(append([]domain.NPC(nil), rc.NPCs...), worldNPCs...))
 			prefillName := ""
 			if known && !strings.HasPrefix(rawName, "疑似") {
 				prefillName = rawName
@@ -935,11 +1058,15 @@ func (d *SceneDirector) CreateConfirmedNPC(ctx context.Context, req ManualNPCCre
 	}
 	canSpeak := entKind != domain.NPCEntityKindCreature
 
-	// Determine appearance callout (never "無名旅人")
+	// Determine appearance callout (never "無名旅人") and disambiguate duplicates
 	appearanceName := rawCallout
 	if appearanceName == "" || isReservedPlayerOrGenericNPCName(appearanceName, wp) {
 		appearanceName = synthesizeAppearanceCallout(rawRace, req.Gender, rawDesc, targetLoc, wp, isCreature)
 	}
+	baseSynthesizedCallout := appearanceName
+	existingPool := append([]domain.NPC(nil), rc.NPCs...)
+	existingPool = append(existingPool, d.listWorldNPCsForScene(ctx, worldID)...)
+	appearanceName = disambiguateCalloutName(appearanceName, existingPool)
 
 	npcID := "npc-dyn-" + strings.ToLower(domain.NewULID())
 	personalitySeed := DerivePersonalitySeed(npcID)
@@ -1040,6 +1167,15 @@ func (d *SceneDirector) CreateConfirmedNPC(ctx context.Context, req ManualNPCCre
 		transMap = map[string]string{"zh-TW": appearanceName}
 	}
 	autoAliases := buildCombinedSpawnAliases(appearanceName, canonicalCallout, nil)
+	if baseSynthesizedCallout != "" && !strings.EqualFold(appearanceName, baseSynthesizedCallout) {
+		filtered := make([]string, 0, len(autoAliases))
+		for _, a := range autoAliases {
+			if !strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(baseSynthesizedCallout)) {
+				filtered = append(filtered, a)
+			}
+		}
+		autoAliases = filtered
+	}
 	if rawTrueName != "" {
 		autoAliases = mergeUniqueStrings(autoAliases, []string{rawTrueName})
 	}
@@ -1353,6 +1489,7 @@ func (d *SceneDirector) PreviewNPCCreation(ctx context.Context, req ManualNPCCre
 	callout := strings.TrimSpace(req.AppearanceCallout)
 	if callout == "" {
 		callout = synthesizeAppearanceCallout(rawRace, req.Gender, rawDesc, "", wp, isCreature)
+		callout = disambiguateCalloutName(callout, d.listWorldNPCsForScene(ctx, worldID))
 	}
 	return &NPCCreationPreviewResult{
 		Valid:             true,
@@ -1432,6 +1569,36 @@ func (d *SceneDirector) GetNPCDetailForViewer(
 	proj := *npc
 	if len(projList) > 0 {
 		proj = projList[0]
+	}
+	// Keep displayed name synchronized with sidebar numbering if sibling NPCs in the active room share a callout
+	if charID != "" {
+		var roomPeers []domain.NPC
+		d.mu.RLock()
+		for _, rc := range d.rooms {
+			if rc.WorldID == worldID && rc.CharacterID == charID {
+				for _, rn := range rc.NPCs {
+					if rn.ID == npc.ID {
+						roomPeers = append([]domain.NPC(nil), rc.NPCs...)
+						break
+					}
+				}
+			}
+			if len(roomPeers) > 0 {
+				break
+			}
+		}
+		d.mu.RUnlock()
+		if len(roomPeers) > 1 {
+			projectedPeers := disambiguateDuplicateDisplayNPCs(
+				d.ProjectRoomNPCsForViewerAt(ctx, worldID, charID, roomPeers, asOfStarTs, locale),
+			)
+			for _, pp := range projectedPeers {
+				if pp.ID == npc.ID {
+					proj = pp
+					break
+				}
+			}
+		}
 	}
 
 	knownByViewer := proj.KnownByViewer || !npc.IsDynamic
@@ -2341,6 +2508,8 @@ func (d *SceneDirector) ResolveCreationPrompt(
 
 	// 2. Resolve NPCs in target scene
 	var newlySpawned []domain.NPC
+	boundNPCIDs := make(map[string]bool)
+	boundNPCNotes := make([]string, 0, 2)
 	coopResolvedMap := make(map[string]domain.NPC)
 	cancelledCoopNames := make(map[string]bool)
 	actionByDraft := make(map[string]domain.NPCCreationAction, len(res.NPCActions))
@@ -2412,28 +2581,65 @@ func (d *SceneDirector) ResolveCreationPrompt(
 			}
 		case "bind_existing":
 			if act.ExistingNPCID != "" {
+				boundNPCIDs[act.ExistingNPCID] = true
 				aliasToAdd := fallbackStr(strings.TrimSpace(act.AliasToAdd), fallbackStr(nDraft.AppearanceCallout, nDraft.Name))
 				if cmRepo, okCM := d.repo.(repository.CreationManagementRepository); okCM && aliasToAdd != "" {
 					_, _ = cmRepo.AddNPCAliases(ctx, worldID, act.ExistingNPCID, []string{aliasToAdd})
 				}
-				// Engage & attach alias in live room session
+				// Always sync against latest room copy so earlier CreateConfirmedNPC edits are preserved
+				// and bind_existing changes are never wiped by EngageNPC or subsequent reload.
+				rc = d.GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, pending.CharacterID)
+				rc.CharacterID = strings.TrimSpace(pending.CharacterID)
+				foundInRoom := false
 				for i := range rc.NPCs {
 					if rc.NPCs[i].ID == act.ExistingNPCID {
+						foundInRoom = true
 						if aliasToAdd != "" {
 							rc.NPCs[i].Aliases = mergeUniqueStrings(rc.NPCs[i].Aliases, []string{aliasToAdd})
 						}
-						if rc.NPCs[i].IsPresentInScene() {
-							rc.NPCs[i].IsEngaged = true
-							rc.NPCs[i].NeglectRounds = 0
-							rc.NPCs[i].EngagedOrder = nextNPCEngagedOrder()
+						rc.NPCs[i].IsActive = true
+						rc.NPCs[i].IsEngaged = true
+						rc.NPCs[i].NeglectRounds = 0
+						rc.NPCs[i].EngagedOrder = nextNPCEngagedOrder()
+						if strings.TrimSpace(rc.NPCs[i].Location) == "" || rc.NPCs[i].Location != rc.Scene.Location {
+							rc.NPCs[i].Location = rc.Scene.Location
 						}
 						if nDraft.CoopSegmentSpeaker != "" {
 							coopResolvedMap[strings.ToLower(nDraft.CoopSegmentSpeaker)] = rc.NPCs[i]
 						}
+						boundNPCNotes = append(boundNPCNotes, fmt.Sprintf("The player explicitly selected and is directly addressing existing NPC %s (%s) via alias %q in this turn; prioritize %s to respond.", rc.NPCs[i].Name, rc.NPCs[i].ID, aliasToAdd, rc.NPCs[i].Name))
 						break
 					}
 				}
-				d.EngageNPC(ctx, roomID, act.ExistingNPCID, pending.CharacterID)
+				if !foundInRoom {
+					var loaded *domain.NPC
+					if cmRepo, okCM := d.repo.(repository.CreationManagementRepository); okCM {
+						loaded, _ = cmRepo.GetNPCByID(ctx, worldID, act.ExistingNPCID)
+					}
+					if loaded != nil {
+						cp := loaded.Clone()
+						if aliasToAdd != "" {
+							cp.Aliases = mergeUniqueStrings(cp.Aliases, []string{aliasToAdd})
+						}
+						cp.IsActive = true
+						cp.IsEngaged = true
+						cp.NeglectRounds = 0
+						cp.EngagedOrder = nextNPCEngagedOrder()
+						cp.Location = rc.Scene.Location
+						cp.DepartedStarTimestamp = 0
+						cp.DepartedFromLocation = ""
+						cp.DepartedToLocation = ""
+						rc.NPCs = append(rc.NPCs, cp)
+						if nDraft.CoopSegmentSpeaker != "" {
+							coopResolvedMap[strings.ToLower(nDraft.CoopSegmentSpeaker)] = cp
+						}
+						boundNPCNotes = append(boundNPCNotes, fmt.Sprintf("The player explicitly selected and is directly addressing existing NPC %s (%s) via alias %q in this turn; prioritize %s to respond.", cp.Name, cp.ID, aliasToAdd, cp.Name))
+					}
+				}
+				d.mu.Lock()
+				d.rooms[roomSessionKey(roomID, pending.CharacterID)] = rc.Clone()
+				d.mu.Unlock()
+				d.persistRoomContext(ctx, rc.Clone(), nil)
 			}
 		default: // "cancel"
 			if nDraft.CoopSegmentSpeaker != "" {
@@ -2530,14 +2736,22 @@ func (d *SceneDirector) ResolveCreationPrompt(
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 	})
 
-	var extraNotes []string
+	extraNotes := append([]string(nil), boundNPCNotes...)
 	if len(newlySpawned) > 0 {
 		includeNarrator = true
 	}
-	newlyEngagedMap := make(map[string]bool, len(newlySpawned))
+	newlyEngagedMap := make(map[string]bool, len(newlySpawned)+len(boundNPCIDs))
 	for _, sp := range newlySpawned {
 		for _, rn := range rc.NPCs {
 			if rn.ID == sp.ID && rn.IsEngaged {
+				newlyEngagedMap[rn.ID] = true
+				break
+			}
+		}
+	}
+	for id := range boundNPCIDs {
+		for _, rn := range rc.NPCs {
+			if rn.ID == id && rn.IsEngaged {
 				newlyEngagedMap[rn.ID] = true
 				break
 			}
