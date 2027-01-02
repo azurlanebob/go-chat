@@ -373,3 +373,44 @@ func TestBOB59_MacroRegionFootprint6kmAndLandmarkFusion(t *testing.T) {
 		t.Fatalf("expected macro regions returned for map overlay")
 	}
 }
+
+func TestBOB59_MultilingualDetailAndSizeTierNormalization(t *testing.T) {
+	if got := domain.NormalizeSizeTier("gargantuan"); got != domain.SizeTierColossal {
+		t.Fatalf("expected gargantuan alias to normalize to %q, got %q", domain.SizeTierColossal, got)
+	}
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 10, Minute: 0}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-ja-1",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "レン",
+		StartingLocation:     "港邊酒館",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: startTime.ToTimestamp(),
+	})
+	npc, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:                   domain.DefaultWorldID,
+		RoomID:                    "tavern-1",
+		CharacterID:               "char-ja-1",
+		UserSub:                   "sub-ja",
+		Race:                      "人類",
+		Gender:                    "female",
+		InitialAcquaintanceStatus: domain.AcquaintanceHostile,
+		KnownByPlayer:             false,
+		Description:               "港の市場に立つ女性",
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC failed: %v", err)
+	}
+	jaView, err := d.GetNPCDetailForViewer(ctx, domain.DefaultWorldID, npc.ID, "char-ja-1", "sub-ja", startTime.ToTimestamp(), "ja")
+	if err != nil || jaView == nil {
+		t.Fatalf("GetNPCDetailForViewer failed: %v", err)
+	}
+	if jaView.RelationshipLabel != "敵対" {
+		t.Fatalf("expected Japanese relationship label 敵対, got %q", jaView.RelationshipLabel)
+	}
+}
