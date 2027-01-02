@@ -417,8 +417,8 @@ func TestTrackBIsolatesAsymmetricHiddenSkillKnowledge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 beats, got %d", len(msgs))
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 split messages (2 beats each with action+dialogue), got %d", len(msgs))
 	}
 	if len(qcs.layer3Calls) != 2 {
 		t.Fatalf("expected Track B to physically split asymmetric skill knowledge into 2 LLM calls, got %d", len(qcs.layer3Calls))

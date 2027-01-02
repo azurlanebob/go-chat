@@ -200,36 +200,61 @@ func formatBeatCanonicalContent(b SceneBeatOutput) string {
 	return formatBeatContentForLocale(b, domain.DefaultLocale)
 }
 
-func formatBeatContentForLocale(b SceneBeatOutput, targetLocale string) string {
-	action := strings.TrimSpace(b.Action)
-	dialogue := ""
-	if b.Dialogue != nil {
-		dialogue = strings.TrimSpace(*b.Dialogue)
+// StripWrappingAsterisks removes paired outer or inline *...* action markers
+// so action beats store clean prose without raw markdown asterisks.
+func StripWrappingAsterisks(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
 	}
+	for len(trimmed) >= 2 && strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "*"), "*"))
+		if inner == trimmed {
+			break
+		}
+		trimmed = inner
+	}
+	trimmed = strings.TrimLeft(trimmed, "*")
+	trimmed = strings.TrimRight(trimmed, "*")
+	return strings.TrimSpace(trimmed)
+}
+
+func formatBeatActionText(b SceneBeatOutput, targetLocale string) string {
+	action := StripWrappingAsterisks(b.Action)
+	if action != "" {
+		return action
+	}
+	if b.BeatType != BeatTypeActionOnly {
+		return ""
+	}
+	switch domain.NormalizeLocale(targetLocale) {
+	case "zh-TW":
+		return "靜靜注視著現場"
+	case "zh-CN":
+		return "静静注视着现场"
+	case "ja":
+		return "静かに様子を見つめている"
+	case "ko":
+		return "조용히 상황을 지켜본다"
+	default:
+		return "watches silently"
+	}
+}
+
+func formatBeatDialogueText(b SceneBeatOutput) string {
+	if b.Dialogue == nil {
+		return ""
+	}
+	return strings.TrimSpace(*b.Dialogue)
+}
+
+func formatBeatContentForLocale(b SceneBeatOutput, targetLocale string) string {
+	action := formatBeatActionText(b, targetLocale)
+	dialogue := formatBeatDialogueText(b)
 	if b.BeatType == BeatTypeActionOnly || dialogue == "" {
-		if action == "" {
-			switch domain.NormalizeLocale(targetLocale) {
-			case "zh-TW":
-				return "*靜靜注視著現場*"
-			case "zh-CN":
-				return "*静静注视着现场*"
-			case "ja":
-				return "*静かに様子を見つめている*"
-			case "ko":
-				return "*조용히 상황을 지켜본다*"
-			default:
-				return "*watches silently*"
-			}
-		}
-		if strings.HasPrefix(action, "*") && strings.HasSuffix(action, "*") {
-			return action
-		}
-		return "*" + action + "*"
+		return action
 	}
 	if action != "" {
-		if !strings.HasPrefix(action, "*") {
-			action = "*" + action + "*"
-		}
 		return action + " " + dialogue
 	}
 	return dialogue
@@ -689,6 +714,8 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		}
 	}
 	targetLoc := TurnTargetLocaleFromContext(ctx)
+	latestUserText := extractLatestUserTurnText(history)
+	isProvokedTurn := HasPhysicalProvocationCue(latestUserText)
 	asOfTs := rc.Scene.StarTimestamp
 	if speaker != nil && speaker.CurrentStarTimestamp > 0 {
 		asOfTs = speaker.CurrentStarTimestamp
@@ -810,12 +837,21 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				sb.WriteString(fmt.Sprintf("   Known facts about %s: %s\n", actorLabel, strings.Join(factStrs, "; ")))
 			}
 			assess := EvaluatePairwiseInfluence(speaker, *npc, npcFacts[npc.ID], npcRels[npc.ID], playerInv, rc.Scene, &pack)
-			if len(assess.PromptDirectives) > 0 {
+			var dirs []string
+			dirs = append(dirs, assess.PromptDirectives...)
+			if isProvokedTurn {
+				dirs = append(dirs, EvaluatePhysicalProvocationReaction(*npc, assess))
+			}
+			if len(dirs) > 0 {
 				sb.WriteString("   Situational Influence & Behavioral Guidance (NEVER output numbers/stats/jargon; act naturally in-world):\n")
-				for _, dirNote := range assess.PromptDirectives {
+				for _, dirNote := range dirs {
 					sb.WriteString("     - " + dirNote + "\n")
 				}
 			}
+		} else if isProvokedTurn {
+			assess := EvaluatePairwiseInfluence(nil, *npc, npcFacts[npc.ID], npcRels[npc.ID], playerInv, rc.Scene, &pack)
+			sb.WriteString("   Situational Influence & Behavioral Guidance (NEVER output numbers/stats/jargon; act naturally in-world):\n")
+			sb.WriteString("     - " + EvaluatePhysicalProvocationReaction(*npc, assess) + "\n")
 		}
 		if isCreature {
 			sb.WriteString("   Constraint: NON-SPEAKING CREATURE (entity_kind=\"creature\", can_speak=false) -> set \"beat_type\": \"action_only\", \"dialogue\": null. Write \"action\" STRICTLY in third-person pure external sensory observation ONLY (visible posture, fur/ears/tail/eyes, movement, and natural animal sounds like low bark, growl, whine, hiss). ABSOLUTELY FORBIDDEN in \"action\": first-person pronouns (\"I\", \"me\", \"my\", \"mine\", \"myself\"), human speech, or anthropomorphized thoughts/guesses (\"unsure whether\", \"wondering\", \"deciding\", \"suspecting\", \"thinking\"). Put ONLY 1 concise non-anthropomorphic animal instinct/vigilance phrase (e.g. \"guarded of unfamiliar scent; seeks food\") in \"internal_thought\".\n")
@@ -928,6 +964,32 @@ func sanitizeCreatureAction(action, displayName string) string {
 		cleaned += "."
 	}
 	return cleaned
+}
+
+func extractLatestUserTurnText(history []domain.Message) string {
+	if len(history) == 0 {
+		return ""
+	}
+	var parts []string
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.SenderType != domain.SenderUser && m.EntryType != domain.EntryTypeAction {
+			if len(parts) > 0 {
+				break
+			}
+			continue
+		}
+		if txt := strings.TrimSpace(m.EffectiveText()); txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return strings.Join(parts, "\n")
 }
 
 // formatDualTrackThoughtEntry pairs the NPC/creature's outward expression with its private

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -314,6 +315,16 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		DecisionSource:  dec.Source,
 	}
 
+	isProvoked := HasPhysicalProvocationCue(userContent) || HasPhysicalProvocationCue(canonicalContent)
+	if isProvoked && (dec.RoundMode == RoundModeNoReply || dec.RoundMode == RoundModeNarratorOnly) {
+		for _, npc := range present {
+			if npc.CanRespondInRound() && (isNPCAddressedInMessageWithWorld(npc, userContent, wp) || isNPCAddressedInMessageWithWorld(npc, canonicalContent, wp) || len(present) == 1) {
+				dec.RoundMode = RoundModeNPCBeats
+				break
+			}
+		}
+	}
+
 	if dec.RoundMode == RoundModeNoReply {
 		for _, npc := range present {
 			plan.SilentObserveIDs = append(plan.SilentObserveIDs, npc.ID)
@@ -321,7 +332,7 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		return plan
 	}
 
-	needNarrator := includeNarratorHint || dec.IncludeNarrator || dec.RoundMode == RoundModeNarratorOnly
+	needNarrator := includeNarratorHint || dec.IncludeNarrator || dec.RoundMode == RoundModeNarratorOnly || (isProvoked && len(present) >= 2)
 	if needNarrator {
 		plan.Beats = append(plan.Beats, BeatPlan{
 			BeatType:    BeatTypeNarrator,
@@ -369,8 +380,20 @@ func (d *SceneDirector) buildChoreographyFromDecision(
 		if !part.IsValid() {
 			part = NPCSilentObserve
 		}
-		if priorityNPCIDs[npc.ID] && part == NPCSilentObserve {
-			part = NPCDialogue
+		addressed := isNPCAddressedInMessageWithWorld(npc, userContent, wp) ||
+			(canonicalContent != "" && canonicalContent != userContent && isNPCAddressedInMessageWithWorld(npc, canonicalContent, wp))
+		if (priorityNPCIDs[npc.ID] || (isProvoked && (addressed || len(focusPresent) == 1))) && part == NPCSilentObserve {
+			if npc.CanSpeakDialogue() {
+				if isProvoked {
+					part = NPCInterrupt
+				} else {
+					part = NPCDialogue
+				}
+			} else {
+				part = NPCActionOnly
+			}
+		} else if isProvoked && part == NPCDialogue && npc.CanSpeakDialogue() && (addressed || len(focusPresent) == 1) {
+			part = NPCInterrupt
 		}
 		if part == NPCSilentObserve {
 			plan.SilentObserveIDs = append(plan.SilentObserveIDs, npc.ID)
@@ -750,7 +773,39 @@ func isQuietObservationOrSoloAction(content string) bool {
 	return false
 }
 
+var (
+	provocationZHRE = regexp.MustCompile(`(?:打|敲|拍|揍|踢|踹|潑|砸|捏|戳|抓|扯|揪)[^。，,\n]{0,8}(?:頭|臉|肩|胸|背|手|腳|腿|身|一拳|一掌|一巴掌|一下|一腳|一把|一身|衣領|水|酒)|(?:打了|揍了|踢了|踹了|推了|扇了|摑了)[^。，,\n]{1,12}`)
+	provocationENRE = regexp.MustCompile(`(?i)\b(?:slap|slaps|slapped|smack|smacks|smacked|shove|shoves|shoved|kick|kicks|kicked|punch|punches|punched|bonk|bonks|bonked|elbow|elbowed|headbutt|headbutted|flicked)\b|\b(?:hit|hits|strike|struck|tap|tapped|flick|knock|knocked)\s+(?:the\s+|his\s+|her\s+|their\s+|[\w'·-]+\s+){0,3}(?:head|face|cheek|chest|shoulder|nose|chin|arm)\b|\b(?:grab|grabs|grabbed|yank|yanks|yanked|pull|pulls|pulled)\s+(?:his|her|their|the|[\w'·-]+\s+){0,2}(?:collar|shirt|cloak|arm|wrist|hair|throat)\b|\b(?:splash|splashes|splashed|throw|threw|throws|pour|poured|pours)\s+(?:water|ale|wine|beer|drink|liquid)\s+(?:at|on|over)\b|\bpush(?:es|ed)?\s+(?:him|her|them|the\s+\w+|[\w'·-]+)\s+(?:back|away|down|aside|hard)\b`)
+)
+
+// HasPhysicalProvocationCue detects mild-to-moderate physical contact or provocation
+// (slapping, hitting the head, shoving, kicking, grabbing by the collar, splashing liquid, etc.)
+// so fast-path dialogue lock is bypassed and NPCs react physically right away.
+func HasPhysicalProvocationCue(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, c := range []string{
+		"打頭", "打他頭", "打她頭", "敲頭", "拍頭", "拍打", "打耳光", "賞巴掌", "呼巴掌", "甩巴掌", "巴掌",
+		"推擠", "猛推", "推倒", "推了一把", "踹了一腳", "踢了一腳", "揪住", "揪著", "扯住", "抓衣領", "揪衣領",
+		"潑水", "潑酒", "潑向", "潑了一身", "揮拳", "出拳", "拳打", "打臉", "搧",
+	} {
+		if strings.Contains(lower, c) {
+			return true
+		}
+	}
+	if provocationZHRE.MatchString(trimmed) {
+		return true
+	}
+	return provocationENRE.MatchString(trimmed)
+}
+
 func hasCommotionOrCombatCue(content string) bool {
+	if HasPhysicalProvocationCue(content) {
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(content))
 	if lower == "" {
 		return false

@@ -95,14 +95,16 @@ func TestBOB50_NativeLocaleDirectGenerationAndAsyncEnglishBackfill(t *testing.T)
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithLocale failed: %v", err)
 	}
-	if len(msgs) != 1 {
-		t.Fatalf("expected 1 NPC beat reply, got %d", len(msgs))
+	if len(msgs) != 2 ||
+		msgs[0].EntryType != domain.EntryTypeAction || msgs[0].BeatType != string(director.BeatTypeActionOnly) ||
+		msgs[1].EntryType != domain.EntryTypeDialogue || msgs[1].BeatType != string(director.BeatTypeDialogue) {
+		t.Fatalf("expected split action_only + dialogue NPC beat replies, got %+v", msgs)
 	}
-	if msgs[0].SourceLocale != "zh-TW" {
-		t.Fatalf("expected native zh-TW source_locale, got %q", msgs[0].SourceLocale)
+	if msgs[1].SourceLocale != "zh-TW" {
+		t.Fatalf("expected native zh-TW source_locale, got %q", msgs[1].SourceLocale)
 	}
-	if msgs[0].OriginalContent == nil || !strings.Contains(*msgs[0].OriginalContent, "歡迎光臨") {
-		t.Fatalf("expected native zh-TW original_content, got %+v", msgs[0].OriginalContent)
+	if msgs[1].OriginalContent == nil || !strings.Contains(*msgs[1].OriginalContent, "歡迎光臨") {
+		t.Fatalf("expected native zh-TW original_content, got %+v", msgs[1].OriginalContent)
 	}
 
 	// Verify Layer 3 prompt instructed native zh-TW output and fed Chinese history directly
@@ -208,13 +210,15 @@ func TestBOB50_SecretLeakageSanitizerUsesLocalizedFallbackForNonEnglish(t *testi
 	d.SetCompleter(spy)
 
 	msgs, err := d.HandleUserMessageWithLocale(ctx, "tavern-secret", "u1", "無名旅人", charID, nil, "老闆娘妳好。", "zh-TW")
-	if err != nil || len(msgs) != 1 {
+	if err != nil || len(msgs) != 2 {
 		t.Fatalf("unexpected err=%v msgs=%+v", err, msgs)
 	}
-	got := msgs[0].EffectiveText()
-	if strings.Contains(got, "亞瑟") {
-		t.Fatalf("expected undisclosed player name to be masked, got %q", got)
+	for _, m := range msgs {
+		if strings.Contains(m.EffectiveText(), "亞瑟") {
+			t.Fatalf("expected undisclosed player name to be masked, got %q", m.EffectiveText())
+		}
 	}
+	got := msgs[1].EffectiveText()
 	if !strings.Contains(got, "無名旅人") {
 		t.Fatalf("expected localized actor fallback label '無名旅人' instead of English 'traveler', got %q", got)
 	}

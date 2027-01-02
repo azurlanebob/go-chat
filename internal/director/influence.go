@@ -569,3 +569,52 @@ func containsAnyTerm(text string, terms []string) bool {
 	}
 	return false
 }
+
+// EvaluatePhysicalProvocationReaction returns an immediate physical/behavioral reaction directive
+// grounded in the NPC's courage, threat differential, creature status, and scene security level.
+func EvaluatePhysicalProvocationReaction(npc domain.NPC, assess PairwiseInfluenceAssessment) string {
+	name := fallbackStr(npc.DisplayCanonicalName(), npc.Name)
+	if !npc.CanSpeakDialogue() {
+		if assess.Courage >= 55 || assess.ThreatDiff <= -10 || assess.NPC.Threat >= 60 {
+			return fmt.Sprintf(
+				"PHYSICAL PROVOCATION / IMMEDIATE ANIMAL REACTION (%s): %s was just struck, shoved, or physically provoked. React INSTANTLY in third-person sensory action (snarl, snap, lunge, swipe, or bare fangs defensively) instead of staying passive.",
+				name, name,
+			)
+		}
+		return fmt.Sprintf(
+			"PHYSICAL PROVOCATION / IMMEDIATE ANIMAL REACTION (%s): %s was just struck or startled physically. Yelp, flinch sharply, tuck tail, or scramble back out of reach in third-person sensory action.",
+			name, name,
+		)
+	}
+
+	sec := assess.SecurityLevel
+	switch {
+	case assess.Courage >= 65 || assess.ThreatDiff <= -10:
+		guardHint := ""
+		if sec == SecurityHigh {
+			guardHint = " Because this is a guarded public place, you may also call out for guards or warn them sharply."
+		}
+		return fmt.Sprintf(
+			"PHYSICAL PROVOCATION / IMMEDIATE COUNTER-REACTION (%s, courage=%d, threat_diff=%d): The traveler just made unwanted physical contact or struck/provoked you. You MUST show an immediate physical counter-move in \"action\" (e.g., snap your hand up to catch their wrist before they pull away, shove them back, retaliate with a sharp strike/slap, or grip/draw your weapon in warning) paired with sharp confrontational words. FORBIDDEN: passively complaining only verbally without an immediate physical reaction.",
+			name, assess.Courage, assess.ThreatDiff,
+		) + guardHint
+	case assess.Courage >= 35:
+		guardHint := ""
+		if sec == SecurityHigh {
+			guardHint = " Call out to nearby patrons or guards if they press further."
+		}
+		return fmt.Sprintf(
+			"PHYSICAL PROVOCATION / IMMEDIATE DEFENSIVE REACTION (%s, courage=%d): The traveler just struck, shoved, or physically provoked you. React physically in \"action\" immediately (flinch and slap/knock their hand away, step into a tense guard stance, or shove back defensively) before or while issuing a sharp warning—do NOT stay passive.",
+			name, assess.Courage,
+		) + guardHint
+	default:
+		helpHint := "scramble backward out of reach and shield yourself"
+		if sec == SecurityHigh {
+			helpHint = "flinch, scramble backward out of reach, and cry out for guards or nearby help"
+		}
+		return fmt.Sprintf(
+			"PHYSICAL PROVOCATION / STARTLED EVASION (%s, courage=%d): The traveler just struck or physically intimidated you. Immediately %s in \"action\", showing visible shock or fear rather than standing still.",
+			name, assess.Courage, helpHint,
+		)
+	}
+}

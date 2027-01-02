@@ -29,6 +29,7 @@ type TurnSpec struct {
 	RecentThoughts  []string
 	PlayerInventory []domain.InventoryItem
 	TargetLocale    string
+	PhysicalProvoked bool
 }
 
 type turnTargetLocaleContextKey struct{}
@@ -512,10 +513,18 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		sb.WriteString(fmt.Sprintf("\n【認知與時間隔離鐵則】你只能根據「肉眼可見外觀」與「上述你已知的情報清單」與玩家互動；嚴禁猜測、劇透或提及任何未列於清單中的角色名字、真實年齡（尤其是長壽者或隱藏身份）、隱藏技能、出身、被動特質或秘密。一切時間感知請嚴格以當前「%s」遊戲時間為準。若眼前的公開外觀或新發言與你既有的認知（含懷疑紀錄）互相矛盾，請依你的懷疑度與直白程度自然流露懷疑、困惑或試探追問。", eraLabel))
 		if turn.NPC != nil {
 			assess := EvaluatePairwiseInfluence(turn.Speaker, *turn.NPC, turn.KnownFacts, turn.Relationship, turn.PlayerInventory, room.Scene, wp)
-			if len(assess.PromptDirectives) > 0 {
-				sb.WriteString("\n\n【情境外顯影響力與性格連動（僅內化於語氣與動作，嚴禁說出數字或術語）】\n- " + strings.Join(assess.PromptDirectives, "\n- "))
+			var dirs []string
+			dirs = append(dirs, assess.PromptDirectives...)
+			if turn.PhysicalProvoked {
+				dirs = append(dirs, EvaluatePhysicalProvocationReaction(*turn.NPC, assess))
+			}
+			if len(dirs) > 0 {
+				sb.WriteString("\n\n【情境外顯影響力與性格連動（僅內化於語氣與動作，嚴禁說出數字或術語）】\n- " + strings.Join(dirs, "\n- "))
 			}
 		}
+	} else if turn.NPC != nil && turn.PhysicalProvoked {
+		assess := EvaluatePairwiseInfluence(nil, *turn.NPC, turn.KnownFacts, turn.Relationship, turn.PlayerInventory, room.Scene, wp)
+		sb.WriteString("\n\n【即時肢體反制指引（嚴禁說出數字或術語）】\n- " + EvaluatePhysicalProvocationReaction(*turn.NPC, assess))
 	}
 
 	var otherNames []string
@@ -551,16 +560,16 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	if !turn.NPC.CanSpeakDialogue() || turn.BeatType == BeatTypeActionOnly {
 		if !turn.NPC.CanSpeakDialogue() {
 			if targetLoc == domain.DefaultLocale {
-				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】Output ONLY 1-2 brief third-person English physical/sensory sentences for %s wrapped in asterisks (e.g. *%s raises its hackles, lets out a low, wary bark, and tucks its tail low while fixing its eyes on you.*), with ZERO spoken dialogue and ZERO inner thoughts.", npcSpeakerName, roleplayStyle, npcSpeakerName, npcSpeakerName))
+				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】Output ONLY 1-2 brief third-person English physical/sensory sentences for %s without asterisks (e.g. %s raises its hackles, lets out a low, wary bark, and tucks its tail low while fixing its eyes on you.), with ZERO spoken dialogue and ZERO inner thoughts.", npcSpeakerName, roleplayStyle, npcSpeakerName, npcSpeakerName))
 			} else {
-				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出 1 到 2 句第三人稱純外部感官觀察動作（前後以 * 星號包覆），嚴禁出現人類台詞與任何心理活動。", npcSpeakerName, roleplayStyle, langRule))
+				sb.WriteString(fmt.Sprintf("\n\n【純感官動作節拍（creature action_only）】本回合僅以第三人稱純外部感官觀察描寫 %s 的可見外觀（毛髮、耳朵、尾巴、眼神、姿勢）與動物聲音（低沉吠聲、嗚咽、哈氣等），嚴禁第一人稱（I/my/我/我的）與任何心理推測。\n【風格鐵則】依%s描寫，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出 1 到 2 句第三人稱純外部感官觀察動作（不要加 * 星號），嚴禁出現人類台詞與任何心理活動。", npcSpeakerName, roleplayStyle, langRule))
 			}
 			return sb.String()
 		}
 		if targetLoc == domain.DefaultLocale {
-			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s wrapped in asterisks (e.g. *%s glances toward the door and wipes the counter slowly.*), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
+			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】Output ONLY a brief third-person English physical action for %s without asterisks (e.g. %s glances toward the door and wipes the counter slowly.), with ZERO spoken dialogue.", roleplayStyle, npcSpeakerName, npcSpeakerName))
 		} else {
-			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出簡短第三人稱肢體反應動作（前後以 * 星號包覆），嚴禁輸出任何說話台詞。", roleplayStyle, langRule))
+			sb.WriteString(fmt.Sprintf("\n\n【純動作無台詞節拍（action_only）】本回合你保持沉默不開口，只做一個簡短具體的肢體反應或動作。\n【風格鐵則】依%s扮演角色，不進行道德說教。\n【Output Language】請嚴格直接以「%s」輸出簡短第三人稱肢體反應動作（不要加 * 星號），嚴禁輸出任何說話台詞。", roleplayStyle, langRule))
 		}
 		return sb.String()
 	}
@@ -1040,7 +1049,7 @@ func (s *StubStreamer) StreamTurn(ctx context.Context, room domain.RoomContext, 
 		}
 	default:
 		if turn.BeatType == BeatTypeActionOnly {
-			text = fmt.Sprintf("*%s shifts quietly and watches the scene without speaking.*", turn.SenderName)
+			text = fmt.Sprintf("%s shifts quietly and watches the scene without speaking.", turn.SenderName)
 			break
 		}
 		lastLine := ""
