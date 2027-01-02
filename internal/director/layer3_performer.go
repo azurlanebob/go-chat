@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 )
@@ -435,6 +436,141 @@ func replaceCaseInsensitive(text, target, replacement string) string {
 	return sb.String()
 }
 
+type unrevealedNPCMask struct {
+	NPCID           string
+	DisplayCallout  string
+	HiddenTrueNames []string
+}
+
+func isASCIIAlphaNumRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+func replaceTermCaseInsensitive(text, target, replacement string, requireASCIIBoundary bool) string {
+	if target == "" {
+		return text
+	}
+	if !requireASCIIBoundary {
+		return replaceCaseInsensitive(text, target, replacement)
+	}
+	lowerText := strings.ToLower(text)
+	lowerTarget := strings.ToLower(target)
+	var sb strings.Builder
+	idx := 0
+	for {
+		pos := strings.Index(lowerText[idx:], lowerTarget)
+		if pos < 0 {
+			sb.WriteString(text[idx:])
+			break
+		}
+		absStart := idx + pos
+		absEnd := absStart + len(target)
+		beforeOK := absStart == 0
+		if !beforeOK {
+			r, _ := utf8.DecodeLastRuneInString(text[:absStart])
+			beforeOK = !isASCIIAlphaNumRune(r)
+		}
+		afterOK := absEnd >= len(text)
+		if !afterOK {
+			r, _ := utf8.DecodeRuneInString(text[absEnd:])
+			afterOK = !isASCIIAlphaNumRune(r)
+		}
+		if beforeOK && afterOK {
+			sb.WriteString(text[idx:absStart])
+			sb.WriteString(replacement)
+		} else {
+			sb.WriteString(text[idx:absEnd])
+		}
+		idx = absEnd
+	}
+	return sb.String()
+}
+
+func extractHiddenTrueNameFromPersona(persona string) string {
+	for _, marker := range []string{"真實名字是「", "真實姓名為「", "真實姓名「"} {
+		if idx := strings.Index(persona, marker); idx >= 0 {
+			rest := persona[idx+len(marker):]
+			if end := strings.Index(rest, "」"); end > 0 {
+				return strings.TrimSpace(rest[:end])
+			}
+		}
+	}
+	return ""
+}
+
+// maskUnrevealedNPCNamesInText prevents third-person actions, narrator beats, and
+// other unknowing NPCs from spoiling an NPC's hidden true name before the viewer learns it.
+// An NPC speaking their own dialogue may still self-introduce so BOB-48 identity revelation works.
+func maskUnrevealedNPCNamesInText(text, speakerID string, isActionOrNarrator bool, masks []unrevealedNPCMask) string {
+	if strings.TrimSpace(text) == "" || len(masks) == 0 {
+		return text
+	}
+	out := text
+	for _, m := range masks {
+		if !isActionOrNarrator && speakerID != "" && speakerID == m.NPCID {
+			continue
+		}
+		callout := strings.TrimSpace(m.DisplayCallout)
+		if callout == "" {
+			continue
+		}
+		for _, hidden := range m.HiddenTrueNames {
+			h := strings.TrimSpace(hidden)
+			if h == "" {
+				continue
+			}
+			pureASCII := isPureASCII(h)
+			if pureASCII && len(h) < 3 {
+				continue
+			}
+			if !pureASCII && utf8.RuneCountInString(h) < 2 {
+				continue
+			}
+			// Strip redundant parenthetical true-name spoilers next to the callout first
+			for _, wrap := range []struct{ l, r string }{{"（", "）"}, {"(", ")"}, {"「", "」"}} {
+				out = replaceTermCaseInsensitive(out, wrap.l+h+wrap.r, "", false)
+			}
+			out = replaceTermCaseInsensitive(out, h, callout, pureASCII)
+		}
+	}
+	return strings.TrimSpace(out)
+}
+
+func maskSequentialNPCContent(text, speakerID string, beatType BeatType, masks []unrevealedNPCMask) string {
+	if len(masks) == 0 || strings.TrimSpace(text) == "" {
+		return text
+	}
+	if speakerID == "" || speakerID == "narrator" || beatType == BeatTypeNarrator || beatType == BeatTypeActionOnly {
+		return maskUnrevealedNPCNamesInText(text, speakerID, true, masks)
+	}
+	// If sequential NPC line mixes "*action* dialogue", mask action spans unconditionally
+	// while still allowing self-introductions in dialogue spans.
+	var sb strings.Builder
+	rest := text
+	for {
+		start := strings.IndexByte(rest, '*')
+		if start < 0 {
+			sb.WriteString(maskUnrevealedNPCNamesInText(rest, speakerID, false, masks))
+			break
+		}
+		endRel := strings.IndexByte(rest[start+1:], '*')
+		if endRel < 0 {
+			sb.WriteString(maskUnrevealedNPCNamesInText(rest, speakerID, false, masks))
+			break
+		}
+		end := start + 1 + endRel
+		if start > 0 {
+			sb.WriteString(maskUnrevealedNPCNamesInText(rest[:start], speakerID, false, masks))
+		}
+		actionInner := rest[start+1 : end]
+		sb.WriteByte('*')
+		sb.WriteString(maskUnrevealedNPCNamesInText(actionInner, speakerID, true, masks))
+		sb.WriteByte('*')
+		rest = rest[end+1:]
+	}
+	return sb.String()
+}
+
 func (d *SceneDirector) generateSceneBeatsJSON(
 	ctx context.Context,
 	rc domain.RoomContext,
@@ -780,6 +916,9 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		} else {
 			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s gender=%q body_type=%q size_tier=%q persona=%q style=%q goal=%q\n",
 				i+1, b.BeatType, npc.ID, nameLabel, npc.Gender, npc.BodyType, domain.NormalizeSizeTier(npc.SizeTier), npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+			if npc.IsDynamic && !npc.KnownByViewer {
+				sb.WriteString(fmt.Sprintf("   [Identity Privacy Rule] Viewer does NOT know this NPC's true name yet: in third-person \"action\" and \"narrator\" text, refer to them ONLY as %q (or pronouns) and NEVER write their hidden true name (only reveal it inside \"dialogue\" if they choose to introduce themselves).\n", displayName))
+			}
 			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
 				sb.WriteString("   Outward demeanor (observable habits/mannerisms): " + npc.OutwardDemeanor + "\n")
 			}
