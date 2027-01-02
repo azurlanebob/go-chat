@@ -605,7 +605,14 @@ func TestBOB58_OllamaTemperatureAndAntiRepetitionRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithLocale failed: %v", err)
 	}
-	if len(msgs) == 0 || !strings.Contains(msgs[0].EffectiveText(), "我不是你要找的人") {
+	foundFresh := false
+	for _, m := range msgs {
+		if strings.Contains(m.EffectiveText(), "我不是你要找的人") {
+			foundFresh = true
+			break
+		}
+	}
+	if len(msgs) == 0 || !foundFresh {
 		t.Fatalf("expected anti-repetition retry to produce fresh reply, got %+v", msgs)
 	}
 	mu.Lock()

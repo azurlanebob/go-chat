@@ -136,27 +136,30 @@ func TestGeminiDecision2ClassifierAndElapsedTimeBucket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithCharacter failed: %v", err)
 	}
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 beats (knight dialogue + innkeeper action_only), got %d: %+v", len(msgs), msgs)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages (innkeeper action_only + knight split action_only & dialogue), got %d: %+v", len(msgs), msgs)
 	}
 
-	var sawActionOnly, sawDialogue bool
+	var actionCount, dialogueCount int
 	for _, m := range msgs {
+		if strings.Contains(m.Content, "*") {
+			t.Fatalf("expected action/dialogue content free of wrapping asterisks, got %q", m.Content)
+		}
 		if m.BeatType == string(director.BeatTypeActionOnly) {
-			sawActionOnly = true
-			if !strings.HasPrefix(m.Content, "*") {
-				t.Fatalf("expected action_only content wrapped in narrative action style, got %q", m.Content)
+			actionCount++
+			if m.EntryType != domain.EntryTypeAction {
+				t.Fatalf("expected action_only message to have entry_type=action, got %q", m.EntryType)
 			}
 		}
 		if m.BeatType == string(director.BeatTypeDialogue) {
-			sawDialogue = true
+			dialogueCount++
 		}
 		if strings.Contains(m.Content, "watches the stranger's purse") {
 			t.Fatalf("internal_thought leaked into public message content!")
 		}
 	}
-	if !sawActionOnly || !sawDialogue {
-		t.Fatalf("expected both action_only and dialogue beats, got %+v", msgs)
+	if actionCount != 2 || dialogueCount != 1 {
+		t.Fatalf("expected 2 action_only and 1 dialogue messages, got action=%d dialogue=%d (%+v)", actionCount, dialogueCount, msgs)
 	}
 
 	// Verify Star Calendar advanced +15 minutes from Decision 2 "extended" bucket (isolated to charID)
@@ -263,7 +266,10 @@ func TestLayer2EnumValidationRetryAndSafeDegradation(t *testing.T) {
 	if !strings.Contains(qcs.layer3Calls[1], "Validation Error") {
 		t.Fatalf("expected Layer 3 retry prompt to include validation error feedback")
 	}
-	if len(msgs) != 2 || msgs[0].BeatType != string(director.BeatTypeInterrupt) || msgs[1].BeatType != string(director.BeatTypeActionOnly) {
+	if len(msgs) != 3 ||
+		msgs[0].BeatType != string(director.BeatTypeActionOnly) ||
+		msgs[1].BeatType != string(director.BeatTypeInterrupt) ||
+		msgs[2].BeatType != string(director.BeatTypeActionOnly) {
 		t.Fatalf("unexpected beats after retry: %+v", msgs)
 	}
 
@@ -342,8 +348,8 @@ func TestLayer3AsymmetricKnowledgePhysicalIsolationAndLeakGuard(t *testing.T) {
 	if !strings.Contains(qcs.layer3Calls[1], "Welcome back, Arthur.") {
 		t.Fatalf("expected public dialogue from earlier beat to carry over cleanly")
 	}
-	// Uninformed knight's message must have leaked "亞瑟" sanitized to traveler
-	if len(msgs) != 2 || strings.Contains(msgs[1].Content, "亞瑟") {
+	// Uninformed knight's split messages must have leaked "亞瑟" sanitized to traveler
+	if len(msgs) != 4 || strings.Contains(msgs[2].Content, "亞瑟") || strings.Contains(msgs[3].Content, "亞瑟") {
 		t.Fatalf("expected secret leak guard to sanitize unrevealed real name from uninformed NPC output, got %+v", msgs)
 	}
 }
@@ -419,8 +425,10 @@ func TestLayer3RejectsExcessDuplicateBeatsAndMismatchedBeatType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected retry to recover from excess/mismatched beats, got %v", err)
 	}
-	if len(msgs) != 2 {
-		t.Fatalf("expected strictly 2 messages (1 per planned beat), got %d: %+v", len(msgs), msgs)
+	if len(msgs) != 4 ||
+		msgs[0].BeatType != string(director.BeatTypeActionOnly) || msgs[1].BeatType != string(director.BeatTypeDialogue) ||
+		msgs[2].BeatType != string(director.BeatTypeActionOnly) || msgs[3].BeatType != string(director.BeatTypeDialogue) {
+		t.Fatalf("expected 4 split messages (2 per planned beat with action+dialogue), got %d: %+v", len(msgs), msgs)
 	}
 	if len(qcs.layer3Calls) != 4 {
 		t.Fatalf("expected 4 total Layer 3 calls (1 retry per group), got %d", len(qcs.layer3Calls))

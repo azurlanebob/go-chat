@@ -105,8 +105,13 @@ func TestBOB42_OneOnOneStructuredJSONDualTrackAndCreatureIsolation(t *testing.T)
 		t.Fatalf("sentient 1-on-1 failed: %v", err)
 	}
 	d.WaitBackgroundTasks()
-	if len(msgs1) != 1 || !strings.Contains(msgs1[0].Content, "Warm stew is still simmering") {
-		t.Fatalf("expected outward action+dialogue for innkeeper, got %+v", msgs1)
+	if len(msgs1) != 2 ||
+		msgs1[0].BeatType != string(director.BeatTypeActionOnly) || msgs1[0].EntryType != domain.EntryTypeAction || msgs1[0].Content != "wipes an oak mug calmly" ||
+		msgs1[1].BeatType != string(director.BeatTypeDialogue) || msgs1[1].EntryType != domain.EntryTypeDialogue || !strings.Contains(msgs1[1].Content, "Warm stew is still simmering") {
+		t.Fatalf("expected split action_only + dialogue for innkeeper without asterisks, got %+v", msgs1)
+	}
+	if strings.Contains(msgs1[0].Content, "*") || strings.Contains(msgs1[1].Content, "*") {
+		t.Fatalf("expected no wrapping asterisks in split messages, got %+v", msgs1)
 	}
 	if strings.Contains(msgs1[0].Content, "northern news") {
 		t.Fatalf("internal_thought leaked into public message: %q", msgs1[0].Content)
@@ -206,8 +211,11 @@ func TestBOB42_CoopCreatureCoWrittenForcedActionOnly(t *testing.T) {
 		t.Fatalf("expected co-written creature message forced to action/action_only, got entry=%q beat=%q", msgs[0].EntryType, msgs[0].BeatType)
 	}
 	eff := msgs[0].EffectiveText()
-	if !strings.HasPrefix(eff, "*") || !strings.HasSuffix(eff, "*") {
-		t.Fatalf("expected co-written creature action wrapped in asterisks without quotes, got %q", eff)
+	if strings.Contains(eff, "*") || strings.ContainsAny(eff, "「」\"'") {
+		t.Fatalf("expected co-written creature action stripped of asterisks and quotes, got %q", eff)
+	}
+	if eff != "低沉地吠了兩聲，尾巴夾緊貼著後腿。" {
+		t.Fatalf("unexpected co-written creature action text: %q", eff)
 	}
 }
 

@@ -2260,15 +2260,17 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			if isCoopCreature || isWrappedActionLine(segOrig) {
 				msgEntryType = domain.EntryTypeAction
 				msgBeatType = domain.BeatActionOnly
+				strippedOrig := StripWrappingAsterisks(segOrig)
 				if isCoopCreature {
-					strippedOrig := strings.TrimSpace(strings.Trim(strings.Trim(segOrig, "*"), "「」\"'“”"))
-					if strippedOrig != "" {
-						segOrig = "*" + strippedOrig + "*"
-						if srcLocale != domain.DefaultLocale {
-							segOrigPtr = domain.StrPtr(segOrig)
-						} else {
-							storedContent = segOrig
-						}
+					strippedOrig = strings.TrimSpace(strings.Trim(strippedOrig, "「」\"'“”"))
+					strippedOrig = StripWrappingAsterisks(strippedOrig)
+				}
+				if strippedOrig != "" {
+					segOrig = strippedOrig
+					if srcLocale != domain.DefaultLocale {
+						segOrigPtr = domain.StrPtr(segOrig)
+					} else {
+						storedContent = segOrig
 					}
 				}
 			}
@@ -3388,6 +3390,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 				if bo.SpeakerID != "narrator" {
 					facts := npcFacts[bo.SpeakerID]
 					if bo.Action != "" {
+						bo.Action = StripWrappingAsterisks(bo.Action)
 						bo.Action, _ = sanitizeSecretLeakageForLocale(bo.Action, facts, speaker, wp, targetLoc)
 					}
 					if bo.Dialogue != nil {
@@ -3408,16 +3411,42 @@ func (d *SceneDirector) runRoundWithChoreography(
 				if bo.BeatType == BeatTypeNarrator {
 					bp = BeatPlan{BeatType: BeatTypeNarrator, SpeakerID: "narrator", SpeakerName: "場景旁白"}
 				}
-				beatText := formatBeatContentForLocale(bo, targetLoc)
+				outwardText := formatBeatContentForLocale(bo, targetLoc)
 				if bo.SpeakerID != "narrator" {
-					d.applyBeatPersonalityAndExitUpdates(ctx, &rc, speaker, bo, beatText, canonicalContent, npcRels, wp)
+					d.applyBeatPersonalityAndExitUpdates(ctx, &rc, speaker, bo, outwardText, canonicalContent, npcRels, wp)
 				}
-				msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, bo.BeatType, beatText, speaker, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
-				if pErr != nil {
-					return generated, pErr
+				type beatPublishSpec struct {
+					beatType BeatType
+					text     string
 				}
-				generated = append(generated, msg)
-				effectiveHistory = append(effectiveHistory, msg)
+				var toPublish []beatPublishSpec
+				if bo.SpeakerID == "narrator" || bo.BeatType == BeatTypeNarrator {
+					toPublish = append(toPublish, beatPublishSpec{beatType: BeatTypeNarrator, text: outwardText})
+				} else {
+					actionText := formatBeatActionText(bo, targetLoc)
+					dialogueText := formatBeatDialogueText(bo)
+					switch {
+					case bo.BeatType == BeatTypeActionOnly:
+						toPublish = append(toPublish, beatPublishSpec{beatType: BeatTypeActionOnly, text: actionText})
+					case actionText != "" && dialogueText != "":
+						toPublish = append(toPublish,
+							beatPublishSpec{beatType: BeatTypeActionOnly, text: actionText},
+							beatPublishSpec{beatType: bo.BeatType, text: dialogueText},
+						)
+					case actionText != "" && dialogueText == "":
+						toPublish = append(toPublish, beatPublishSpec{beatType: BeatTypeActionOnly, text: actionText})
+					default:
+						toPublish = append(toPublish, beatPublishSpec{beatType: bo.BeatType, text: dialogueText})
+					}
+				}
+				for _, pub := range toPublish {
+					msg, pErr := d.publishPrecomputedBeat(ctx, &rc, bp, pub.beatType, pub.text, speaker, cal, skipAutoTick, activeChapter, isMajorWorldEvent, wp)
+					if pErr != nil {
+						return generated, pErr
+					}
+					generated = append(generated, msg)
+					effectiveHistory = append(effectiveHistory, msg)
+				}
 				priorPublic = append(priorPublic, bo)
 			}
 		}
@@ -3627,12 +3656,18 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		charID = rc.CharacterID
 	}
 
+	entryType := domain.ResolveEntryType(domain.Message{
+		SenderType: senderType,
+		BeatType:   string(beatType),
+	}, isMajorWorldEvent)
+
 	_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 		Type:            "message.stream.start",
 		RoomID:          rc.RoomID,
 		CharacterID:     charID,
 		MessageID:       msgID,
 		SenderType:      senderType,
+		EntryType:       entryType,
 		BeatType:        string(beatType),
 		SenderID:        senderID,
 		SenderName:      senderName,
@@ -3676,6 +3711,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		CharacterID:  charID,
 		MessageID:    msgID,
 		SenderType:   senderType,
+		EntryType:    entryType,
 		BeatType:     string(beatType),
 		SenderID:     senderID,
 		SenderName:   senderName,
@@ -3694,6 +3730,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 			CharacterID:       charID,
 			MessageID:         msgID,
 			SenderType:        senderType,
+			EntryType:         entryType,
 			BeatType:          string(beatType),
 			SenderID:          senderID,
 			SenderName:        senderName,
@@ -3769,6 +3806,7 @@ func (d *SceneDirector) publishPrecomputedBeat(
 		CharacterID:      charID,
 		MessageID:        completed.ID,
 		SenderType:       completed.SenderType,
+		EntryType:        completed.EntryType,
 		BeatType:         completed.BeatType,
 		SenderID:         completed.SenderID,
 		SenderName:       senderName,
@@ -3889,6 +3927,9 @@ func (d *SceneDirector) executeSequentialTurns(
 		if d.streamer == nil {
 			continue
 		}
+		if turn.SenderType == domain.SenderNPC && !turn.PhysicalProvoked {
+			turn.PhysicalProvoked = HasPhysicalProvocationCue(extractLatestUserTurnText(history))
+		}
 		firstChunk := true
 		turnStarted := time.Now()
 		fullContent, err := d.streamer.StreamTurn(turnCtx, *rc, history, turn, reason, func(chunk string) error {
@@ -3977,6 +4018,9 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 		if turn.SenderType == domain.SenderNPC {
 			fullContent, _ = sanitizeSecretLeakageForLocale(fullContent, turn.KnownFacts, speaker, wp, turnTargetLoc)
+			if turn.BeatType == BeatTypeActionOnly {
+				fullContent = StripWrappingAsterisks(fullContent)
+			}
 		}
 		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, string(turn.SenderType), turn.SenderID, turnMeta, "", fullContent, "ok", nil, time.Since(turnStarted).Milliseconds())
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))
@@ -4262,8 +4306,9 @@ func (d *SceneDirector) planTurnsSelectiveWithWorld(
 	}
 
 	selectedNPCs := d.selectEngagedNPCsForRoundWithWorld(engaged, includeNarrator, priorityNPCIDs, userContent, canonicalContent, llmRespondingNames, history, wp)
+	isProvoked := HasPhysicalProvocationCue(userContent) || HasPhysicalProvocationCue(canonicalContent)
 
-	if !includeNarrator && len(selectedNPCs) == 0 {
+	if !includeNarrator && (len(selectedNPCs) == 0 || (isProvoked && len(rc.ActiveNPCs()) >= 2 && d.maxTurnsPerRound >= 2)) {
 		includeNarrator = true
 	}
 
@@ -4284,13 +4329,16 @@ func (d *SceneDirector) planTurnsSelectiveWithWorld(
 		bt := BeatTypeDialogue
 		if !npc.CanSpeakDialogue() {
 			bt = BeatTypeActionOnly
+		} else if isProvoked {
+			bt = BeatTypeInterrupt
 		}
 		turns = append(turns, TurnSpec{
-			SenderType: domain.SenderNPC,
-			BeatType:   bt,
-			SenderID:   npc.ID,
-			SenderName: npc.Name,
-			NPC:        &npc,
+			SenderType:       domain.SenderNPC,
+			BeatType:         bt,
+			SenderID:         npc.ID,
+			SenderName:       npc.Name,
+			NPC:              &npc,
+			PhysicalProvoked: isProvoked,
 		})
 	}
 	return turns

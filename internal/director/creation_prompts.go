@@ -2594,6 +2594,30 @@ func (d *SceneDirector) saveCompositeUserSegmentsAndBroadcast(
 			msgBeatType = domain.BeatDialogue
 			msgSenderID = fallbackStr(seg.SpeakerID, "npc-coop-"+strings.ToLower(domain.NewULID()))
 			msgSenderName = fallbackStr(seg.SpeakerName, "旅人")
+			var isCoopCreature bool
+			for _, candidate := range rc.NPCs {
+				if candidate.ID == msgSenderID && !candidate.CanSpeakDialogue() {
+					isCoopCreature = true
+					break
+				}
+			}
+			if isCoopCreature || isWrappedActionLine(segOrig) {
+				msgEntryType = domain.EntryTypeAction
+				msgBeatType = domain.BeatActionOnly
+				strippedOrig := StripWrappingAsterisks(segOrig)
+				if isCoopCreature {
+					strippedOrig = strings.TrimSpace(strings.Trim(strippedOrig, "「」\"'“”"))
+					strippedOrig = StripWrappingAsterisks(strippedOrig)
+				}
+				if strippedOrig != "" {
+					segOrig = strippedOrig
+					if srcLocale != domain.DefaultLocale {
+						segOrigPtr = domain.StrPtr(segOrig)
+					} else {
+						storedContent = segOrig
+					}
+				}
+			}
 			msgAvatarURL = d.resolveNPCAvatarAt(ctx, msgSenderID, sceneCopy.StarTimestamp)
 		}
 		if msgAvatarURL != "" {
