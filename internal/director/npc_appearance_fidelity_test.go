@@ -77,6 +77,16 @@ func TestBuildAvatarVisualPromptWithSceneRespectsPoseAndUnclothed(t *testing.T) 
 	if !strings.Contains(low, "naked") || !strings.Contains(low, "sitting on the ground") {
 		t.Fatalf("prompt lost explicit unclothed/pose delta: %s", prompt)
 	}
+	// Verify subject + appearance_delta appear BEFORE BasePositive style and background setting
+	idxDelta := strings.Index(low, "naked, sitting on the ground")
+	idxStyle := strings.Index(low, "35mm film")
+	if idxDelta < 0 || (idxStyle >= 0 && idxDelta > idxStyle) {
+		t.Fatalf("expected appearance_delta before BasePositive style tokens, got: %s", prompt)
+	}
+	wordsBeforeDelta := len(strings.Fields(prompt[:idxDelta]))
+	if wordsBeforeDelta > 30 {
+		t.Fatalf("expected concise prefix (<=30 words) before appearance_delta, got %d words: %s", wordsBeforeDelta, prompt[:idxDelta])
+	}
 }
 
 func TestEnforceTranslatedDeltaGenderAndNegativePrompt(t *testing.T) {

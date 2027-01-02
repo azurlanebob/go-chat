@@ -1962,7 +1962,7 @@ func (r *TiDBMessageRepository) AppendActorAvatar(ctx context.Context, avatar do
 
 	if actorType == domain.ActorTypeNPC {
 		_, _ = r.db.ExecContext(ctx, `
-			UPDATE npcs SET avatar_url = ?, updated_at = ? WHERE id = ? AND (avatar_url IS NULL OR avatar_url = '')
+			UPDATE npcs SET avatar_url = ?, updated_at = ? WHERE id = ?
 		`, avatar.ImageURL, createdAt, actorID)
 	} else if actorType == domain.ActorTypeCharacter {
 		_, _ = r.db.ExecContext(ctx, `

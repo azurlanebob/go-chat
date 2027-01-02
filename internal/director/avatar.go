@@ -653,76 +653,143 @@ func BuildSceneBackgroundClauseWithWorld(scene *domain.SceneSnapshot, locSeedPro
 	return strings.Join(parts, ", ")
 }
 
-// BuildAvatarVisualPromptWithScene composes a vertical full-body NPC portrait prompt (suitable for
-// tall 9:16 framing showing full outfit, weapons, limbs, and non-human tails) together with the
-// current live scene background context.
+var (
+	redundantPortraitLeadRE = regexp.MustCompile(`(?i)^(?:raw\s+photo,\s*)?(?:realistic\s+(?:medieval\s+)?(?:photograph(?:y)?\s+)?)?portrait\s+of\s+(?:a|an)\s+`)
+	seedFillerPhrases       = []string{
+		"human proportions",
+		"average height",
+	}
+)
+
+// compactSeedForPrompt strips redundant photography-portrait lead prefixes (already covered by
+// BasePositive) and neutral filler phrases so subject + appearance_delta sit in the high-weight
+// front window of CLIP/SDXL.
+func compactSeedForPrompt(raw string) string {
+	clean := SanitizeVisualPositivePrompt(raw)
+	if clean == "" {
+		return ""
+	}
+	clean = strings.TrimSpace(redundantPortraitLeadRE.ReplaceAllString(clean, ""))
+	parts := strings.Split(clean, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		seg := strings.TrimSpace(p)
+		if seg == "" {
+			continue
+		}
+		low := strings.ToLower(seg)
+		skip := false
+		for _, filler := range seedFillerPhrases {
+			if low == filler {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, ", ")
+}
+
+// BuildAvatarVisualPromptWithScene composes a vertical full-body NPC portrait prompt with
+// high-priority Subject + AppearanceDelta placed first (inside CLIP's primary 75-token window),
+// followed by WorldPack photography style tokens and dynamic scene background last.
 func BuildAvatarVisualPromptWithScene(
 	seedPrompt, appearanceDelta string,
 	scene *domain.SceneSnapshot,
 	locSeedPrompt string,
 	wp *domain.WorldPack,
 ) string {
-	fallbackSubject := "realistic medieval photograph portrait of a character"
+	fallbackSubject := "character"
 	if wp != nil {
 		if fb := strings.TrimSpace(wp.VisualPipeline.DefaultFallbackSubjectEN); fb != "" {
 			fallbackSubject = fb
 		}
 	}
 
-	base := strings.TrimSpace(seedPrompt)
-	if base == "" {
-		base = fallbackSubject
+	rawSeed := strings.TrimSpace(seedPrompt)
+	if rawSeed == "" {
+		rawSeed = fallbackSubject
 	}
-	parts := []string{base}
-	if delta := strings.TrimSpace(appearanceDelta); delta != "" {
-		parts = append(parts, delta)
+	isCreature := isCreatureVisualPrompt(seedPrompt, wp)
+	compactSeed := compactSeedForPrompt(rawSeed)
+	if compactSeed == "" {
+		compactSeed = SanitizeVisualPositivePrompt(rawSeed)
 	}
-	finalPos, _ := BuildLayeredVisualPromptsWithWorld(strings.Join(parts, ", "), "", wp)
-	if isCreatureVisualPrompt(seedPrompt, wp) {
-		finalPos = strings.ReplaceAll(finalPos, "upper body portrait, ", "")
-		finalPos = strings.ReplaceAll(finalPos, ", upper body portrait", "")
-		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "full-body realistic animal photography, complete animal figure from head to tail, natural fur and coat texture")
-	} else {
-		lowerSubject := strings.ToLower(strings.Join(parts, " "))
-		hasNonStandingPose := false
-		for _, poseCue := range []string{"sitting", "seated", "kneeling", "crouching", "lying", "reclining", "huddled", "squatting"} {
-			if strings.Contains(lowerSubject, poseCue) {
-				hasNonStandingPose = true
-				break
-			}
-		}
-		hasUnclothedOrMinimal := false
-		for _, attireCue := range []string{
-			"naked", "nude", "unclothed", "undressed", "no clothes", "without clothes",
-			"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor",
-			"tribal", "no shirt", "only a ", "wet top", "wet shirt", "wearing only",
-		} {
-			if strings.Contains(lowerSubject, attireCue) {
-				hasUnclothedOrMinimal = true
-				break
-			}
-		}
+	cleanDelta := SanitizeVisualPositivePrompt(strings.TrimSpace(appearanceDelta))
 
-		fullBodyFraming := "full-body standing portrait, complete figure from head to toe showing full outfit limbs and tail if any, head framed near upper third, clear facial features"
-		if hasNonStandingPose {
-			fullBodyFraming = strings.ReplaceAll(fullBodyFraming, "full-body standing portrait", "full-body portrait")
-		}
-		if hasUnclothedOrMinimal {
-			fullBodyFraming = strings.ReplaceAll(fullBodyFraming, "showing full outfit ", "showing full figure ")
-		}
+	subjectParts := make([]string, 0, 2)
+	if compactSeed != "" {
+		subjectParts = append(subjectParts, compactSeed)
+	}
+	if cleanDelta != "" {
+		subjectParts = append(subjectParts, cleanDelta)
+	}
+	lowerSubject := strings.ToLower(strings.Join(subjectParts, " "))
 
-		if strings.Contains(finalPos, "upper body portrait") {
-			finalPos = strings.ReplaceAll(finalPos, "upper body portrait", fullBodyFraming)
-		} else if !strings.Contains(strings.ToLower(finalPos), "full-body") && !strings.Contains(strings.ToLower(finalPos), "full body") {
-			finalPos = fullBodyFraming + ", " + finalPos
-		}
-		if hasUnclothedOrMinimal {
-			finalPos = strings.ReplaceAll(finalPos, "authentic historical medieval fabric and leather textures, ", "")
-			finalPos = strings.ReplaceAll(finalPos, ", authentic historical medieval fabric and leather textures", "")
-			finalPos = strings.ReplaceAll(finalPos, "authentic natural materials and textures, ", "")
-			finalPos = strings.ReplaceAll(finalPos, ", authentic natural materials and textures", "")
+	hasNonStandingPose := false
+	for _, poseCue := range []string{"sitting", "seated", "kneeling", "crouching", "lying", "reclining", "huddled", "squatting"} {
+		if strings.Contains(lowerSubject, poseCue) {
+			hasNonStandingPose = true
+			break
 		}
 	}
+	hasUnclothedOrMinimal := false
+	for _, attireCue := range []string{
+		"naked", "nude", "unclothed", "undressed", "no clothes", "without clothes",
+		"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor",
+		"tribal", "no shirt", "only a ", "wet top", "wet shirt", "wearing only",
+	} {
+		if strings.Contains(lowerSubject, attireCue) {
+			hasUnclothedOrMinimal = true
+			break
+		}
+	}
+
+	// Build concise framing lead (~3-6 words) so subject + appearance_delta start immediately.
+	framing := "full-body standing portrait"
+	if isCreature {
+		framing = "full-body realistic animal photography"
+	} else if hasNonStandingPose {
+		framing = "full-body portrait"
+	}
+
+	// Extract and clean WorldPack BasePositive style tokens, removing duplicate framing/negative words.
+	baseStyle := "raw photo, realistic medieval photography, realistic skin texture, natural ambient lighting, shallow depth of field, film grain"
+	if wp != nil && strings.TrimSpace(wp.VisualPipeline.BasePositive) != "" {
+		baseStyle = SanitizeVisualPositivePrompt(wp.VisualPipeline.BasePositive)
+	}
+	baseStyle = strings.ReplaceAll(baseStyle, "upper body portrait, ", "")
+	baseStyle = strings.ReplaceAll(baseStyle, ", upper body portrait", "")
+	baseStyle = strings.ReplaceAll(baseStyle, "upper body portrait", "")
+	baseStyle = strings.ReplaceAll(baseStyle, ", no text, no watermark", "")
+	baseStyle = strings.ReplaceAll(baseStyle, "no text, no watermark, ", "")
+	baseStyle = strings.ReplaceAll(baseStyle, "no text, no watermark", "")
+	if hasUnclothedOrMinimal && !isCreature {
+		baseStyle = strings.ReplaceAll(baseStyle, "authentic historical medieval fabric and leather textures, ", "")
+		baseStyle = strings.ReplaceAll(baseStyle, ", authentic historical medieval fabric and leather textures", "")
+		baseStyle = strings.ReplaceAll(baseStyle, "authentic natural materials and textures, ", "")
+		baseStyle = strings.ReplaceAll(baseStyle, ", authentic natural materials and textures", "")
+	}
+	baseStyle = SanitizeVisualPositivePrompt(baseStyle)
+
+	// Priority order: Framing -> Subject Core -> Live Appearance Delta -> Style/Lighting -> Scene Background
+	sections := make([]string, 0, 5)
+	if !strings.Contains(strings.ToLower(baseStyle), "full-body") && !strings.Contains(strings.ToLower(baseStyle), "full body") {
+		sections = append(sections, framing)
+	}
+	if compactSeed != "" {
+		sections = append(sections, compactSeed)
+	}
+	if cleanDelta != "" {
+		sections = append(sections, cleanDelta)
+	}
+	if baseStyle != "" {
+		sections = append(sections, baseStyle)
+	}
+	finalPos := strings.Join(sections, ", ")
 
 	if bgClause := BuildSceneBackgroundClauseWithWorld(scene, locSeedPrompt, wp); bgClause != "" {
 		finalPos = finalPos + ", background setting: " + bgClause
