@@ -3386,11 +3386,20 @@ func (d *SceneDirector) runRoundWithChoreography(
 				npcByID[n.ID] = n
 			}
 			for _, bo := range beatsOut {
-				// Apply leakage sanitizer for uninformed NPCs BEFORE formatting/storing outward expression
-				if bo.SpeakerID != "narrator" {
+				// Apply leakage sanitizer for uninformed NPCs & undisclosed NPC true names
+				// BEFORE formatting/storing outward expression.
+				if bo.Action != "" {
+					bo.Action = StripWrappingAsterisks(bo.Action)
+					bo.Action, _ = SanitizeUndisclosedNPCNamesForLocale(bo.Action, rc.NPCs, targetLoc)
+				}
+				if bo.SpeakerID == "narrator" || bo.BeatType == BeatTypeNarrator {
+					if bo.Dialogue != nil {
+						cleaned, _ := SanitizeUndisclosedNPCNamesForLocale(*bo.Dialogue, rc.NPCs, targetLoc)
+						bo.Dialogue = &cleaned
+					}
+				} else {
 					facts := npcFacts[bo.SpeakerID]
 					if bo.Action != "" {
-						bo.Action = StripWrappingAsterisks(bo.Action)
 						bo.Action, _ = sanitizeSecretLeakageForLocale(bo.Action, facts, speaker, wp, targetLoc)
 					}
 					if bo.Dialogue != nil {
@@ -4020,7 +4029,10 @@ func (d *SceneDirector) executeSequentialTurns(
 			fullContent, _ = sanitizeSecretLeakageForLocale(fullContent, turn.KnownFacts, speaker, wp, turnTargetLoc)
 			if turn.BeatType == BeatTypeActionOnly {
 				fullContent = StripWrappingAsterisks(fullContent)
+				fullContent, _ = SanitizeUndisclosedNPCNamesForLocale(fullContent, rc.NPCs, turnTargetLoc)
 			}
+		} else if turn.SenderType == domain.SenderNarrator {
+			fullContent, _ = SanitizeUndisclosedNPCNamesForLocale(fullContent, rc.NPCs, turnTargetLoc)
 		}
 		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, string(turn.SenderType), turn.SenderID, turnMeta, "", fullContent, "ok", nil, time.Since(turnStarted).Milliseconds())
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))

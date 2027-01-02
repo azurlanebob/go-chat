@@ -414,11 +414,16 @@ func sanitizeSecretLeakageForLocale(
 }
 
 func replaceCaseInsensitive(text, target, replacement string) string {
-	if target == "" {
+	return replaceTermSafeCaseInsensitive(text, target, replacement)
+}
+
+func replaceTermSafeCaseInsensitive(text, target, replacement string) string {
+	if target == "" || text == "" {
 		return text
 	}
 	lowerText := strings.ToLower(text)
 	lowerTarget := strings.ToLower(target)
+	asciiTarget := isPureASCII(lowerTarget)
 
 	var sb strings.Builder
 	idx := 0
@@ -428,11 +433,146 @@ func replaceCaseInsensitive(text, target, replacement string) string {
 			sb.WriteString(text[idx:])
 			break
 		}
-		sb.WriteString(text[idx : idx+pos])
+		matchStart := idx + pos
+		matchEnd := matchStart + len(target)
+		if asciiTarget && !isASCIIWordBoundary(lowerText, matchStart, matchEnd) {
+			sb.WriteString(text[idx : matchStart+1])
+			idx = matchStart + 1
+			continue
+		}
+		sb.WriteString(text[idx:matchStart])
 		sb.WriteString(replacement)
-		idx = idx + pos + len(target)
+		idx = matchEnd
 	}
 	return sb.String()
+}
+
+func isASCIIWordBoundary(s string, start, end int) bool {
+	if start > 0 && isASCIIAlphaNumByte(s[start-1]) {
+		return false
+	}
+	if end < len(s) && isASCIIAlphaNumByte(s[end]) {
+		return false
+	}
+	return true
+}
+
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+var rePersonaHiddenTrueName = regexp.MustCompile(`你的真實名字是「([^」\n]{1,40})」`)
+
+// CollectUndisclosedNPCTrueNames returns hidden true names (and multi-part short names)
+// for an NPC whose true identity is not yet known by the current viewer.
+func CollectUndisclosedNPCTrueNames(npc domain.NPC) []string {
+	if npc.KnownByViewer && len(npc.HiddenTrueNames) == 0 {
+		return nil
+	}
+	visibleSet := map[string]bool{
+		strings.ToLower(strings.TrimSpace(npc.Name)):          true,
+		strings.ToLower(strings.TrimSpace(npc.CanonicalName)): true,
+	}
+	for _, tr := range npc.Translations {
+		if clean := strings.ToLower(strings.TrimSpace(tr)); clean != "" {
+			visibleSet[clean] = true
+		}
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	addCandidate := func(raw string) {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			return
+		}
+		low := strings.ToLower(clean)
+		if visibleSet[low] || seen[low] {
+			return
+		}
+		if isPureASCII(clean) {
+			if len(clean) < 3 {
+				return
+			}
+		} else if len([]rune(clean)) < 2 {
+			return
+		}
+		seen[low] = true
+		out = append(out, clean)
+	}
+	addWithShortParts := func(raw string) {
+		addCandidate(raw)
+		for _, sep := range []string{"・", "·"} {
+			if strings.Contains(raw, sep) {
+				for _, part := range strings.Split(raw, sep) {
+					addCandidate(part)
+				}
+			}
+		}
+	}
+
+	for _, h := range npc.HiddenTrueNames {
+		addWithShortParts(h)
+	}
+	if !npc.KnownByViewer {
+		addWithShortParts(npc.TrueName)
+		addWithShortParts(npc.TrueCanonicalName)
+		if m := rePersonaHiddenTrueName.FindStringSubmatch(npc.PersonaPrompt); len(m) >= 2 {
+			addWithShortParts(m[1])
+		}
+	}
+	return out
+}
+
+// SanitizeUndisclosedNPCNamesForLocale masks undisclosed NPC true names in third-person
+// action and narrator text so viewers who do not yet know an NPC's name only see their
+// projected appearance callout.
+func SanitizeUndisclosedNPCNamesForLocale(text string, npcs []domain.NPC, targetLocale string) (string, bool) {
+	if strings.TrimSpace(text) == "" || len(npcs) == 0 {
+		return text, false
+	}
+	type maskPair struct {
+		hidden      string
+		replacement string
+	}
+	var pairs []maskPair
+	loc := domain.NormalizeLocale(targetLocale)
+	for _, npc := range npcs {
+		hidden := CollectUndisclosedNPCTrueNames(npc)
+		if len(hidden) == 0 {
+			continue
+		}
+		rep := strings.TrimSpace(npc.LocalizedName(loc))
+		if rep == "" {
+			rep = fallbackStr(npc.DisplayCanonicalName(), npc.Name)
+		}
+		if rep == "" {
+			continue
+		}
+		for _, h := range hidden {
+			pairs = append(pairs, maskPair{hidden: h, replacement: rep})
+		}
+	}
+	if len(pairs) == 0 {
+		return text, false
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return len([]rune(pairs[i].hidden)) > len([]rune(pairs[j].hidden))
+	})
+	out := text
+	masked := false
+	lowerOut := strings.ToLower(out)
+	for _, p := range pairs {
+		if containsTermSafe(lowerOut, strings.ToLower(p.hidden)) {
+			next := replaceTermSafeCaseInsensitive(out, p.hidden, p.replacement)
+			if next != out {
+				out = next
+				lowerOut = strings.ToLower(out)
+				masked = true
+			}
+		}
+	}
+	return out, masked
 }
 
 func (d *SceneDirector) generateSceneBeatsJSON(
@@ -755,6 +895,12 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 				sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=\"narrator\" cue=%q (直接以「%s」撰寫 1-2 句具臨場感的環境／氛圍旁白，依%s表現，不進行道德說教；嚴禁替任何角色說台詞、嚴禁包辦多輪對話或玩家反應，亦嚴禁洩漏玩家未公開的姓名或隱藏設定。)\n",
 					i+1, b.BeatType, b.Cue, langRule, roleplayStyle))
 			}
+			for _, pn := range rc.ActiveNPCs() {
+				if hidden := CollectUndisclosedNPCTrueNames(pn); len(hidden) > 0 {
+					sb.WriteString(fmt.Sprintf("   [Undisclosed NPC Identity Guard]: Refer to %q ONLY by their visible callout %q—NEVER reveal or write their undisclosed true name (%s) in narration.\n",
+						npcPromptDisplayName(pn, targetLoc), pn.LocalizedName(targetLoc), strings.Join(hidden, " / ")))
+				}
+			}
 			continue
 		}
 		npc := b.NPC
@@ -780,6 +926,10 @@ func (d *SceneDirector) buildLayer3SceneBeatsPrompts(
 		} else {
 			sb.WriteString(fmt.Sprintf("%d. beat_type=%q speaker_id=%q name=%s gender=%q body_type=%q size_tier=%q persona=%q style=%q goal=%q\n",
 				i+1, b.BeatType, npc.ID, nameLabel, npc.Gender, npc.BodyType, domain.NormalizeSizeTier(npc.SizeTier), npc.PersonaPrompt, npc.SpeakingStyle, npc.LifeGoal))
+			if hidden := CollectUndisclosedNPCTrueNames(*npc); len(hidden) > 0 {
+				sb.WriteString(fmt.Sprintf("   [Undisclosed Identity Isolation]: The traveler does NOT yet know your true name (%s). In third-person \"action\", NEVER write your undisclosed true name—describe movements using third-person pronouns or your visible callout (%q). Only speak your true name in \"dialogue\" if you deliberately choose to introduce yourself aloud.\n",
+					strings.Join(hidden, " / "), npc.LocalizedName(targetLoc)))
+			}
 			if strings.TrimSpace(npc.OutwardDemeanor) != "" {
 				sb.WriteString("   Outward demeanor (observable habits/mannerisms): " + npc.OutwardDemeanor + "\n")
 			}

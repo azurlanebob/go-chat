@@ -384,6 +384,12 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 		if len(turn.FactNotes) > 0 {
 			nsb.WriteString("\n【世界規則與硬邏輯事實（務必遵守）】\n- " + strings.Join(turn.FactNotes, "\n- "))
 		}
+		for _, pn := range room.ActiveNPCs() {
+			if hidden := CollectUndisclosedNPCTrueNames(pn); len(hidden) > 0 {
+				nsb.WriteString(fmt.Sprintf("\n【未公開 NPC 真名隔離】旅人尚未得知「%s」的真實姓名（%s），旁白嚴禁寫出其未公開真名，只能以外貌稱呼指代。",
+					pn.LocalizedName(targetLoc), strings.Join(hidden, " / ")))
+			}
+		}
 		if notPresent := CollectNotPresentMentionedNPCs(room, nil, nil); len(notPresent) > 0 {
 			nsb.WriteString(FormatNotPresentConstraintBlock(room.Scene.Location, notPresent))
 		}
@@ -438,6 +444,12 @@ func BuildSystemPromptWithWorld(room domain.RoomContext, turn TurnSpec, triggerR
 	} else {
 		sb.WriteString(fmt.Sprintf("你正在扮演角色「%s」。人設：%s。說話風格：%s。當前場景：%s",
 			speakerLabel, turn.NPC.PersonaPrompt, turn.NPC.SpeakingStyle, sceneDesc))
+		if turn.NPC != nil {
+			if hidden := CollectUndisclosedNPCTrueNames(*turn.NPC); len(hidden) > 0 {
+				sb.WriteString(fmt.Sprintf("\n【未公開真名隔離鐵則】旅人目前尚未得知你的真實名字（%s）。在第三人稱動作描寫中嚴禁寫出自己的未公開真名，請改用外貌稱呼「%s」或第三人稱代詞（她／他）；僅在你刻意於台詞中自我介紹時才可說出。",
+					strings.Join(hidden, " / "), npcSpeakerName))
+			}
+		}
 		if strings.TrimSpace(turn.NPC.OutwardDemeanor) != "" {
 			sb.WriteString(fmt.Sprintf("\n你的外在習慣表現（僅呈現肉眼可見的神情與肢體細節）：%s。", turn.NPC.OutwardDemeanor))
 		}

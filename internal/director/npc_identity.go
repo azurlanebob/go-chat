@@ -300,6 +300,7 @@ func ApplyNPCIdentityAndAppearanceProjection(
 	npc.AppearanceTranslations = nil
 	npc.Aliases = nil
 	npc.NameTimeline = nil
+	npc.HiddenTrueNames = nil
 	npc.KnownByViewer = !npc.IsDynamic
 
 	normLocale := domain.NormalizeLocale(viewerLocale)
@@ -333,14 +334,26 @@ func ApplyNPCIdentityAndAppearanceProjection(
 	}
 
 	witnessedCount := 0
+	var unwitnessedNames []string
 	for _, st := range identityStates {
 		witnesses := extractStringSliceFromPayload(st.StatePayload, "witness_character_ids")
-		if !isViewerInWitnesses(viewerCharID, witnesses) {
-			continue
-		}
 		newName := strings.TrimSpace(payloadStrAny(st.StatePayload, "name"))
 		newCanon := strings.TrimSpace(payloadStrAny(st.StatePayload, "canonical_name"))
 		newTrans := extractStringMapFromPayload(st.StatePayload, "translations")
+		if !isViewerInWitnesses(viewerCharID, witnesses) {
+			if newName != "" {
+				unwitnessedNames = append(unwitnessedNames, newName)
+			}
+			if newCanon != "" {
+				unwitnessedNames = append(unwitnessedNames, newCanon)
+			}
+			for _, tr := range newTrans {
+				if strings.TrimSpace(tr) != "" {
+					unwitnessedNames = append(unwitnessedNames, strings.TrimSpace(tr))
+				}
+			}
+			continue
+		}
 		if newName == "" && newCanon != "" {
 			newName = newCanon
 		}
@@ -392,6 +405,33 @@ func ApplyNPCIdentityAndAppearanceProjection(
 		npc.NameTimeline = timeline
 	} else if autoAl := domain.ExtractAutoSpokenAliases(npc.BaseName, npc.BaseCanonicalName); len(autoAl) > 0 {
 		npc.Aliases = autoAl
+	}
+
+	if len(unwitnessedNames) > 0 && !npc.KnownByViewer {
+		visibleSet := map[string]bool{
+			strings.ToLower(strings.TrimSpace(npc.Name)):          true,
+			strings.ToLower(strings.TrimSpace(npc.CanonicalName)): true,
+		}
+		for _, tr := range npc.Translations {
+			if clean := strings.ToLower(strings.TrimSpace(tr)); clean != "" {
+				visibleSet[clean] = true
+			}
+		}
+		seenHidden := make(map[string]bool, len(unwitnessedNames))
+		var hidden []string
+		for _, candidate := range unwitnessedNames {
+			clean := strings.TrimSpace(candidate)
+			if clean == "" {
+				continue
+			}
+			low := strings.ToLower(clean)
+			if visibleSet[low] || seenHidden[low] {
+				continue
+			}
+			seenHidden[low] = true
+			hidden = append(hidden, clean)
+		}
+		npc.HiddenTrueNames = hidden
 	}
 
 	if len(appearanceStates) > 0 {

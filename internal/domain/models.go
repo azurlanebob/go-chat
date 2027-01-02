@@ -555,6 +555,7 @@ type NPC struct {
 	KnownByViewer              bool                   `json:"known_by_viewer,omitempty"`
 	TrueName                   string                 `json:"-"`
 	TrueCanonicalName          string                 `json:"-"`
+	HiddenTrueNames            []string               `json:"-"`
 	Location                   string                 `json:"location,omitempty"`
 	IsActive                   bool                   `json:"is_active"`
 	IsEngaged                  bool                   `json:"is_engaged"`
@@ -693,6 +694,7 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.CanEdit = false
 	out.TrueName = ""
 	out.TrueCanonicalName = ""
+	out.HiddenTrueNames = nil
 
 	source := timeline
 	if len(source) == 0 {

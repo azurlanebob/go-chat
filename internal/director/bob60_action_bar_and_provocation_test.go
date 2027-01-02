@@ -208,3 +208,131 @@ func TestBOB60_EvaluatePhysicalProvocationReactionByCourageAndCreature(t *testin
 		t.Fatalf("expected creature provocation directive in third-person sensory mode, got %q", houndDir)
 	}
 }
+
+func TestBOB60_UndisclosedNPCTrueNameNeverLeaksInActionOrNarrator(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	wp := domain.DefaultMedievalWorldPack()
+
+	charID := "01JCHARBOB60HIDE000000001"
+	st := domain.StarTime{Year: 1100, Month: 1, Day: 3, Hour: 6, Minute: 35}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   charID,
+		WorldID:              wp.ID,
+		Name:                 "無名旅人",
+		StartingLocation:     "港邊酒館",
+		CurrentStarTime:      &st,
+		CurrentStarTimestamp: st.ToTimestamp(),
+	})
+
+	qcs := &queueCompleterStreamer{
+		layer3Resps: []string{
+			// Reproduce screenshot bug: LLM leaks hidden true name 吉娜 in narrator & action even though KnownByPlayer=false!
+			`{"beats":[{"beat_type":"narrator","speaker_id":"narrator","action":"吉娜站在木攤前整理魚貨。","dialogue":null},{"beat_type":"dialogue","speaker_id":"__TARGET_NPC__","action":"吉娜將一尾銀鱈魚輕輕放在木板上，目光微轉看向無名旅人。","dialogue":"這條魚還算新鮮，你想要幾條？"}]}`,
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			Questions map[string]struct {
+				Instructions string `json:"instructions"`
+			} `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		answers := map[string]any{
+			"intent_type":              map[string]any{"type": "choice", "choice": "chat"},
+			"round_mode":               map[string]any{"type": "choice", "choice": "npc_beats"},
+			"estimated_elapsed_bucket": map[string]any{"type": "choice", "choice": "brief"},
+			"asset_op":                 map[string]any{"type": "choice", "choice": "none"},
+			"world_op":                 map[string]any{"type": "choice", "choice": "none"},
+			"needs_detail_extraction":  map[string]any{"type": "noul", "noul": 0.01},
+			"has_new_npc_mention":      map[string]any{"type": "noul", "noul": 0.01},
+			"is_scene_transition":      map[string]any{"type": "noul", "noul": 0.01},
+			"is_visual_dirty":          map[string]any{"type": "noul", "noul": 0.01},
+			"guard_injection_detected": map[string]any{"type": "noul", "noul": 0.01},
+			"guard_out_of_world":       map[string]any{"type": "noul", "noul": 0.01},
+			"include_narrator":         map[string]any{"type": "noul", "noul": 0.95},
+		}
+		for k, q := range reqBody.Questions {
+			if strings.HasPrefix(k, "npc_role_") {
+				if strings.Contains(q.Instructions, "港邊市集的女子") {
+					answers[k] = map[string]any{"type": "choice", "choice": "dialogue"}
+				} else {
+					answers[k] = map[string]any{"type": "choice", "choice": "silent_observe"}
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer srv.Close()
+
+	d := director.NewSceneDirector(repo, mem, mem, qcs, 3, nil)
+	defer d.WaitBackgroundTasks()
+	d.SetCompleter(qcs)
+	d.SetDecisionClassifier(director.NewGeminiDecision2ClassifierWithBaseURL("test-key", "gemini-decision-2", srv.URL, nil))
+
+	created, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:           wp.ID,
+		RoomID:            "tavern-1",
+		CharacterID:       charID,
+		UserSub:           "u-bob60",
+		EntityKind:        domain.NPCEntityKindSentient,
+		Race:              "人類",
+		Gender:            "女性",
+		Name:              "吉娜",
+		AppearanceCallout: "港邊市集的女子",
+		KnownByPlayer:     false,
+		Description:       "在港邊市集擺攤賣銀鱈魚的女子",
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC failed: %v", err)
+	}
+	if created.Name != "港邊市集的女子" || created.KnownByViewer {
+		t.Fatalf("expected unrevealed NPC to project as 港邊市集的女子 with KnownByViewer=false, got name=%q known=%v", created.Name, created.KnownByViewer)
+	}
+	if len(created.HiddenTrueNames) != 0 {
+		t.Fatalf("expected sanitized CreateConfirmedNPC result to strip HiddenTrueNames, got %+v", created.HiddenTrueNames)
+	}
+
+	// Patch mock responses with dynamic created NPC ID
+	qcs.layer3Resps[0] = strings.ReplaceAll(qcs.layer3Resps[0], "__TARGET_NPC__", created.ID)
+
+	msgs, err := d.HandleUserMessageWithLocale(
+		ctx, "tavern-1", "u-bob60", "無名旅人", charID, nil,
+		"我走近木攤，看向桌上的銀鱈魚與對方手裡的貨色。", "zh-TW",
+	)
+	if err != nil {
+		t.Fatalf("HandleUserMessageWithLocale failed: %v", err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages (narrator + action_only + dialogue), got %d: %+v", len(msgs), msgs)
+	}
+	if strings.Contains(msgs[0].EffectiveText(), "吉娜") || !strings.Contains(msgs[0].EffectiveText(), "港邊市集的女子") {
+		t.Fatalf("expected narrator to mask undisclosed true name 吉娜 with 港邊市集的女子, got %q", msgs[0].EffectiveText())
+	}
+	if msgs[1].BeatType != string(director.BeatTypeActionOnly) || strings.Contains(msgs[1].EffectiveText(), "吉娜") || !strings.Contains(msgs[1].EffectiveText(), "港邊市集的女子") {
+		t.Fatalf("expected action_only bar to mask undisclosed true name 吉娜 with 港邊市集的女子, got %+v", msgs[1])
+	}
+	if msgs[2].EffectiveText() != "這條魚還算新鮮，你想要幾條？" {
+		t.Fatalf("unexpected dialogue content: %q", msgs[2].EffectiveText())
+	}
+	if len(qcs.layer3Calls) == 0 || !strings.Contains(qcs.layer3Calls[0], "[Undisclosed Identity Isolation]") || !strings.Contains(qcs.layer3Calls[0], "[Undisclosed NPC Identity Guard]") {
+		t.Fatalf("expected Layer 3 prompt to include undisclosed NPC identity isolation guards, got:\n%v", qcs.layer3Calls)
+	}
+
+	// Verify English word-boundary safety: "Gina" must NOT alter "original" or "imagine"
+	npcEN := domain.NPC{
+		ID:            "npc-en-hide",
+		Name:          "Woman at the Harbor Market",
+		CanonicalName: "Woman at the Harbor Market",
+		KnownByViewer: false,
+		HiddenTrueNames: []string{"Gina"},
+	}
+	sanitizedEN, changed := director.SanitizeUndisclosedNPCNamesForLocale("Gina sets down an original cod; imagine that.", []domain.NPC{npcEN}, "en")
+	if !changed || sanitizedEN != "Woman at the Harbor Market sets down an original cod; imagine that." {
+		t.Fatalf("unexpected English word-boundary sanitization result (changed=%v): %q", changed, sanitizedEN)
+	}
+}
+
