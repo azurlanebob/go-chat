@@ -615,20 +615,44 @@ func BuildAvatarVisualPromptWithScene(
 		finalPos = strings.ReplaceAll(finalPos, ", upper body portrait", "")
 		finalPos = strings.ReplaceAll(finalPos, "upper body portrait", "full-body realistic animal photography, complete animal figure from head to tail, natural fur and coat texture")
 	} else {
-		const fullBodyFraming = "full-body standing portrait, complete figure from head to toe showing full outfit limbs and tail if any, head framed near upper third, clear facial features"
+		lowerSubject := strings.ToLower(strings.Join(parts, " "))
+		hasNonStandingPose := false
+		for _, poseCue := range []string{"sitting", "seated", "kneeling", "crouching", "lying", "reclining", "huddled", "squatting"} {
+			if strings.Contains(lowerSubject, poseCue) {
+				hasNonStandingPose = true
+				break
+			}
+		}
+		hasUnclothedOrMinimal := false
+		for _, attireCue := range []string{
+			"naked", "nude", "unclothed", "undressed", "no clothes", "without clothes",
+			"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor",
+			"tribal", "no shirt", "only a ", "wet top", "wet shirt", "wearing only",
+		} {
+			if strings.Contains(lowerSubject, attireCue) {
+				hasUnclothedOrMinimal = true
+				break
+			}
+		}
+
+		fullBodyFraming := "full-body standing portrait, complete figure from head to toe showing full outfit limbs and tail if any, head framed near upper third, clear facial features"
+		if hasNonStandingPose {
+			fullBodyFraming = strings.ReplaceAll(fullBodyFraming, "full-body standing portrait", "full-body portrait")
+		}
+		if hasUnclothedOrMinimal {
+			fullBodyFraming = strings.ReplaceAll(fullBodyFraming, "showing full outfit ", "showing full figure ")
+		}
+
 		if strings.Contains(finalPos, "upper body portrait") {
 			finalPos = strings.ReplaceAll(finalPos, "upper body portrait", fullBodyFraming)
 		} else if !strings.Contains(strings.ToLower(finalPos), "full-body") && !strings.Contains(strings.ToLower(finalPos), "full body") {
 			finalPos = fullBodyFraming + ", " + finalPos
 		}
-		lowerSubject := strings.ToLower(strings.Join(parts, " "))
-		// When the subject explicitly specifies unarmored/minimal/tribal attire, strip generic fabric/leather armor bias from base_positive.
-		for _, attireCue := range []string{"bare-chested", "bare chest", "shirtless", "topless", "unarmored", "no armor", "tribal", "no shirt"} {
-			if strings.Contains(lowerSubject, attireCue) {
-				finalPos = strings.ReplaceAll(finalPos, "authentic historical medieval fabric and leather textures, ", "")
-				finalPos = strings.ReplaceAll(finalPos, ", authentic historical medieval fabric and leather textures", "")
-				break
-			}
+		if hasUnclothedOrMinimal {
+			finalPos = strings.ReplaceAll(finalPos, "authentic historical medieval fabric and leather textures, ", "")
+			finalPos = strings.ReplaceAll(finalPos, ", authentic historical medieval fabric and leather textures", "")
+			finalPos = strings.ReplaceAll(finalPos, "authentic natural materials and textures, ", "")
+			finalPos = strings.ReplaceAll(finalPos, ", authentic natural materials and textures", "")
 		}
 	}
 

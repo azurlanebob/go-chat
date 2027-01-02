@@ -993,6 +993,7 @@ func (d *SceneDirector) CreateConfirmedNPC(ctx context.Context, req ManualNPCCre
 	if strings.TrimSpace(req.BodyType) != "" {
 		resolvedBodyType = strings.TrimSpace(req.BodyType)
 	}
+	resolvedBodyType = inferBodyTypeFromAppearanceText(rawDesc, resolvedBodyType)
 	if strings.TrimSpace(req.SizeTier) != "" {
 		resolvedSizeTier = domain.NormalizeSizeTier(req.SizeTier)
 	}
@@ -1010,17 +1011,14 @@ func (d *SceneDirector) CreateConfirmedNPC(ctx context.Context, req ManualNPCCre
 	}
 	adultH, adultW, baseAttrs := domain.RollAttributesAndPhysical(raceRec, entKind, rpgClass, resolvedBodyType, npcID, nil)
 	appProf, mutApp := domain.RollAppearanceProfile(raceRec, entKind, resolvedGender, resolvedBodyType, rawDesc, adultH, npcID, nil, nil)
+	// Preserve explicit English attire/pose cues if rawDesc is already ASCII;
+	// for non-ASCII descriptions (e.g. zh-TW), leave InitialAttireEN empty so the avatar worker
+	// translates the full AppearanceSummary into English rather than blocking it with rolled hair only.
 	var initAttireEN string
-	if mutCues := domain.BuildMutableAppearanceTraitsEN(&mutApp); len(mutCues) > 0 {
-		initAttireEN = strings.Join(mutCues, ", ")
-	}
-	if rawDesc != "" {
-		if trCues := ExtractMutableVisualCues(rawDesc); trCues != "" {
-			if initAttireEN != "" {
-				initAttireEN += ", " + trCues
-			} else {
-				initAttireEN = trCues
-			}
+	if rawDesc != "" && isPureASCII(rawDesc) {
+		initAttireEN = ExtractMutableVisualCues(rawDesc)
+		if initAttireEN == "" {
+			initAttireEN = strings.TrimSpace(rawDesc)
 		}
 	}
 
@@ -1113,7 +1111,8 @@ func (d *SceneDirector) CreateConfirmedNPC(ctx context.Context, req ManualNPCCre
 	if joinFocus {
 		newNPC.EngagedOrder = nextNPCEngagedOrder()
 	}
-	AssignNPCAgeAndLifespan(&newNPC, 0, starTs, personalitySeed, wp)
+	inferredAge := inferAgeFromAppearanceText(rawDesc, raceRec)
+	AssignNPCAgeAndLifespan(&newNPC, inferredAge, starTs, personalitySeed, wp)
 	for i := range newNPC.Anomalies {
 		if strings.TrimSpace(newNPC.Anomalies[i].BackstoryEN) == "" {
 			newNPC.Anomalies[i].BackstoryEN = BuildFallbackAnomalyBackstoryEN(newNPC, newNPC.Anomalies[i], wp)
@@ -1246,6 +1245,72 @@ func normalizeGenderInput(raw string) string {
 	default:
 		return "未指定"
 	}
+}
+
+func inferBodyTypeFromAppearanceText(desc, current string) string {
+	cur := strings.TrimSpace(current)
+	if cur != "" && cur != "一般體型" {
+		return cur
+	}
+	text := strings.TrimSpace(desc)
+	if text == "" {
+		return cur
+	}
+	low := strings.ToLower(text)
+	for _, kw := range []string{"粗壯", "壯碩", "魁梧", "健壯", "虎背熊腰", "壯漢", "burly", "muscular"} {
+		if strings.Contains(text, kw) || strings.Contains(low, kw) {
+			return "壯碩"
+		}
+	}
+	for _, kw := range []string{"纖細", "苗條", "瘦弱", "消瘦", "slender", "lean"} {
+		if strings.Contains(text, kw) || strings.Contains(low, kw) {
+			return "纖細"
+		}
+	}
+	for _, kw := range []string{"嬌小", "petite"} {
+		if strings.Contains(text, kw) || strings.Contains(low, kw) {
+			return "嬌小"
+		}
+	}
+	return cur
+}
+
+func inferAgeFromAppearanceText(desc string, race domain.WorldRace) int {
+	text := strings.TrimSpace(desc)
+	if text == "" {
+		return 0
+	}
+	low := strings.ToLower(text)
+	lifespan := race.NaturalLifespanYears
+	if lifespan <= 0 {
+		lifespan = 80
+	}
+	adultAge := domain.AdultAgeForLifespan(lifespan)
+	hasAny := func(kws ...string) bool {
+		for _, kw := range kws {
+			if strings.Contains(text, kw) || strings.Contains(low, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case hasAny("老頭", "老人", "老翁", "老婦", "老奶奶", "老爺爺", "年邁", "年老", "白髮蒼蒼", "elderly", "old man", "old woman"):
+		age := int(float64(lifespan) * 0.72)
+		if age < adultAge+20 {
+			age = adultAge + 20
+		}
+		return age
+	case hasAny("中年", "大叔", "大嬸", "middle-aged"):
+		age := int(float64(lifespan) * 0.45)
+		if age < adultAge+10 {
+			age = adultAge + 10
+		}
+		return age
+	case hasAny("年輕", "青年", "年輕女子", "年輕男子", "young woman", "young man", "young"):
+		return adultAge + 2
+	}
+	return 0
 }
 
 func (d *SceneDirector) PreviewNPCCreation(ctx context.Context, req ManualNPCCreationRequest) (*NPCCreationPreviewResult, error) {

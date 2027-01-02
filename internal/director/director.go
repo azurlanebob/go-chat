@@ -7112,9 +7112,14 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	}
 	if mutCues := domain.BuildMutableAppearanceTraitsEN(mutState); len(mutCues) > 0 {
 		lowDelta := strings.ToLower(deltaForPrompt)
+		deltaHasHair := strings.Contains(lowDelta, "hair") || strings.Contains(lowDelta, "bald") || strings.Contains(lowDelta, "braid")
 		var missing []string
 		for _, cue := range mutCues {
-			if !strings.Contains(lowDelta, strings.ToLower(cue)) {
+			lowCue := strings.ToLower(cue)
+			if deltaHasHair && (strings.Contains(lowCue, "hair") || strings.Contains(lowCue, "bald")) {
+				continue
+			}
+			if !strings.Contains(lowDelta, lowCue) {
 				missing = append(missing, cue)
 			}
 		}
