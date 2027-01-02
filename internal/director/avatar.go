@@ -347,7 +347,75 @@ func BuildDefaultAppearanceSeedPromptWithWorld(npc domain.NPC, wp *domain.WorldP
 var (
 	femaleGenderWordRE = regexp.MustCompile(`\b(?:female|woman|girl|lady)\b`)
 	maleGenderWordRE   = regexp.MustCompile(`\b(?:male|man|boy|gentleman)\b`)
+
+	translatedGenderHintPrefixRE = regexp.MustCompile(`(?i)^(?:this\s+is\s+a\s+(?:female|woman|male|man)\s*[,:\-]\s*|(?:female|woman|male|man)\s*:\s*)`)
+	maleToFemaleReplacers        = []struct {
+		re   *regexp.Regexp
+		repl string
+	}{
+		{regexp.MustCompile(`(?i)\bgentleman\b`), "lady"},
+		{regexp.MustCompile(`(?i)\bman\b`), "woman"},
+		{regexp.MustCompile(`(?i)\bmale\b`), "female"},
+		{regexp.MustCompile(`(?i)\bboy\b`), "girl"},
+		{regexp.MustCompile(`(?i)\bhimself\b`), "herself"},
+		{regexp.MustCompile(`(?i)\bhis\b`), "her"},
+		{regexp.MustCompile(`(?i)\bhim\b`), "her"},
+		{regexp.MustCompile(`(?i)\bhe\b`), "she"},
+	}
+	femaleToMaleReplacers = []struct {
+		re   *regexp.Regexp
+		repl string
+	}{
+		{regexp.MustCompile(`(?i)\blady\b`), "gentleman"},
+		{regexp.MustCompile(`(?i)\bwoman\b`), "man"},
+		{regexp.MustCompile(`(?i)\bfemale\b`), "male"},
+		{regexp.MustCompile(`(?i)\bgirl\b`), "boy"},
+		{regexp.MustCompile(`(?i)\bherself\b`), "himself"},
+		{regexp.MustCompile(`(?i)\bher\b`), "his"},
+		{regexp.MustCompile(`(?i)\bshe\b`), "he"},
+	}
 )
+
+// EnforceTranslatedDeltaGender strips any echoed gender-hint prefix and fixes accidental
+// opposite-gender nouns/pronouns produced when translating gender-neutral CJK descriptions.
+func EnforceTranslatedDeltaGender(deltaEN, binaryGender string) string {
+	out := strings.TrimSpace(deltaEN)
+	if out == "" {
+		return ""
+	}
+	g := NormalizeBinaryGender(binaryGender)
+	if g == "" {
+		return out
+	}
+	out = strings.TrimSpace(translatedGenderHintPrefixRE.ReplaceAllString(out, ""))
+	switch g {
+	case "female":
+		for _, pair := range maleToFemaleReplacers {
+			out = pair.re.ReplaceAllString(out, pair.repl)
+		}
+	case "male":
+		for _, pair := range femaleToMaleReplacers {
+			out = pair.re.ReplaceAllString(out, pair.repl)
+		}
+	}
+	return strings.TrimSpace(out)
+}
+
+// BuildGenderNegativePrompt reinforces the actor's structured binary gender in the negative
+// prompt so image models do not flip gender on minimal/unclothed descriptions.
+func BuildGenderNegativePrompt(binaryGender, entityKind string) string {
+	if entityKind == domain.NPCEntityKindCreature {
+		return ""
+	}
+	switch NormalizeBinaryGender(binaryGender) {
+	case "female":
+		return "male, man, masculine, beard, mustache, facial hair"
+	case "male":
+		return "female, woman, feminine, breasts"
+	default:
+		return ""
+	}
+}
 
 var forbiddenGearWordsRE = regexp.MustCompile(`(?i)\b(?:camera\s+equipment|photography\s+equipment|photographic\s+equipment|dslr|slr|cameras?|lenses|lens|tripods?)\b`)
 var forbiddenAgeWordsRE = regexp.MustCompile(`(?i)\b(?:\d{1,4}[\s-]*(?:years?[\s-]*old|yrs?[\s-]*old|yo)|age(?:d)?[\s:]+\d{1,4}|in\s+(?:his|her|their)\s+(?:early\s+|mid[\s-]+|late\s+)?(?:teens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties))\b`)

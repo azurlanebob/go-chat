@@ -7052,11 +7052,35 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	}
 	_ = d.avatarRepo.UpdateActorVisualSeed(ctx, actorType, actorID, seedPrompt, visualSeed)
 
+	var actorRace string
+	var actorProfile *domain.AppearanceProfile
+	var actorGender string
+	actorKind := domain.NPCEntityKindSentient
+	if isCharPriority {
+		actorRace = job.Character.VisibilityProfile.Race
+		actorProfile = job.Character.AppearanceProfile
+		actorGender = NormalizeBinaryGender(job.Character.VisibilityProfile.Gender)
+	} else {
+		actorRace = job.NPC.Race
+		actorProfile = job.NPC.AppearanceProfile
+		actorKind = job.NPC.EffectiveEntityKind()
+		actorGender = NormalizeBinaryGender(job.NPC.Gender)
+	}
+
 	deltaForPrompt := strings.TrimSpace(job.AppearanceDelta)
 	if deltaForPrompt != "" && containsNonASCII(deltaForPrompt) {
 		if t := d.getTranslator(); t != nil {
 			tCtx, tCancel := context.WithTimeout(ctx, d.effectiveLLMTimeout(20*time.Second))
-			if tr, tErr := t.Translate(tCtx, deltaForPrompt, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
+			translateInput := deltaForPrompt
+			if actorKind != domain.NPCEntityKindCreature {
+				switch actorGender {
+				case "female":
+					translateInput = "這是一位女性：" + deltaForPrompt
+				case "male":
+					translateInput = "這是一位男性：" + deltaForPrompt
+				}
+			}
+			if tr, tErr := t.Translate(tCtx, translateInput, "zh-TW", domain.DefaultLocale); tErr == nil && strings.TrimSpace(tr) != "" {
 				deltaForPrompt = strings.TrimSpace(tr)
 			} else if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
 				deltaForPrompt = ""
@@ -7065,6 +7089,9 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 		} else if job.TriggerReason == domain.AvatarTriggerInitialSpawn {
 			deltaForPrompt = ""
 		}
+	}
+	if actorKind != domain.NPCEntityKindCreature && actorGender != "" && deltaForPrompt != "" {
+		deltaForPrompt = EnforceTranslatedDeltaGender(deltaForPrompt, actorGender)
 	}
 	// Resolve <= T mutable appearance traits (hair, facial hair, scars, tattoos) without polluting immutable seed
 	var mutState *domain.MutableAppearanceState
@@ -7158,22 +7185,18 @@ func (d *SceneDirector) processAvatarJob(job avatarJob) {
 	visualPrompt := BuildAvatarVisualPromptWithScene(seedPrompt, deltaForPrompt, scenePtr, locSeedPrompt, wp)
 
 	negPrompt := strings.TrimSpace(wp.VisualPipeline.BaseNegative)
-	var actorRace string
-	var actorProfile *domain.AppearanceProfile
-	actorKind := domain.NPCEntityKindSentient
-	if isCharPriority {
-		actorRace = job.Character.VisibilityProfile.Race
-		actorProfile = job.Character.AppearanceProfile
-	} else {
-		actorRace = job.NPC.Race
-		actorProfile = job.NPC.AppearanceProfile
-		actorKind = job.NPC.EffectiveEntityKind()
-	}
 	if raceNeg := BuildRaceNegativePromptWithWorld(actorRace, actorProfile, actorKind, wp); raceNeg != "" {
 		if negPrompt != "" {
 			negPrompt = negPrompt + ", " + raceNeg
 		} else {
 			negPrompt = raceNeg
+		}
+	}
+	if genderNeg := BuildGenderNegativePrompt(actorGender, actorKind); genderNeg != "" {
+		if negPrompt != "" {
+			negPrompt = negPrompt + ", " + genderNeg
+		} else {
+			negPrompt = genderNeg
 		}
 	}
 

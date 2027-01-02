@@ -78,3 +78,25 @@ func TestBuildAvatarVisualPromptWithSceneRespectsPoseAndUnclothed(t *testing.T) 
 		t.Fatalf("prompt lost explicit unclothed/pose delta: %s", prompt)
 	}
 }
+
+func TestEnforceTranslatedDeltaGenderAndNegativePrompt(t *testing.T) {
+	fixed := director.EnforceTranslatedDeltaGender(
+		"This is a female: A white man, unclothed, gently rubbing his own breasts.",
+		"female",
+	)
+	low := strings.ToLower(fixed)
+	if strings.Contains(low, " man") || strings.Contains(low, "his ") {
+		t.Fatalf("expected male words/pronouns rewritten for female actor, got: %s", fixed)
+	}
+	if !strings.Contains(low, "woman") || !strings.Contains(low, "her own breasts") {
+		t.Fatalf("expected female words/pronouns in translated delta, got: %s", fixed)
+	}
+
+	negF := director.BuildGenderNegativePrompt("female", domain.NPCEntityKindSentient)
+	if !strings.Contains(negF, "male") || !strings.Contains(negF, "beard") {
+		t.Fatalf("expected opposite-gender negative cues for female, got: %s", negF)
+	}
+	if negC := director.BuildGenderNegativePrompt("female", domain.NPCEntityKindCreature); negC != "" {
+		t.Fatalf("creature should not receive human gender negative cues, got: %s", negC)
+	}
+}
