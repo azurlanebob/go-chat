@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1136,6 +1137,105 @@ func (d *SceneDirector) ProjectRoomNPCsForViewerAt(
 		out = append(out, domain.SanitizeNPCForViewer(npc, timeline, asOfStarTimestamp))
 	}
 	return out
+}
+
+func (d *SceneDirector) buildUnrevealedNPCMasks(
+	ctx context.Context,
+	rc domain.RoomContext,
+	asOfStarTs int64,
+	viewerLocale string,
+) []unrevealedNPCMask {
+	if len(rc.NPCs) == 0 {
+		return nil
+	}
+	worldID := fallbackStr(strings.TrimSpace(rc.WorldID), domain.DefaultWorldID)
+	charID := strings.TrimSpace(rc.CharacterID)
+	normLocale := domain.NormalizeLocale(viewerLocale)
+
+	ids := make([]string, 0, len(rc.NPCs))
+	rawByID := make(map[string]domain.NPC, len(rc.NPCs))
+	for _, n := range rc.NPCs {
+		if n.ID == "" {
+			continue
+		}
+		ids = append(ids, n.ID)
+		rawByID[n.ID] = n
+	}
+
+	projected := disambiguateDuplicateDisplayNPCs(
+		d.ProjectRoomNPCsForViewerAt(ctx, worldID, charID, rc.NPCs, asOfStarTs, viewerLocale),
+	)
+	var identityMap map[string][]domain.WorldEntityState
+	if d.timelineRepo != nil && len(ids) > 0 {
+		identityMap, _ = d.timelineRepo.ListEntityTimelineStates(ctx, worldID, domain.EntityTypeNPCIdentity, ids, asOfStarTs)
+	}
+
+	var masks []unrevealedNPCMask
+	for _, proj := range projected {
+		if proj.KnownByViewer {
+			continue
+		}
+		raw, ok := rawByID[proj.ID]
+		if !ok || !raw.IsDynamic {
+			continue
+		}
+		displayCallout := strings.TrimSpace(proj.Name)
+		if v := strings.TrimSpace(proj.Translations[normLocale]); v != "" {
+			displayCallout = v
+		}
+		if displayCallout == "" {
+			continue
+		}
+
+		hiddenSeen := make(map[string]bool)
+		var hiddenNames []string
+		addHidden := func(cand string) {
+			c := strings.TrimSpace(cand)
+			if c == "" {
+				return
+			}
+			cl := strings.ToLower(c)
+			if hiddenSeen[cl] {
+				return
+			}
+			if strings.Contains(strings.ToLower(displayCallout), cl) ||
+				strings.Contains(strings.ToLower(raw.BaseName), cl) ||
+				strings.Contains(strings.ToLower(raw.Name), cl) {
+				return
+			}
+			hiddenSeen[cl] = true
+			hiddenNames = append(hiddenNames, c)
+		}
+
+		addHidden(raw.TrueName)
+		addHidden(raw.TrueCanonicalName)
+		if fromPersona := extractHiddenTrueNameFromPersona(raw.PersonaPrompt); fromPersona != "" {
+			addHidden(fromPersona)
+		}
+		for _, st := range identityMap[proj.ID] {
+			witnesses := extractStringSliceFromPayload(st.StatePayload, "witness_character_ids")
+			if isViewerInWitnesses(charID, witnesses) {
+				continue
+			}
+			addHidden(payloadStrAny(st.StatePayload, "name"))
+			addHidden(payloadStrAny(st.StatePayload, "canonical_name"))
+			for _, trVal := range extractStringMapFromPayload(st.StatePayload, "translations") {
+				addHidden(trVal)
+			}
+		}
+		if len(hiddenNames) == 0 {
+			continue
+		}
+		sort.SliceStable(hiddenNames, func(i, j int) bool {
+			return len(hiddenNames[i]) > len(hiddenNames[j])
+		})
+		masks = append(masks, unrevealedNPCMask{
+			NPCID:           proj.ID,
+			DisplayCallout:  displayCallout,
+			HiddenTrueNames: hiddenNames,
+		})
+	}
+	return masks
 }
 
 func (d *SceneDirector) resolveNPCAvatarAt(ctx context.Context, npcID string, starTs int64) string {
@@ -3349,6 +3449,7 @@ func (d *SceneDirector) runRoundWithChoreography(
 
 	cal := calendarForSceneWithWorld(rc.Scene, wp)
 	targetLoc := TurnTargetLocaleFromContext(ctx)
+	npcNameMasks := d.buildUnrevealedNPCMasks(ctx, rc, asOfStarTs, targetLoc)
 	if targetLoc != domain.DefaultLocale && d.transRepo != nil && len(effectiveHistory) > 0 {
 		var needIDs []string
 		for _, hm := range effectiveHistory {
@@ -3409,15 +3510,26 @@ func (d *SceneDirector) runRoundWithChoreography(
 				npcByID[n.ID] = n
 			}
 			for _, bo := range beatsOut {
-				// Apply leakage sanitizer for uninformed NPCs BEFORE formatting/storing outward expression
-				if bo.SpeakerID != "narrator" {
+				// Apply leakage sanitizer for uninformed NPCs & unrevealed NPC true names BEFORE formatting/storing
+				if bo.SpeakerID == "narrator" || bo.BeatType == BeatTypeNarrator {
+					if bo.Action != "" {
+						bo.Action = StripWrappingAsterisks(bo.Action)
+						bo.Action = maskUnrevealedNPCNamesInText(bo.Action, "narrator", true, npcNameMasks)
+					}
+					if bo.Dialogue != nil {
+						cleaned := maskUnrevealedNPCNamesInText(*bo.Dialogue, "narrator", true, npcNameMasks)
+						bo.Dialogue = &cleaned
+					}
+				} else {
 					facts := npcFacts[bo.SpeakerID]
 					if bo.Action != "" {
 						bo.Action = StripWrappingAsterisks(bo.Action)
 						bo.Action, _ = sanitizeSecretLeakageForLocale(bo.Action, facts, speaker, wp, targetLoc)
+						bo.Action = maskUnrevealedNPCNamesInText(bo.Action, bo.SpeakerID, true, npcNameMasks)
 					}
 					if bo.Dialogue != nil {
 						cleaned, _ := sanitizeSecretLeakageForLocale(*bo.Dialogue, facts, speaker, wp, targetLoc)
+						cleaned = maskUnrevealedNPCNamesInText(cleaned, bo.SpeakerID, false, npcNameMasks)
 						bo.Dialogue = &cleaned
 					}
 				}
@@ -3871,6 +3983,7 @@ func (d *SceneDirector) executeSequentialTurns(
 	targetLoc := TurnTargetLocaleFromContext(ctx)
 	generated := make([]domain.Message, 0, len(turns))
 	translator := d.getTranslator()
+	npcNameMasks := d.buildUnrevealedNPCMasks(ctx, *rc, asOfStarTs, d.primaryRoomLocale(rc.RoomID))
 	activeNonEn := filterNonEnglishLocales(d.ActiveRoomLocales(ctx, rc.RoomID))
 	var roundGlossary []GlossaryEntry
 	if targetLoc == domain.DefaultLocale && translator != nil && len(activeNonEn) > 0 {
@@ -4041,9 +4154,12 @@ func (d *SceneDirector) executeSequentialTurns(
 		}
 		if turn.SenderType == domain.SenderNPC {
 			fullContent, _ = sanitizeSecretLeakageForLocale(fullContent, turn.KnownFacts, speaker, wp, turnTargetLoc)
+			fullContent = maskSequentialNPCContent(fullContent, turn.SenderID, turn.BeatType, npcNameMasks)
 			if turn.BeatType == BeatTypeActionOnly {
 				fullContent = StripWrappingAsterisks(fullContent)
 			}
+		} else if turn.SenderType == domain.SenderNarrator {
+			fullContent = maskUnrevealedNPCNamesInText(fullContent, "narrator", true, npcNameMasks)
 		}
 		d.recordLLMLogFromMeta(wp.ID, rc.RoomID, string(turn.SenderType), turn.SenderID, turnMeta, "", fullContent, "ok", nil, time.Since(turnStarted).Milliseconds())
 		turnSpan.SetAttributes(attribute.Int("llm.response_chars", len([]rune(fullContent))))

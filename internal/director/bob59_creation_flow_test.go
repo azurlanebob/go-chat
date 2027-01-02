@@ -743,3 +743,144 @@ func (c *conditionalScriptCompleter) Complete(_ context.Context, _ string, userP
 	}
 	return c.defaultResp, nil
 }
+
+func TestBOB59_UnknownNPCTrueNameMaskedInActionAndNarrationButAllowsSelfIntro(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 3, Hour: 6, Minute: 39}
+	ts := startTime.ToTimestamp()
+
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-secret-1",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "無名旅人",
+		StartingLocation:     "港邊酒館",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: ts,
+	})
+
+	roomID := "market-secret-test"
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	d.SetTransitionCooldown(0)
+
+	_, _, err := d.CreateConfirmedLocation(ctx, director.ManualSceneCreationRequest{
+		WorldID:         domain.DefaultWorldID,
+		RoomID:          roomID,
+		CharacterID:     "char-secret-1",
+		UserSub:         "sub-secret",
+		LocationName:    "港邊市集",
+		MoveImmediately: domain.BoolPtr(true),
+		StarTimestamp:   ts - 10,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedLocation failed: %v", err)
+	}
+
+	ginaNPC, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        roomID,
+		CharacterID:   "char-secret-1",
+		UserSub:       "sub-secret",
+		Name:          "吉娜",
+		KnownByPlayer: false,
+		Race:          "人類",
+		Gender:        "女",
+		Description:   "港邊市集的女子，站在海風吹拂的魚攤旁",
+		JoinFocus:     domain.BoolPtr(true),
+		Locale:        "zh-TW",
+		StarTimestamp: ts - 5,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC Gina failed: %v", err)
+	}
+	bystanderNPC, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        roomID,
+		CharacterID:   "char-secret-1",
+		UserSub:       "sub-secret",
+		Race:          "人類",
+		Gender:        "男",
+		Description:   "搬運木箱的港邊男子",
+		JoinFocus:     domain.BoolPtr(true),
+		Locale:        "zh-TW",
+		StarTimestamp: ts - 4,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC bystander failed: %v", err)
+	}
+
+	// Simulate Layer 3 choreographer leaking hidden name "吉娜" into narrator, NPC's action,
+	// and another NPC's dialogue, while Gina herself speaks "我叫吉娜" in dialogue.
+	// Passing "各位" + responding_npc_names ensures planned beats cover narrator + ginaNPC + bystanderNPC.
+	layer3Resp := `{"beats":[` +
+		`{"beat_type":"dialogue","speaker_id":"` + ginaNPC.ID + `","action":"吉娜用手指輕彈魚尾，眼神帶著些許挑逗意味地望向無名旅人","dialogue":"你若喜歡，我可以便宜點賣給你，我叫吉娜。","internal_thought":"測試內心戲"},` +
+		`{"beat_type":"dialogue","speaker_id":"` + bystanderNPC.ID + `","action":"搬運木箱時看了吉娜一眼","dialogue":"那邊的吉娜今天賣得特別起勁呢。","internal_thought":""}` +
+		`]}`
+	d.SetCompleter(&roleScriptCompleter{
+		layer3Resp:     layer3Resp,
+		transitionResp: `{"is_transition":false,"reason":"","engaged_npc_names":[],"responding_npc_names":["` + ginaNPC.Name + `","` + bystanderNPC.Name + `"],"spawned_npcs":[]}`,
+		decisionResp:   `{"is_transition":false,"need_dialogue":true,"has_new_npc":false,"has_new_scene":false,"reason":"對話"}`,
+	})
+
+	msgs, err := d.HandleUserMessageWithComposite(
+		director.WithUserSub(ctx, "sub-secret"),
+		roomID, "char-secret-1", "無名旅人", "char-secret-1", nil,
+		"各位早安，請問這魚怎麼賣？", "zh-TW", nil, nil, false,
+	)
+	if err != nil {
+		t.Fatalf("HandleUserMessageWithComposite failed: %v", err)
+	}
+
+	var sawAction, sawSelfIntroDialogue, sawBystanderAction, sawBystanderDialogue bool
+	for _, m := range msgs {
+		txt := m.EffectiveText()
+		switch {
+		case m.SenderID == ginaNPC.ID && m.EntryType == domain.EntryTypeAction:
+			sawAction = true
+			if strings.Contains(txt, "吉娜") {
+				t.Fatalf("NPC action bar leaked hidden true name 吉娜: %q", txt)
+			}
+			if !strings.Contains(txt, ginaNPC.Name) {
+				t.Fatalf("expected NPC action bar to use callout %q, got %q", ginaNPC.Name, txt)
+			}
+		case m.SenderID == ginaNPC.ID && m.EntryType == domain.EntryTypeDialogue:
+			sawSelfIntroDialogue = true
+			if !strings.Contains(txt, "我叫吉娜") {
+				t.Fatalf("expected Gina's own self-introduction in dialogue to remain intact, got %q", txt)
+			}
+		case m.SenderID == bystanderNPC.ID && m.EntryType == domain.EntryTypeAction:
+			sawBystanderAction = true
+			if strings.Contains(txt, "吉娜") {
+				t.Fatalf("bystander action bar leaked hidden true name 吉娜: %q", txt)
+			}
+		case m.SenderID == bystanderNPC.ID && m.EntryType == domain.EntryTypeDialogue:
+			sawBystanderDialogue = true
+			if strings.Contains(txt, "吉娜") {
+				t.Fatalf("bystander NPC dialogue leaked hidden true name 吉娜: %q", txt)
+			}
+		}
+	}
+	if !sawAction || !sawSelfIntroDialogue || !sawBystanderAction || !sawBystanderDialogue {
+		t.Fatalf("missing expected beats (action=%v dialogue=%v bystanderAct=%v bystanderDlg=%v), msgs=%+v",
+			sawAction, sawSelfIntroDialogue, sawBystanderAction, sawBystanderDialogue, msgs)
+	}
+}
+
+type roleScriptCompleter struct {
+	layer3Resp     string
+	transitionResp string
+	decisionResp   string
+}
+
+func (c *roleScriptCompleter) Complete(_ context.Context, sysPrompt, _ string) (string, error) {
+	switch {
+	case strings.Contains(sysPrompt, "Layer 3 Multi-Character Scene Performer"):
+		return c.layer3Resp, nil
+	case strings.Contains(sysPrompt, "場景導演"):
+		return c.transitionResp, nil
+	default:
+		return c.decisionResp, nil
+	}
+}
