@@ -270,10 +270,23 @@ func (d *SceneDirector) ProcessNarrativeSpatialTravel(
 	timeIntent TimeIntent,
 	wp *domain.WorldPack,
 ) SpatialTravelOutcome {
+	return d.processNarrativeSpatialTravel(ctx, rc, speaker, content, timeIntent, wp, true)
+}
+
+func (d *SceneDirector) processNarrativeSpatialTravel(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	speaker *domain.PlayerCharacterContext,
+	content string,
+	timeIntent TimeIntent,
+	wp *domain.WorldPack,
+	allowAutoCreate bool,
+) SpatialTravelOutcome {
 	var outcome SpatialTravelOutcome
 	if rc == nil || d.timelineRepo == nil {
 		return outcome
 	}
+	origScene := rc.Scene
 	worldID := fallbackStr(rc.WorldID, domain.DefaultWorldID)
 	if wp != nil && wp.ID != "" {
 		worldID = wp.ID
@@ -285,9 +298,15 @@ func (d *SceneDirector) ProcessNarrativeSpatialTravel(
 
 	tIntent := ParseTravelDistanceIntent(content, wp)
 
-	// 1. Handle fuzzy macro region arrival (e.g. "我來到黑暗森林") -> enter outskirts sector 1
+	// 1. Handle fuzzy macro region arrival (e.g. "我來到黑暗森林") -> enter outskirts sector 1 if already exists (or auto-create when allowAutoCreate)
 	if tIntent.FuzzyMacroRegion != "" && !tIntent.HasDistanceIntent {
-		loc, created := d.resolveOrCreateMacroRegionOutskirts(ctx, worldID, tIntent.FuzzyMacroRegion, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp)
+		var loc *domain.Location
+		var created bool
+		if allowAutoCreate {
+			loc, created = d.resolveOrCreateMacroRegionOutskirts(ctx, worldID, tIntent.FuzzyMacroRegion, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp)
+		} else {
+			loc = d.resolveExistingLocationOnly(ctx, worldID, "", tIntent.FuzzyMacroRegion, rc.Scene.StarTimestamp)
+		}
 		if loc != nil && loc.ID != rc.Scene.LocationID {
 			outcome.Moved = true
 			outcome.NewLocation = loc
@@ -418,11 +437,15 @@ func (d *SceneDirector) ProcessNarrativeSpatialTravel(
 		return outcome
 	}
 
-	// Landed outside current AABB -> find existing location at landing point, or continue nearby region, or create Normal Road
+	// Landed outside current AABB -> find existing location at landing point, or defer to prompt if !allowAutoCreate
 	outcome.PrevLocationName = rc.Scene.Location
 	arrivalTs := rc.Scene.StarTimestamp
 	landed, _ := d.timelineRepo.FindLocationAtPoint(ctx, worldID, newX, newY, newZ, arrivalTs)
 	if landed == nil {
+		if !allowAutoCreate {
+			rc.Scene = origScene
+			return SpatialTravelOutcome{}
+		}
 		var autoRoad, autoReg bool
 		landed, autoRoad, autoReg = d.createLandingLocation(ctx, worldID, curLoc, newX, newY, newZ, heading, arrivalTs, wp)
 		outcome.AutoCreatedRoad = autoRoad

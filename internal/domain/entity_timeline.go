@@ -279,6 +279,7 @@ type Location struct {
 	SubtitleTranslations           map[string]string `json:"subtitle_translations,omitempty"`
 	Translations                   map[string]string `json:"translations,omitempty"`
 	Aliases                        []string          `json:"aliases,omitempty"`
+	Description                    string            `json:"description,omitempty"`
 	SecurityLevel                  string            `json:"security_level"`
 	TrafficLevel                   string            `json:"traffic_level"`
 	EnvironmentType                string            `json:"environment_type"`
@@ -302,6 +303,9 @@ type Location struct {
 	VisualSeed                     int64             `json:"visual_seed,omitempty"`
 	VisualSeedPrompt               string            `json:"visual_seed_prompt,omitempty"`
 	IsDynamic                      bool              `json:"is_dynamic,omitempty"`
+	CreatedByUserSub               string            `json:"-"`
+	CreatedByCharacterID           string            `json:"-"`
+	CanEdit                        bool              `json:"can_edit,omitempty"`
 	CreatedStarTimestamp           int64             `json:"created_star_timestamp,omitempty"`
 }
 

@@ -251,9 +251,14 @@ func TestSceneDirectorCooldownTimeoutAndPassiveNPCNarration(t *testing.T) {
 		}`,
 	}
 	d.SetCompleter(good)
+	chCool, unsubCool, _ := mem.Subscribe(context.Background(), "tavern-1")
+	defer unsubCool()
 	msgs, err = d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我們離開酒館來到新農場，注意到有幾位年輕的農夫")
 	if err != nil {
 		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, d, chCool, "tavern-1"); ok {
+		msgs = cm
 	}
 	// Only narrator should speak (both tavern NPCs are anchored; passive 年輕的農夫 must NOT hijack turn!)
 	if len(msgs) != 1 || msgs[0].SenderType != domain.SenderNarrator {
@@ -328,9 +333,14 @@ func TestSameLocationDynamicNPCSpawningAndPriorityEngagement(t *testing.T) {
 		}`,
 	})
 
+	chSame, unsubSame, _ := mem.Subscribe(context.Background(), "tavern-1")
+	defer unsubSame()
 	msgs1, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", obs)
 	if err != nil {
 		t.Fatalf("first message failed: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, d, chSame, "tavern-1"); ok {
+		msgs1 = cm
 	}
 	if len(msgs1) == 0 || msgs1[0].SenderType != domain.SenderNarrator {
 		t.Fatalf("expected narrator to mention newly spawned passive NPC, got %+v", msgs1)
@@ -362,9 +372,14 @@ func TestGreetingUnspawnedFemaleElfSpawnsOnFallbackAndProperName(t *testing.T) {
 	d1 := director.NewSceneDirector(repo1, mem1, mem1, &spyNarratorStreamer{}, 3, nil)
 	d1.SetCompleter(&scriptCompleter{err: context.DeadlineExceeded})
 
+	chG1, unsubG1, _ := mem1.Subscribe(context.Background(), "tavern-1")
+	defer unsubG1()
 	msgs1, err := d1.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", greet)
 	if err != nil {
 		t.Fatalf("greeting on transition failure returned error: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, d1, chG1, "tavern-1"); ok {
+		msgs1 = cm
 	}
 	rc1 := d1.GetOrDefaultRoom("tavern-1")
 	if len(rc1.NPCs) != 3 || rc1.NPCs[2].Name != "女精靈" || !rc1.NPCs[2].IsEngaged {
@@ -396,9 +411,14 @@ func TestGreetingUnspawnedFemaleElfSpawnsOnFallbackAndProperName(t *testing.T) {
 		}`,
 	})
 
+	chG2, unsubG2, _ := mem2.Subscribe(context.Background(), "tavern-1")
+	defer unsubG2()
 	msgs2, err := d2.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", greet)
 	if err != nil {
 		t.Fatalf("greeting with proper-named elf returned error: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, d2, chG2, "tavern-1"); ok {
+		msgs2 = cm
 	}
 	rc2 := d2.GetOrDefaultRoom("tavern-1")
 	if len(rc2.NPCs) != 3 || rc2.NPCs[2].Name != "艾莉絲" || !rc2.NPCs[2].IsEngaged {
@@ -497,10 +517,13 @@ func TestBOB27_CoreferenceReactivationAndNoHeuristicOverride(t *testing.T) {
 		}`,
 	})
 
+	chCoref, unsubCoref, _ := mem.Subscribe(context.Background(), "tavern-1")
+	defer unsubCoref()
 	_, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我直接離開往酒館的門口走。我看到精靈依然在門口等。我開口道：抱歉，我睡過頭了。")
 	if err != nil {
 		t.Fatalf("HandleUserMessage failed: %v", err)
 	}
+	confirmCreationPromptsFromStream(t, d, chCoref, "tavern-1")
 
 	after := d.GetOrDefaultRoom("tavern-1")
 	if len(after.NPCs) != 3 {

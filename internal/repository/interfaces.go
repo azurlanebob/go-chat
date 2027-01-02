@@ -220,6 +220,19 @@ type WorldNPCLookupRepository interface {
 	ListWorldNPCs(ctx context.Context, worldID string) ([]domain.NPC, error)
 }
 
+// CreationManagementRepository provides confirmed creation, alias binding, macro-region footprints,
+// and creator-only minimal-impact editing for NPCs and locations.
+type CreationManagementRepository interface {
+	CreateMacroRegion(ctx context.Context, reg domain.MacroRegionFootprint) (*domain.MacroRegionFootprint, error)
+	ListMacroRegions(ctx context.Context, worldID string, asOfStarTs int64) ([]domain.MacroRegionFootprint, error)
+	GetNPCByID(ctx context.Context, worldID, npcID string) (*domain.NPC, error)
+	UpdateNPCMutable(ctx context.Context, npc domain.NPC) error
+	AddNPCAliases(ctx context.Context, worldID, npcID string, newAliases []string) ([]string, error)
+	AddLocationAliases(ctx context.Context, worldID, locationID string, newAliases []string) ([]string, error)
+	UpdateLocationMutable(ctx context.Context, loc domain.Location) (*domain.Location, error)
+	CheckNPCTruenameConflict(ctx context.Context, worldID, candidateName, excludeNPCID string) (bool, string, error)
+}
+
 // LLMLogRepository persists 7-day retention LLM debug traces for prompt/raw JSON replay and latency diagnosis.
 type LLMLogRepository interface {
 	SaveLLMLog(ctx context.Context, entry domain.LLMLogEntry) error

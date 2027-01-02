@@ -279,6 +279,8 @@ func TestHandleUserMessageWithStagedSceneAppliesWeatherTimeAndLocationAtomically
 		StarTime: &nextTime,
 	}
 
+	chStaged, unsubStaged, _ := mem.Subscribe(context.Background(), "tavern-1")
+	defer unsubStaged()
 	msgs, err := d.HandleUserMessageWithScene(
 		context.Background(),
 		"tavern-1",
@@ -292,6 +294,9 @@ func TestHandleUserMessageWithStagedSceneAppliesWeatherTimeAndLocationAtomically
 	)
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithScene failed: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, d, chStaged, "tavern-1"); ok {
+		msgs = cm
 	}
 	if len(msgs) == 0 || msgs[0].SenderType != domain.SenderNarrator {
 		t.Fatalf("expected narrator beat for staged scene change, got %+v", msgs)

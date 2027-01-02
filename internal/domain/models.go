@@ -549,6 +549,12 @@ type NPC struct {
 	VisualSeed                 int64                  `json:"visual_seed,omitempty"`
 	IsDynamic                  bool                   `json:"is_dynamic,omitempty"`
 	SpawnedRoomID              string                 `json:"spawned_room_id,omitempty"`
+	CreatedByUserSub           string                 `json:"-"`
+	CreatedByCharacterID       string                 `json:"-"`
+	CanEdit                    bool                   `json:"can_edit,omitempty"`
+	KnownByViewer              bool                   `json:"known_by_viewer,omitempty"`
+	TrueName                   string                 `json:"-"`
+	TrueCanonicalName          string                 `json:"-"`
 	Location                   string                 `json:"location,omitempty"`
 	IsActive                   bool                   `json:"is_active"`
 	IsEngaged                  bool                   `json:"is_engaged"`
@@ -682,6 +688,11 @@ func SanitizeNPCForViewer(npc NPC, timeline []NPCAvatar, asOfStarTimestamp int64
 	out.NaturalLifespanYears = 0
 	out.ExpectedDeathStarTimestamp = 0
 	out.DeathStarTimestamp = 0
+	out.CreatedByUserSub = ""
+	out.CreatedByCharacterID = ""
+	out.CanEdit = false
+	out.TrueName = ""
+	out.TrueCanonicalName = ""
 
 	source := timeline
 	if len(source) == 0 {
@@ -1461,6 +1472,117 @@ type TimeAdvanceConfirmation struct {
 	ChosenOptionID string              `json:"chosen_option_id,omitempty"`
 }
 
+type ExistingNPCOption struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	DisplayName       string `json:"display_name,omitempty"`
+	Race              string `json:"race,omitempty"`
+	AppearanceSummary string `json:"appearance_summary,omitempty"`
+	Location          string `json:"location,omitempty"`
+	SceneTier         string `json:"scene_tier,omitempty"`
+}
+
+type PendingNPCCreationDraft struct {
+	DraftID                   string              `json:"draft_id"`
+	Name                      string              `json:"name,omitempty"`
+	AppearanceCallout         string              `json:"appearance_callout,omitempty"`
+	CanonicalName             string              `json:"canonical_name,omitempty"`
+	EntityKind                string              `json:"entity_kind"`
+	Race                      string              `json:"race"`
+	Gender                    string              `json:"gender"`
+	BodyType                  string              `json:"body_type"`
+	SizeTier                  string              `json:"size_tier"`
+	Mobility                  string              `json:"mobility"`
+	InitialAcquaintanceStatus string              `json:"initial_acquaintance_status"`
+	KnownByPlayer             bool                `json:"known_by_player"`
+	Description               string              `json:"description"`
+	SourceQuote               string              `json:"source_quote,omitempty"`
+	IsGroupRepresentative     bool                `json:"is_group_representative,omitempty"`
+	CoopSegmentSpeaker        string              `json:"coop_segment_speaker,omitempty"`
+	JoinFocus                 bool                `json:"join_focus"`
+	ExistingNPCs              []ExistingNPCOption `json:"existing_npcs,omitempty"`
+}
+
+type ExistingLocationOption struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	DisplayName     string `json:"display_name,omitempty"`
+	Subtitle        string `json:"subtitle,omitempty"`
+	MapIcon         string `json:"map_icon,omitempty"`
+	EnvironmentType string `json:"environment_type,omitempty"`
+	LocationKind    string `json:"location_kind,omitempty"`
+}
+
+type PendingSceneCreationDraft struct {
+	DraftID           string                   `json:"draft_id"`
+	LocationName      string                   `json:"location_name"`
+	Subtitle          string                   `json:"subtitle,omitempty"`
+	EnvironmentType   string                   `json:"environment_type"`
+	ScaleTier         string                   `json:"scale_tier"`
+	MacroTerrain      string                   `json:"macro_terrain,omitempty"`
+	SecurityLevel     string                   `json:"security_level"`
+	TrafficLevel      string                   `json:"traffic_level"`
+	Description       string                   `json:"description"`
+	SourceQuote       string                   `json:"source_quote,omitempty"`
+	MoveImmediately   bool                     `json:"move_immediately"`
+	FromExplicitMove  bool                     `json:"from_explicit_move,omitempty"`
+	ParentMacroRegion *MacroRegionFootprint    `json:"parent_macro_region,omitempty"`
+	ExistingLocations []ExistingLocationOption `json:"existing_locations,omitempty"`
+}
+
+type CreationPromptConfirmation struct {
+	PendingID    string                     `json:"pending_id"`
+	CharacterID  string                     `json:"character_id,omitempty"`
+	OriginalText string                     `json:"original_text,omitempty"`
+	TotalSteps   int                        `json:"total_steps"`
+	Steps        []string                   `json:"steps,omitempty"`
+	Reason       string                     `json:"reason,omitempty"`
+	NPCDrafts    []PendingNPCCreationDraft  `json:"npc_drafts,omitempty"`
+	SceneDraft   *PendingSceneCreationDraft `json:"scene_draft,omitempty"`
+}
+
+type NPCCreationAction struct {
+	DraftID                   string `json:"draft_id,omitempty"`
+	Action                    string `json:"action"` // "create" | "bind_existing" | "cancel"
+	ExistingNPCID             string `json:"existing_npc_id,omitempty"`
+	AliasToAdd                string `json:"alias_to_add,omitempty"`
+	EntityKind                string `json:"entity_kind,omitempty"`
+	Race                      string `json:"race,omitempty"`
+	Gender                    string `json:"gender,omitempty"`
+	BodyType                  string `json:"body_type,omitempty"`
+	SizeTier                  string `json:"size_tier,omitempty"`
+	Name                      string `json:"name,omitempty"`
+	KnownByPlayer             *bool  `json:"known_by_player,omitempty"`
+	Mobility                  string `json:"mobility,omitempty"`
+	InitialAcquaintanceStatus string `json:"initial_acquaintance_status,omitempty"`
+	Description               string `json:"description,omitempty"`
+	JoinFocus                 *bool  `json:"join_focus,omitempty"`
+}
+
+type SceneCreationAction struct {
+	DraftID           string `json:"draft_id,omitempty"`
+	Action            string `json:"action"` // "create" | "create_default" | "bind_existing" | "stay"
+	ExistingLocID     string `json:"existing_location_id,omitempty"`
+	AliasToAdd        string `json:"alias_to_add,omitempty"`
+	LocationName      string `json:"location_name,omitempty"`
+	Subtitle          string `json:"subtitle,omitempty"`
+	EnvironmentType   string `json:"environment_type,omitempty"`
+	ScaleTier         string `json:"scale_tier,omitempty"`
+	MacroTerrain      string `json:"macro_terrain,omitempty"`
+	SecurityLevel     string `json:"security_level,omitempty"`
+	TrafficLevel      string `json:"traffic_level,omitempty"`
+	Description       string `json:"description,omitempty"`
+	MoveImmediately   *bool  `json:"move_immediately,omitempty"`
+	IndependentCoords bool   `json:"independent_coords,omitempty"`
+}
+
+type CreationPromptResolution struct {
+	PendingID   string               `json:"pending_id"`
+	CharacterID string               `json:"character_id,omitempty"`
+	NPCActions  []NPCCreationAction  `json:"npc_actions,omitempty"`
+	SceneAction *SceneCreationAction `json:"scene_action,omitempty"`
+}
+
 type CharacterCardChange struct {
 	Section string `json:"section"`
 	Value   string `json:"value"`
@@ -1721,9 +1843,11 @@ type WSEvent struct {
 	ChunkTranslations map[string]string        `json:"chunk_translations,omitempty"`
 	Scene             *SceneSnapshot           `json:"scene,omitempty"`
 	NPCs              []NPC                    `json:"npcs,omitempty"`
-	LocationHistory   []string                 `json:"location_history,omitempty"`
-	TransitionReason  string                   `json:"transition_reason,omitempty"`
-	TimeConfirmation  *TimeAdvanceConfirmation `json:"time_confirmation,omitempty"`
+	LocationHistory      []string                    `json:"location_history,omitempty"`
+	TransitionReason     string                      `json:"transition_reason,omitempty"`
+	TimeConfirmation     *TimeAdvanceConfirmation    `json:"time_confirmation,omitempty"`
+	CreationConfirmation *CreationPromptConfirmation `json:"creation_confirmation,omitempty"`
+	CreationResolution   *CreationPromptResolution   `json:"creation_resolution,omitempty"`
 	CalendarID        string                   `json:"calendar_id,omitempty"`
 	LLM               *LLMStatusSnapshot       `json:"llm,omitempty"`
 	LLMProvider       string                   `json:"llm_provider,omitempty"`

@@ -300,6 +300,7 @@ func ApplyNPCIdentityAndAppearanceProjection(
 	npc.AppearanceTranslations = nil
 	npc.Aliases = nil
 	npc.NameTimeline = nil
+	npc.KnownByViewer = !npc.IsDynamic
 
 	normLocale := domain.NormalizeLocale(viewerLocale)
 	aliasSeen := make(map[string]struct{})
@@ -383,6 +384,7 @@ func ApplyNPCIdentityAndAppearanceProjection(
 	}
 
 	if witnessedCount > 0 {
+		npc.KnownByViewer = true
 		for _, autoAl := range domain.ExtractAutoSpokenAliases(npc.Name, npc.CanonicalName) {
 			addAlias(autoAl)
 		}

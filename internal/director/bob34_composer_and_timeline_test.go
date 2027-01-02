@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/azurlanebob/go-chat/internal/domain"
 	"github.com/azurlanebob/go-chat/internal/repository"
@@ -246,6 +247,8 @@ func TestBOB34_CompositeMessageSplittingGMAndAutoSilence(t *testing.T) {
 		"*我點點頭將銀徽收入行囊，轉身望向吧台方向。*",
 	}, "\n")
 
+	chComp, unsubComp, _ := mem.Subscribe(ctx, "tavern-1")
+	defer unsubComp()
 	generated, err := d.HandleUserMessageWithComposite(
 		ctx, "tavern-1", "u-1", "維亞", "char-comp",
 		&domain.VisibilityProfile{Race: "人類"},
@@ -253,6 +256,9 @@ func TestBOB34_CompositeMessageSplittingGMAndAutoSilence(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithComposite failed: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsInPackageDirector(t, d, chComp, "tavern-1"); ok {
+		generated = cm
 	}
 	if len(generated) != 0 {
 		t.Fatalf("expected composite conclusive turn to auto-silence (0 AI replies), got %d", len(generated))
@@ -309,4 +315,64 @@ func TestBOB34_CompositeMessageSplittingGMAndAutoSilence(t *testing.T) {
 	if !foundDirective {
 		t.Fatalf("expected streamer context to receive TurnGuidance GMDirective, got %+v", streamer.seenGuidance)
 	}
+}
+
+func confirmCreationPromptsInPackageDirector(
+	t *testing.T,
+	d *SceneDirector,
+	events <-chan domain.WSEvent,
+	roomID string,
+) ([]domain.Message, bool) {
+	t.Helper()
+	var conf *domain.CreationPromptConfirmation
+	deadline := time.After(500 * time.Millisecond)
+drain:
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == "creation.prompt_required" && ev.CreationConfirmation != nil {
+				cp := *ev.CreationConfirmation
+				conf = &cp
+				break drain
+			}
+		case <-deadline:
+			break drain
+		}
+	}
+	if conf == nil {
+		return nil, false
+	}
+	res := domain.CreationPromptResolution{
+		PendingID:   conf.PendingID,
+		CharacterID: conf.CharacterID,
+	}
+	if conf.SceneDraft != nil {
+		res.SceneAction = &domain.SceneCreationAction{
+			DraftID:         conf.SceneDraft.DraftID,
+			Action:          "create_default",
+			MoveImmediately: domain.BoolPtr(true),
+		}
+	}
+	for _, nd := range conf.NPCDrafts {
+		res.NPCActions = append(res.NPCActions, domain.NPCCreationAction{
+			DraftID:                   nd.DraftID,
+			Action:                    "create",
+			EntityKind:                nd.EntityKind,
+			Race:                      nd.Race,
+			Gender:                    nd.Gender,
+			BodyType:                  nd.BodyType,
+			SizeTier:                  nd.SizeTier,
+			Name:                      nd.Name,
+			KnownByPlayer:             domain.BoolPtr(nd.KnownByPlayer),
+			Mobility:                  nd.Mobility,
+			InitialAcquaintanceStatus: nd.InitialAcquaintanceStatus,
+			Description:               nd.Description,
+			JoinFocus:                 domain.BoolPtr(nd.JoinFocus),
+		})
+	}
+	msgs, err := d.ResolveCreationPrompt(context.Background(), roomID, res)
+	if err != nil {
+		t.Fatalf("ResolveCreationPrompt failed: %v", err)
+	}
+	return msgs, true
 }

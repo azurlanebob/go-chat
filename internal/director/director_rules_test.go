@@ -47,9 +47,14 @@ func TestGreetingFemaleElfQuestionAndEmptyLLMSpawnRecovery(t *testing.T) {
 		err: errors.New("llm unavailable"),
 	})
 
+	chErr, unsubErr, _ := memErr.Subscribe(context.Background(), "tavern-1")
+	defer unsubErr()
 	msgs, err := dErr.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", q)
 	if err != nil {
 		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if cm, ok := confirmCreationPromptsFromStream(t, dErr, chErr, "tavern-1"); ok {
+		msgs = cm
 	}
 	rc := dErr.GetOrDefaultRoom("tavern-1")
 	if len(rc.NPCs) != 3 || rc.NPCs[2].Name != "女精靈" || !rc.NPCs[2].IsEngaged {
@@ -70,9 +75,14 @@ func TestGreetingFemaleElfQuestionAndEmptyLLMSpawnRecovery(t *testing.T) {
 		Content:    "我對女精靈打聲招呼並等待他的回應",
 	})
 	d2 := director.NewSceneDirector(repo2, mem2, mem2, &spyNarratorStreamer{}, 3, nil)
+	ch2, unsub2, _ := mem2.Subscribe(context.Background(), "tavern-2")
+	defer unsub2()
 	msgs2, err := d2.HandleUserMessage(context.Background(), "tavern-2", "u1", "無名旅人", "我不放棄，依然再等等回復。")
 	if err != nil {
 		t.Fatalf("waiting follow-up failed: %v", err)
+	}
+	if cm2, ok := confirmCreationPromptsFromStream(t, d2, ch2, "tavern-2"); ok {
+		msgs2 = cm2
 	}
 	rc2 := d2.GetOrDefaultRoom("tavern-2")
 	if len(rc2.NPCs) != 3 || rc2.NPCs[2].Name != "女精靈" || !rc2.NPCs[2].IsEngaged {
