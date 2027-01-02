@@ -3895,12 +3895,17 @@ func (d *SceneDirector) executeSequentialTurns(
 			senderAvatarURL = d.resolveNPCAvatarAt(ctx, turn.SenderID, sceneCopy.StarTimestamp)
 		}
 
+		seqEntryType := domain.ResolveEntryType(domain.Message{
+			SenderType: turn.SenderType,
+			BeatType:   string(turn.BeatType),
+		}, isMajorWorldEvent)
 		_ = d.broker.Publish(ctx, rc.RoomID, domain.WSEvent{
 			Type:            "message.stream.start",
 			RoomID:          rc.RoomID,
 			CharacterID:     charID,
 			MessageID:       msgID,
 			SenderType:      turn.SenderType,
+			EntryType:       seqEntryType,
 			BeatType:        string(turn.BeatType),
 			SenderID:        turn.SenderID,
 			SenderName:      turn.SenderName,
@@ -3948,6 +3953,7 @@ func (d *SceneDirector) executeSequentialTurns(
 				CharacterID:  charID,
 				MessageID:    msgID,
 				SenderType:   turn.SenderType,
+				EntryType:    seqEntryType,
 				BeatType:     string(turn.BeatType),
 				SenderID:     turn.SenderID,
 				SenderName:   turn.SenderName,
@@ -3992,6 +3998,7 @@ func (d *SceneDirector) executeSequentialTurns(
 							CharacterID:       charID,
 							MessageID:         msgID,
 							SenderType:        turn.SenderType,
+							EntryType:         seqEntryType,
 							BeatType:          string(turn.BeatType),
 							SenderID:          turn.SenderID,
 							SenderName:        turn.SenderName,
@@ -4062,6 +4069,7 @@ func (d *SceneDirector) executeSequentialTurns(
 						CharacterID:       charID,
 						MessageID:         msgID,
 						SenderType:        turn.SenderType,
+						EntryType:         seqEntryType,
 						BeatType:          string(turn.BeatType),
 						SenderID:          turn.SenderID,
 						SenderName:        turn.SenderName,
@@ -4191,6 +4199,7 @@ func (d *SceneDirector) executeSequentialTurns(
 			CharacterID:      charID,
 			MessageID:        completed.ID,
 			SenderType:       completed.SenderType,
+			EntryType:        completed.EntryType,
 			BeatType:         completed.BeatType,
 			SenderID:         completed.SenderID,
 			SenderName:       turn.SenderName,

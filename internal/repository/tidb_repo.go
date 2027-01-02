@@ -429,8 +429,14 @@ func scanMessages(rows *sql.Rows) ([]domain.Message, error) {
 				if msg.BeatType == "" && snap.BeatType != "" {
 					msg.BeatType = snap.BeatType
 				}
+				if msg.SenderType != domain.SenderNarrator && msg.BeatType == domain.BeatActionOnly && (msg.EntryType == "" || msg.EntryType == domain.EntryTypeDialogue) {
+					msg.EntryType = domain.EntryTypeAction
+				}
 				msg.SceneSnapshot = &snap
 			}
+		}
+		if msg.BeatType == "" && msg.EntryType == domain.EntryTypeAction {
+			msg.BeatType = domain.BeatActionOnly
 		}
 		msg.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 		result = append(result, msg)

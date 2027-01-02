@@ -1457,3 +1457,64 @@ func TestActorAvatarEndpointAndCircleEncounterWS(t *testing.T) {
 		t.Fatalf("expected wsA circle cleared immediately on leave")
 	}
 }
+
+func TestListMessagesPreservesActionEntryAndBeatTypes(t *testing.T) {
+	t.Parallel()
+
+	handler, repo := newTestHandler(3)
+	ctx := context.Background()
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	_ = repo.SaveMessage(ctx, domain.Message{
+		ID:          "01JBOB60HTTP00000000000001",
+		RoomID:      "tavern-1",
+		SenderType:  domain.SenderNPC,
+		BeatType:    domain.BeatActionOnly,
+		SenderID:    "npc-fishmonger",
+		SenderName:  domain.StrPtr("港邊市集的女子"),
+		CharacterID: "char-bob60",
+		Content:     "Places a silver cod onto the wooden board.",
+		SceneSnapshot: &domain.SceneSnapshot{
+			Location: "港邊市集",
+			Weather:  "晴朗微風",
+		},
+		CreatedAt: ts,
+	})
+	_ = repo.SaveMessage(ctx, domain.Message{
+		ID:          "01JBOB60HTTP00000000000002",
+		RoomID:      "tavern-1",
+		SenderType:  domain.SenderNPC,
+		BeatType:    domain.BeatDialogue,
+		SenderID:    "npc-fishmonger",
+		SenderName:  domain.StrPtr("港邊市集的女子"),
+		CharacterID: "char-bob60",
+		Content:     "How many would you like?",
+		CreatedAt:   ts,
+	})
+
+	srv := httptest.NewServer(handler.Routes())
+	defer srv.Close()
+
+	// Both cache miss and cache hit must preserve entry_type=action and beat_type=action_only
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := http.Get(srv.URL + "/v1/rooms/tavern-1/messages?character_id=char-bob60&locale=en")
+		if err != nil {
+			t.Fatalf("GET messages failed (attempt %d): %v", attempt, err)
+		}
+		var payload domain.MessagesResponse
+		if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+			res.Body.Close()
+			t.Fatalf("decode messages failed: %v", err)
+		}
+		res.Body.Close()
+		if len(payload.Data) != 2 {
+			t.Fatalf("expected 2 messages, got %d", len(payload.Data))
+		}
+		if payload.Data[1].EntryType != domain.EntryTypeAction || payload.Data[1].BeatType != domain.BeatActionOnly {
+			t.Fatalf("attempt %d: expected action/action_only on message 01, got entry_type=%q beat_type=%q", attempt, payload.Data[1].EntryType, payload.Data[1].BeatType)
+		}
+		if payload.Data[0].EntryType != domain.EntryTypeDialogue || payload.Data[0].BeatType != domain.BeatDialogue {
+			t.Fatalf("attempt %d: expected dialogue/dialogue on message 02, got entry_type=%q beat_type=%q", attempt, payload.Data[0].EntryType, payload.Data[0].BeatType)
+		}
+	}
+}

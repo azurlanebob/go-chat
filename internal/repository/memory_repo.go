@@ -893,6 +893,20 @@ func (r *MemoryMessageRepository) SaveMessage(_ context.Context, msg domain.Mess
 	} else {
 		msg.SourceLocale = domain.NormalizeLocale(msg.SourceLocale)
 	}
+	if msg.BeatType != "" {
+		if msg.SceneSnapshot == nil {
+			msg.SceneSnapshot = &domain.SceneSnapshot{BeatType: msg.BeatType}
+		} else if msg.SceneSnapshot.BeatType == "" {
+			cp := *msg.SceneSnapshot
+			cp.BeatType = msg.BeatType
+			msg.SceneSnapshot = &cp
+		}
+	} else if msg.SceneSnapshot != nil && msg.SceneSnapshot.BeatType != "" {
+		msg.BeatType = msg.SceneSnapshot.BeatType
+	}
+	if msg.EntryType == "" {
+		msg.EntryType = domain.ResolveEntryType(msg, false)
+	}
 	r.messages[msg.RoomID] = append(r.messages[msg.RoomID], msg)
 	return nil
 }
