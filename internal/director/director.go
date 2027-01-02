@@ -19,10 +19,34 @@ import (
 
 var directorTracer = otel.Tracer("azurlanebob/go-chat/director")
 
+type userSubCtxKeyType struct{}
+
+var userSubCtxKey = userSubCtxKeyType{}
+
+// WithUserSub attaches the authenticated viewer's user_sub to context for creator ownership tracking.
+func WithUserSub(ctx context.Context, userSub string) context.Context {
+	clean := strings.TrimSpace(userSub)
+	if clean == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, userSubCtxKey, clean)
+}
+
+func userSubFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(userSubCtxKey).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 type pendingTimeTurn struct {
 	RoomID       string
 	SenderID     string
 	SenderName   string
+	UserSub      string
 	Speaker      *domain.PlayerCharacterContext
 	UserMsg      domain.Message
 	OriginalText string
@@ -96,8 +120,10 @@ type SceneDirector struct {
 	worldPacks         map[string]cachedWorldPackEntry
 	worldFlight        map[string]chan struct{}
 	roomLocales        map[string]map[string]string
-	pending            map[string]pendingTimeTurn
-	lastAutoTransition map[string]time.Time
+	pending              map[string]pendingTimeTurn
+	pendingCreations     map[string]pendingCreationTurn
+	dismissedPromptTerms map[string]time.Time
+	lastAutoTransition   map[string]time.Time
 	activeTurns        map[string]bool
 	inFlightBackfill   map[string]bool
 	inFlightAvatar     map[string]bool
@@ -225,8 +251,10 @@ func NewSceneDirector(
 		worldPacks:         make(map[string]cachedWorldPackEntry),
 		worldFlight:        make(map[string]chan struct{}),
 		roomLocales:        make(map[string]map[string]string),
-		pending:            make(map[string]pendingTimeTurn),
-		lastAutoTransition: make(map[string]time.Time),
+		pending:              make(map[string]pendingTimeTurn),
+		pendingCreations:     make(map[string]pendingCreationTurn),
+		dismissedPromptTerms: make(map[string]time.Time),
+		lastAutoTransition:   make(map[string]time.Time),
 		activeTurns:        make(map[string]bool),
 		inFlightBackfill:   make(map[string]bool),
 		inFlightAvatar:     make(map[string]bool),
@@ -586,10 +614,11 @@ func (d *SceneDirector) updateRoomSessionsLocked(roomID string, fn func(*domain.
 	prefix := roomID + "::"
 	for k, rc := range d.rooms {
 		if k == roomID || strings.HasPrefix(k, prefix) {
-			fn(&rc)
-			d.rooms[k] = rc
+			cloned := rc.Clone()
+			fn(&cloned)
+			d.rooms[k] = cloned
 			if d.roomStateCache != nil {
-				_ = d.roomStateCache.PutRoomState(context.Background(), k, rc.Clone(), 6*time.Hour)
+				_ = d.roomStateCache.PutRoomState(context.Background(), k, cloned.Clone(), 6*time.Hour)
 			}
 		}
 	}
@@ -612,17 +641,19 @@ func (d *SceneDirector) GetOrDefaultRoomForWorldAndCharacter(roomID, worldID, ch
 
 	d.mu.RLock()
 	rc, ok := d.rooms[stateKey]
+	if ok {
+		cloned := rc.Clone()
+		d.mu.RUnlock()
+		return cloned
+	}
 	var baseMem *domain.RoomContext
-	if !ok && charID != "" {
+	if charID != "" {
 		if base, baseOk := d.rooms[roomID]; baseOk {
 			copied := base.Clone()
 			baseMem = &copied
 		}
 	}
 	d.mu.RUnlock()
-	if ok {
-		return rc.Clone()
-	}
 
 	if d.roomStateCache != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -1540,6 +1571,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			RoomID:       roomID,
 			SenderID:     senderID,
 			SenderName:   senderName,
+			UserSub:      userSubFromContext(ctx),
 			Speaker:      speaker,
 			UserMsg:      userMsg,
 			OriginalText: content,
@@ -1590,65 +1622,44 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 			(stagedScene.Location != "" && !isOutOfWorldTextWithWorld(stagedScene.Location, wp) && !LocationsMatch(prevLoc, stagedScene.Location))
 
 		if stagedLocationChanged {
-			if characterID != "" {
-				d.LeaveCircle(ctx, roomID, characterID)
-			}
-			if stagedScene.Location != "" {
-				rc.Scene.Location = stagedScene.Location
-			}
-			rc.Scene.LocationID = ""
-			rc.Scene.LocationSubtitle = ""
-			rc.Scene.LocationSubtitleTranslations = nil
-			rc.Scene.LocationTranslations = nil
-			rc.Scene.LocationVisualURL = ""
-			rc.Scene.LocationStatus = ""
-			rc.Scene.LocationStatusLabel = ""
-			rc.Scene.LocationSummary = ""
-			rc.Scene.MapIcon = ""
-			if stagedScene.TravelMode != "" {
-				rc.Scene.TravelMode = stagedScene.TravelMode
-			}
-			if strings.TrimSpace(stagedScene.LocationDescription) != "" && d.timelineRepo != nil {
-				if entryLoc, _, err := d.CreateMultiZoneFromDescription(ctx, wp.ID, stagedScene.Location, stagedScene.LocationDescription, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); err == nil && entryLoc != nil {
-					rc.Scene.Location = entryLoc.Name
-					rc.Scene.LocationID = entryLoc.ID
-					rc.Scene.LocationSubtitle = entryLoc.Subtitle
-					rc.Scene.LocationSubtitleTranslations = entryLoc.SubtitleTranslations
-					rc.Scene.LocationTranslations = entryLoc.Translations
-					rc.Scene.MapIcon = entryLoc.MapIcon
-					rc.Scene.PosX = entryLoc.CenterX
-					rc.Scene.PosY = entryLoc.CenterY
-					rc.Scene.PosZ = entryLoc.CenterZ
+			existingStagedLoc := d.resolveExistingLocationOnly(ctx, wp.ID, stagedScene.LocationID, stagedScene.Location, rc.Scene.StarTimestamp)
+			if existingStagedLoc != nil {
+				if characterID != "" {
+					d.LeaveCircle(ctx, roomID, characterID)
 				}
-			} else if d.timelineRepo != nil {
-				if destLoc, lErr := d.resolveDestinationLocationWithID(ctx, wp.ID, stagedScene.LocationID, stagedScene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
-					rc.Scene.Location = destLoc.Name
-					rc.Scene.LocationID = destLoc.ID
-					rc.Scene.PosX = destLoc.CenterX
-					rc.Scene.PosY = destLoc.CenterY
-					rc.Scene.PosZ = destLoc.CenterZ
-					rc.Scene.LocationSubtitle = destLoc.Subtitle
-					rc.Scene.LocationSubtitleTranslations = destLoc.SubtitleTranslations
-					rc.Scene.LocationTranslations = destLoc.Translations
-					rc.Scene.MapIcon = destLoc.MapIcon
+				rc.Scene.Location = existingStagedLoc.Name
+				rc.Scene.LocationID = existingStagedLoc.ID
+				rc.Scene.PosX = existingStagedLoc.CenterX
+				rc.Scene.PosY = existingStagedLoc.CenterY
+				rc.Scene.PosZ = existingStagedLoc.CenterZ
+				rc.Scene.LocationSubtitle = existingStagedLoc.Subtitle
+				rc.Scene.LocationSubtitleTranslations = existingStagedLoc.SubtitleTranslations
+				rc.Scene.LocationTranslations = existingStagedLoc.Translations
+				rc.Scene.MapIcon = existingStagedLoc.MapIcon
+				rc.Scene.LocationVisualURL = ""
+				rc.Scene.LocationStatus = ""
+				rc.Scene.LocationStatusLabel = ""
+				rc.Scene.LocationSummary = existingStagedLoc.Description
+				if stagedScene.TravelMode != "" {
+					rc.Scene.TravelMode = stagedScene.TravelMode
 				}
-			}
-			stagedStarOverride := stagedScene.StarTime != nil && stagedScene.StarTime.Normalize().ToTimestamp() != activeStarTime.ToTimestamp()
-			if !stagedStarOverride && (stagedScene.TimeOfDay == "" || stagedScene.TimeOfDay == rc.Scene.TimeOfDay) {
-				travelMins, _, _ := d.applyDestinationTravelTime(ctx, stagedOriginRC, &rc, characterID, stagedScene.TravelMode, false, &activeStarTime, wp)
-				if travelMins > 0 {
-					domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
-					timeUpdated = true
+				stagedStarOverride := stagedScene.StarTime != nil && stagedScene.StarTime.Normalize().ToTimestamp() != activeStarTime.ToTimestamp()
+				if !stagedStarOverride && (stagedScene.TimeOfDay == "" || stagedScene.TimeOfDay == rc.Scene.TimeOfDay) {
+					travelMins, _, _ := d.applyDestinationTravelTime(ctx, stagedOriginRC, &rc, characterID, stagedScene.TravelMode, false, &activeStarTime, wp)
+					if travelMins > 0 {
+						domain.SyncSceneCalendar(&rc.Scene, activeStarTime, cal)
+						timeUpdated = true
+					}
 				}
+				if characterID != "" && d.knowledgeRepo != nil {
+					_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, characterID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.LastHeading, rc.Scene.TravelMode)
+				}
+				rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
+				applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
+				stagedChanged = true
+				includeNarrator = true
+				reasons = append(reasons, "前往"+rc.Scene.Location)
 			}
-			if characterID != "" && d.knowledgeRepo != nil {
-				_ = d.knowledgeRepo.UpdateCharacterPosition(ctx, characterID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.LastHeading, rc.Scene.TravelMode)
-			}
-			rc.LocationHistory = appendLocationHistory(rc.LocationHistory, rc.Scene.Location)
-			applyLocationMobilityToNPCs(&rc, prevLoc, rc.Scene.Location, nil)
-			stagedChanged = true
-			includeNarrator = true
-			reasons = append(reasons, "前往"+rc.Scene.Location)
 		}
 		if stagedScene.Atmosphere != "" && !isOutOfWorldTextWithWorld(stagedScene.Atmosphere, wp) {
 			rc.Scene.Atmosphere = stagedScene.Atmosphere
@@ -1750,7 +1761,7 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		}
 	}
 
-	spatialTravel := d.ProcessNarrativeSpatialTravel(ctx, &rc, speaker, effectiveStoryContent, intent, wp)
+	spatialTravel := d.processNarrativeSpatialTravel(ctx, &rc, speaker, effectiveStoryContent, intent, wp, false)
 	if spatialTravel.Moved || spatialTravel.TimeUpdated {
 		includeNarrator = true
 		if spatialTravel.TimeUpdated {
@@ -1838,19 +1849,117 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 	if promotedNearby || companionPreUpgraded || len(preDepartureNotes) > 0 {
 		npcChanged = true
 	}
+	var (
+		transDelta      *SceneTransitionDelta
+		worldNPCs       []domain.NPC
+		inCooldown      bool
+	)
 	if fastPlan == nil {
 		forceTrans := decision != nil && (decision.NeedsDetailExtract || decision.IsSceneTransition || decision.HasNewNPCMention)
 		if !spatialTravel.Moved && (hasTransitionClue || forceTrans || isWaitingForReplyMessage(transInput)) {
-			var evalSceneChanged, evalNPCChanged bool
-			evalSceneChanged, evalNPCChanged, transReason, newlySpawned, respondingNames = d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, &rc, transInput, canonicalContent, cal, !timeUpdated, forceTrans, wp)
-			sceneChanged = sceneChanged || evalSceneChanged
-			npcChanged = npcChanged || evalNPCChanged
-			if sceneChanged && d.timelineRepo != nil && rc.Scene.Location != "" && rc.Scene.LocationID == "" {
-				if destLoc, lErr := d.resolveDestinationLocationWithMacroCheck(ctx, wp.ID, rc.Scene.Location, rc.Scene.RegionID, rc.Scene.PosX, rc.Scene.PosY, rc.Scene.PosZ, rc.Scene.StarTimestamp, wp); lErr == nil && destLoc != nil {
-					d.applySpatialLocationToScene(ctx, &rc, speaker, destLoc, destLoc.CenterX, destLoc.CenterY, destLoc.CenterZ, rc.Scene.LastHeading, rc.Scene.TravelMode, wp)
-				}
-				d.hydrateSceneTimelineForViewer(ctx, &rc, rc.Scene.StarTimestamp, d.primaryRoomLocale(roomID), wp)
+			transDelta, worldNPCs, inCooldown = d.evaluateSceneTransitionDeltaOnlyWithForce(ctx, &rc, transInput, canonicalContent, forceTrans, wp)
+		}
+	}
+	if worldNPCs == nil {
+		worldNPCs = d.listWorldNPCsForScene(ctx, wp.ID)
+	}
+	tIntent := ParseTravelDistanceIntent(effectiveStoryContent, wp)
+	npcDrafts, sceneDraft := d.detectPendingCreationDrafts(ctx, rc, speaker, effectiveStoryContent, stagedScene, parsedComposite, &tIntent, intent, transDelta, worldNPCs, wp, srcLocale)
+	if len(npcDrafts) > 0 || sceneDraft != nil {
+		hasUnresolvedCoop := false
+		for _, nd := range npcDrafts {
+			if nd.CoopSegmentSpeaker != "" {
+				hasUnresolvedCoop = true
+				break
 			}
+		}
+		userMsgsSaved := false
+		if !hasUnresolvedCoop {
+			if err := d.saveCompositeUserSegmentsAndBroadcast(ctx, &rc, speaker, senderID, senderName, srcLocale, canonicalContent, parsedComposite, timeUpdated, cal, wp); err != nil {
+				return nil, err
+			}
+			userMsgsSaved = true
+		}
+		var steps []string
+		if len(npcDrafts) > 0 {
+			steps = append(steps, "npc")
+		}
+		if sceneDraft != nil {
+			steps = append(steps, "scene")
+		}
+		pendingID := "cre-" + strings.ToLower(domain.NewULID())
+		conf := domain.CreationPromptConfirmation{
+			PendingID:    pendingID,
+			CharacterID:  characterID,
+			OriginalText: content,
+			TotalSteps:   len(steps),
+			Steps:        steps,
+			NPCDrafts:    npcDrafts,
+			SceneDraft:   sceneDraft,
+			Reason:       "劇情中出現新人物或新地點，請確認是否建立",
+		}
+		d.mu.Lock()
+		if d.pendingCreations == nil {
+			d.pendingCreations = make(map[string]pendingCreationTurn)
+		}
+		d.pendingCreations[pendingID] = pendingCreationTurn{
+			PendingID:             pendingID,
+			RoomID:                roomID,
+			CharacterID:           characterID,
+			SenderID:              senderID,
+			SenderName:            senderName,
+			UserSub:               userSubFromContext(ctx),
+			Speaker:               speaker,
+			OriginalContent:       content,
+			EffectiveStoryContent: effectiveStoryContent,
+			CanonicalContent:      canonicalContent,
+			SourceLocale:          srcLocale,
+			StagedScene:           stagedScene,
+			ParsedComposite:       parsedComposite,
+			TimeUpdated:           timeUpdated,
+			TriggerReason:         triggerReason,
+			IncludeNarrator:       includeNarrator,
+			PrevNPCsSnapshot:      prevNPCsSnapshot,
+			DetectedDelta:         transDelta,
+			SpatialTravelIntent:   &tIntent,
+			Confirmation:          conf,
+			UserMsgsSaved:         userMsgsSaved,
+		}
+		d.mu.Unlock()
+		sceneCopy := rc.Scene
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:                 "creation.prompt_required",
+			RoomID:               roomID,
+			CharacterID:          characterID,
+			Scene:                &sceneCopy,
+			CreationConfirmation: &conf,
+			CreatedAt:            time.Now().UTC().Format(time.RFC3339),
+		})
+		return nil, nil
+	}
+
+	if transDelta != nil {
+		cleanDelta := *transDelta
+		cleanDelta.SpawnedNPCs = nil
+		if cleanDelta.Location != "" && d.resolveExistingLocationOnly(ctx, wp.ID, "", cleanDelta.Location, rc.Scene.StarTimestamp) == nil {
+			cleanDelta.Location = ""
+			if cleanDelta.Weather == "" && cleanDelta.TimeOfDay == "" && cleanDelta.Atmosphere == "" {
+				cleanDelta.IsTransition = false
+			}
+		}
+		evalSceneChanged, _, evalNPCChanged := ApplySceneTransitionToRoomWithWorldAndRoster(&rc, &cleanDelta, transInput, rc.Scene.StarTimestamp, cal, !timeUpdated, worldNPCs, wp)
+		sceneChanged = sceneChanged || evalSceneChanged
+		npcChanged = npcChanged || evalNPCChanged
+		if evalSceneChanged && !inCooldown {
+			d.mu.Lock()
+			d.lastAutoTransition[rc.RoomID] = time.Now()
+			d.mu.Unlock()
+			transReason = fallbackStr(cleanDelta.Reason, "場景環境隨劇情變化")
+		}
+		respondingNames = cleanDelta.RespondingNPCNames
+	} else if inCooldown {
+		if markEngagedNPCsWithWorld(&rc, transInput, nil, wp) {
+			npcChanged = true
 		}
 	}
 	if spatialTravel.Moved {
@@ -2057,46 +2166,16 @@ func (d *SceneDirector) HandleUserMessageWithComposite(
 		})
 	}
 
-	// Spawn any newly introduced co-op NPC speakers before persisting composite messages
-	var coopSpawned []domain.NPC
+	// Match any co-op NPC speakers against existing room NPCs (never auto-spawn)
 	for i := range parsedComposite.StorySegments {
 		seg := &parsedComposite.StorySegments[i]
-		if seg.Kind != SegmentKindNPC {
-			continue
-		}
-		if seg.SpeakerID != "" {
+		if seg.Kind != SegmentKindNPC || seg.SpeakerID != "" {
 			continue
 		}
 		if spID, spName := resolveCoopNPCSpeaker("", seg.SpeakerName, rc.ActiveNPCs()); spID != "" {
 			seg.SpeakerID = spID
 			seg.SpeakerName = spName
-			continue
 		}
-		if seg.SpeakerName != "" && !isOutOfWorldTextWithWorld(seg.SpeakerName, wp) && !isNarrativeClauseNotNPCName(seg.SpeakerName) {
-			newNPC := buildCoopNPCFromSegment(seg.SpeakerName, rc, wp)
-			rc.NPCs = append(rc.NPCs, newNPC)
-			coopSpawned = append(coopSpawned, newNPC)
-			seg.SpeakerID = newNPC.ID
-			seg.SpeakerName = newNPC.Name
-		}
-	}
-	if len(coopSpawned) > 0 {
-		d.seedInitialRelationshipsForSpawnedNPCs(ctx, wp, rc.RoomID, coopSpawned, speaker, rc.Scene.StarTime, rc.Scene.StarTimestamp)
-		d.persistNPCTimelineTransitions(ctx, &rc, prevNPCsSnapshot, coopSpawned, speaker, wp, "")
-		d.persistRoomContext(ctx, rc.Clone(), coopSpawned)
-		if speaker != nil && speaker.ID != "" {
-			d.scheduleAnomalyBackstoryGeneration(ctx, rc, coopSpawned, wp)
-		}
-		updatedScene := rc.Scene
-		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
-			Type:            "scene.updated",
-			RoomID:          roomID,
-			CharacterID:     characterID,
-			Scene:           &updatedScene,
-			NPCs:            d.ProjectSidebarNPCs(ctx, rc, updatedScene.StarTimestamp),
-			LocationHistory: append([]string(nil), rc.LocationHistory...),
-			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
-		})
 	}
 
 	// If no async LLM completer is attached, fall back to deterministic regex self-disclosure extraction
@@ -2396,7 +2475,89 @@ func (d *SceneDirector) ConfirmTimeAdvance(
 	if chosenID != "keep_current" && charID != "" {
 		d.LeaveCircle(ctx, roomID, charID)
 	}
-	sceneChanged, _, transReason, newlySpawned, respondingNames := d.evaluateNarrativeSceneTransitionWithWorld(ctx, &rc, pending.OriginalText, pending.UserMsg.EffectiveText(), cal, false, wp)
+	transDelta, worldNPCs, _ := d.evaluateSceneTransitionDeltaOnlyWithForce(ctx, &rc, pending.OriginalText, pending.UserMsg.EffectiveText(), false, wp)
+	if worldNPCs == nil {
+		worldNPCs = d.listWorldNPCsForScene(ctx, wp.ID)
+	}
+	tIntent := ParseTravelDistanceIntent(pending.OriginalText, wp)
+	npcDrafts, sceneDraft := d.detectPendingCreationDrafts(ctx, rc, pending.Speaker, pending.OriginalText, nil, CompositeTurnInput{}, &tIntent, TimeIntent{}, transDelta, worldNPCs, wp, pending.UserMsg.SourceLocale)
+	if len(npcDrafts) > 0 || sceneDraft != nil {
+		var steps []string
+		if len(npcDrafts) > 0 {
+			steps = append(steps, "npc")
+		}
+		if sceneDraft != nil {
+			steps = append(steps, "scene")
+		}
+		pendingID := "cre-" + strings.ToLower(domain.NewULID())
+		conf := domain.CreationPromptConfirmation{
+			PendingID:    pendingID,
+			CharacterID:  charID,
+			OriginalText: pending.OriginalText,
+			TotalSteps:   len(steps),
+			Steps:        steps,
+			NPCDrafts:    npcDrafts,
+			SceneDraft:   sceneDraft,
+			Reason:       "劇情中出現新人物或新地點，請確認是否建立",
+		}
+		d.mu.Lock()
+		if d.pendingCreations == nil {
+			d.pendingCreations = make(map[string]pendingCreationTurn)
+		}
+		d.pendingCreations[pendingID] = pendingCreationTurn{
+			PendingID:             pendingID,
+			RoomID:                roomID,
+			CharacterID:           charID,
+			SenderID:              pending.SenderID,
+			SenderName:            pending.SenderName,
+			UserSub:               fallbackStr(pending.UserSub, userSubFromContext(ctx)),
+			Speaker:               pending.Speaker,
+			OriginalContent:       pending.OriginalText,
+			EffectiveStoryContent: pending.OriginalText,
+			CanonicalContent:      pending.UserMsg.EffectiveText(),
+			SourceLocale:          pending.UserMsg.SourceLocale,
+			TimeUpdated:           chosenID != "keep_current",
+			TriggerReason:         reason,
+			IncludeNarrator:       includeNarrator,
+			PrevNPCsSnapshot:      append([]domain.NPC(nil), rc.NPCs...),
+			DetectedDelta:         transDelta,
+			SpatialTravelIntent:   &tIntent,
+			Confirmation:          conf,
+			UserMsgsSaved:         true,
+		}
+		d.mu.Unlock()
+		sceneCopy := rc.Scene
+		_ = d.broker.Publish(ctx, roomID, domain.WSEvent{
+			Type:                 "creation.prompt_required",
+			RoomID:               roomID,
+			CharacterID:          charID,
+			Scene:                &sceneCopy,
+			CreationConfirmation: &conf,
+			CreatedAt:            time.Now().UTC().Format(time.RFC3339),
+		})
+		return nil, nil
+	}
+	var (
+		sceneChanged    bool
+		transReason     string
+		newlySpawned    []domain.NPC
+		respondingNames []string
+	)
+	if transDelta != nil {
+		cleanDelta := *transDelta
+		cleanDelta.SpawnedNPCs = nil
+		if cleanDelta.Location != "" && d.resolveExistingLocationOnly(ctx, wp.ID, "", cleanDelta.Location, rc.Scene.StarTimestamp) == nil {
+			cleanDelta.Location = ""
+			if cleanDelta.Weather == "" && cleanDelta.TimeOfDay == "" && cleanDelta.Atmosphere == "" {
+				cleanDelta.IsTransition = false
+			}
+		}
+		sceneChanged, _, _ = ApplySceneTransitionToRoomWithWorldAndRoster(&rc, &cleanDelta, pending.OriginalText, rc.Scene.StarTimestamp, cal, false, worldNPCs, wp)
+		if sceneChanged {
+			transReason = fallbackStr(cleanDelta.Reason, "場景環境隨劇情變化")
+		}
+		respondingNames = cleanDelta.RespondingNPCNames
+	}
 	if chosenID != "keep_current" {
 		rc.MessageCountSinceTick = 0
 	} else {
@@ -4775,18 +4936,16 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorld(
 	return d.evaluateNarrativeSceneTransitionWithWorldAndForce(ctx, rc, content, canonicalContent, cal, advanceClock, false, wp)
 }
 
-func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
+func (d *SceneDirector) evaluateSceneTransitionDeltaOnlyWithForce(
 	ctx context.Context,
 	rc *domain.RoomContext,
 	content string,
 	canonicalContent string,
-	cal domain.CalendarConfig,
-	advanceClock bool,
 	forceEvaluate bool,
 	wp *domain.WorldPack,
-) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
+) (delta *SceneTransitionDelta, worldNPCs []domain.NPC, inCooldown bool) {
 	if rc == nil {
-		return false, false, "", nil, nil
+		return nil, nil, false
 	}
 	pack := resolveWorldPackPtr(wp)
 	if wp == nil && rc.WorldID != "" {
@@ -4830,7 +4989,6 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 		if len(h.SpawnedNPCs) == 0 && len(h.EngagedNPCNames) == 0 {
 			return nil
 		}
-		// Keep scene location/weather unchanged on LLM timeout/error; only preserve NPC spawning/engagement.
 		h.IsTransition = false
 		h.Location = ""
 		h.Weather = ""
@@ -4840,102 +4998,97 @@ func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
 		return h
 	}
 
-	worldNPCs := d.listWorldNPCsForScene(ctx, pack.ID)
+	worldNPCs = d.listWorldNPCsForScene(ctx, pack.ID)
 
 	if !forceEvaluate && !ShouldEvaluateSceneTransitionWithWorld(content, hasPassive, &pack) {
 		if isWaitingForReplyMessage(content) {
-			if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-				sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
-				return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
+			if fb := heuristicNPCFallback(); fb != nil {
+				return fb, worldNPCs, false
 			}
 		}
-		return false, false, "", nil, nil
+		return nil, worldNPCs, false
 	}
 
-	// Room-level debounce cooldown protects free LLM quotas from rapid back-to-back transitions
 	d.mu.RLock()
 	lastAt := d.lastAutoTransition[rc.RoomID]
 	cooldown := d.transitionCooldown
 	timeout := d.transitionTimeout
 	d.mu.RUnlock()
 
-	inCooldown := cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown
-	if inCooldown {
-		if fb := heuristicNPCFallback(); fb != nil && len(fb.SpawnedNPCs) > 0 {
-			sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, fb, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
-			return sceneChanged, npcChanged, "", newlySpawned, fb.EngagedNPCNames
+	if cooldown > 0 && !lastAt.IsZero() && time.Since(lastAt) < cooldown {
+		return heuristicNPCFallback(), worldNPCs, true
+	}
+
+	if d.completer == nil {
+		return DetectSceneTransitionHeuristicWithWorld(content, *rc, &pack), worldNPCs, false
+	}
+	var recentDesc []domain.Message
+	var err error
+	if d.knowledgeRepo != nil && rc.Scene.StarTimestamp > 0 {
+		recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, rc.Scene.StarTimestamp, 6)
+	} else {
+		recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 6)
+	}
+	var history []domain.Message
+	if err == nil {
+		history = reverseMessages(recentDesc)
+	}
+
+	sysPrompt, userPrompt := BuildSceneTransitionPromptsWithWorldAndRoster(*rc, history, content, worldNPCs, &pack)
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	if timeout >= 2*time.Second {
+		timeout = d.effectiveLLMTimeout(timeout)
+	}
+	tCtx, cancel := context.WithTimeout(ctx, timeout)
+	rawJSON, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
+	cancel()
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("director.scene_transition_llm_fallback", "room_id", rc.RoomID, "error", err.Error())
 		}
+		return heuristicNPCFallback(), worldNPCs, false
+	}
+	parsed, err := ParseSceneTransitionDelta(rawJSON)
+	if err != nil {
+		if d.logger != nil {
+			d.logger.Warn("director.scene_transition_parse_failed", "room_id", rc.RoomID, "error", err.Error())
+		}
+		return heuristicNPCFallback(), worldNPCs, false
+	}
+	return parsed, worldNPCs, false
+}
+
+func (d *SceneDirector) evaluateNarrativeSceneTransitionWithWorldAndForce(
+	ctx context.Context,
+	rc *domain.RoomContext,
+	content string,
+	canonicalContent string,
+	cal domain.CalendarConfig,
+	advanceClock bool,
+	forceEvaluate bool,
+	wp *domain.WorldPack,
+) (sceneChanged bool, npcChanged bool, reason string, newlySpawned []domain.NPC, respondingNames []string) {
+	if rc == nil {
+		return false, false, "", nil, nil
+	}
+	pack := resolveWorldPackPtr(wp)
+	if wp == nil && rc.WorldID != "" {
+		pack = resolveWorldPackPtr(d.resolveWorldPack(ctx, rc.WorldID))
+	}
+	delta, worldNPCs, inCooldown := d.evaluateSceneTransitionDeltaOnlyWithForce(ctx, rc, content, canonicalContent, forceEvaluate, &pack)
+	if delta == nil {
 		if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
 			return false, true, "", nil, nil
 		}
 		return false, false, "", nil, nil
 	}
-
-	var delta *SceneTransitionDelta
-	if d.completer == nil {
-		delta = DetectSceneTransitionHeuristicWithWorld(content, *rc, &pack)
-	} else {
-		var recentDesc []domain.Message
-		var err error
-		if d.knowledgeRepo != nil && rc.Scene.StarTimestamp > 0 {
-			recentDesc, err = d.knowledgeRepo.FetchMessagesByCausality(ctx, rc.RoomID, rc.Scene.StarTimestamp, 6)
-		} else {
-			recentDesc, err = d.repo.FetchCursorPage(ctx, rc.RoomID, "", 6)
-		}
-		var history []domain.Message
-		if err == nil {
-			history = reverseMessages(recentDesc)
-		}
-
-		sysPrompt, userPrompt := BuildSceneTransitionPromptsWithWorldAndRoster(*rc, history, content, worldNPCs, &pack)
-		if timeout <= 0 {
-			timeout = 2 * time.Second
-		}
-		if timeout >= 2*time.Second {
-			timeout = d.effectiveLLMTimeout(timeout)
-		}
-		tCtx, cancel := context.WithTimeout(ctx, timeout)
-		rawJSON, err := d.completer.Complete(WithOllamaFormat(tCtx, "json"), sysPrompt, userPrompt)
-		cancel()
-		if err != nil {
-			if d.logger != nil {
-				d.logger.Warn("director.scene_transition_llm_fallback", "room_id", rc.RoomID, "error", err.Error())
-			}
-			if fb := heuristicNPCFallback(); fb != nil {
-				delta = fb
-			} else {
-				if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
-					return false, true, "", nil, nil
-				}
-				return false, false, "", nil, nil
-			}
-		} else {
-			parsed, err := ParseSceneTransitionDelta(rawJSON)
-			if err != nil {
-				if d.logger != nil {
-					d.logger.Warn("director.scene_transition_parse_failed", "room_id", rc.RoomID, "error", err.Error())
-				}
-				if fb := heuristicNPCFallback(); fb != nil {
-					delta = fb
-				} else {
-					if markEngagedNPCsWithWorld(rc, content, nil, &pack) {
-						return false, true, "", nil, nil
-					}
-					return false, false, "", nil, nil
-				}
-			} else {
-				// Trust LLM when it has inspected the active & recently-departed NPC roster and returned spawned_npcs: [].
-				// Do NOT override with heuristic regex guessing.
-				delta = parsed
-			}
-		}
-	}
-
 	sceneChanged, newlySpawned, npcChanged = ApplySceneTransitionToRoomWithWorldAndRoster(rc, delta, content, rc.Scene.StarTimestamp, cal, advanceClock, worldNPCs, &pack)
 	if len(newlySpawned) > 0 {
 		d.enrichSpawnedNPCNames(ctx, rc, newlySpawned, &pack)
 	}
-	if sceneChanged {
+	if sceneChanged && !inCooldown {
 		d.mu.Lock()
 		d.lastAutoTransition[rc.RoomID] = time.Now()
 		d.mu.Unlock()
@@ -6233,6 +6386,11 @@ func (d *SceneDirector) evaluateAndPersistNPCIdentityChange(
 	newName := strings.TrimSpace(idDelta.NewName)
 	if strings.EqualFold(newName, target.Name) {
 		return
+	}
+	if cmRepo, okCM := d.repo.(repository.CreationManagementRepository); okCM && newName != "" {
+		if conflict, _, err := cmRepo.CheckNPCTruenameConflict(ctx, fallbackStr(rc.WorldID, domain.DefaultWorldID), newName, target.ID); err == nil && conflict {
+			return
+		}
 	}
 
 	canonicalName := strings.TrimSpace(idDelta.CanonicalName)

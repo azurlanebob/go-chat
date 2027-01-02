@@ -20,7 +20,40 @@ const (
 	LocationKindSector         = "sector"
 	LocationKindRoad           = "road"
 	LocationKindNatural        = "natural"
+
+	MacroTerrainForest    = "forest"
+	MacroTerrainMountain  = "mountain"
+	MacroTerrainSea       = "sea"
+	MacroTerrainSwamp     = "swamp"
+	MacroTerrainWasteland = "wasteland"
+
+	DefaultMacroFootprintMeters int64 = 6000
 )
+
+// MacroRegionFootprint defines a large natural terrain watermark region (e.g. 6km x 6km forest/mountain/sea)
+// rendered on the parchment atlas while leaving its interior blank for gradual player exploration.
+type MacroRegionFootprint struct {
+	ID                   string            `json:"id"`
+	WorldID              string            `json:"world_id"`
+	Name                 string            `json:"name"`
+	Translations         map[string]string `json:"translations,omitempty"`
+	DefaultCalendarID    string            `json:"default_calendar_id,omitempty"`
+	MacroTerrain         string            `json:"macro_terrain,omitempty"`
+	MinX                 int64             `json:"min_x,omitempty"`
+	MaxX                 int64             `json:"max_x,omitempty"`
+	MinY                 int64             `json:"min_y,omitempty"`
+	MaxY                 int64             `json:"max_y,omitempty"`
+	CreatedByUserSub     string            `json:"-"`
+	CreatedStarTimestamp int64             `json:"created_star_timestamp,omitempty"`
+}
+
+// Contains2D reports whether (x, y) lies within this macro region footprint.
+func (m MacroRegionFootprint) Contains2D(x, y int64) bool {
+	if m.MaxX <= m.MinX || m.MaxY <= m.MinY {
+		return false
+	}
+	return x >= m.MinX && x <= m.MaxX && y >= m.MinY && y <= m.MaxY
+}
 
 const (
 	TravelModeWalk      = "walk"

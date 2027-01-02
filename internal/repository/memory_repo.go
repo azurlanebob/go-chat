@@ -37,6 +37,7 @@ type MemoryMessageRepository struct {
 	itemTemplates   map[string]domain.ItemTemplate
 	inventories     map[string]domain.InventoryItem
 	locations         map[string]domain.Location
+	macroRegions      map[string]domain.MacroRegionFootprint
 	entityStates      []domain.WorldEntityState
 	locationVisuals   map[string][]domain.LocationVisual
 	llmLogs           []domain.LLMLogEntry
@@ -67,6 +68,7 @@ func NewMemoryMessageRepository() *MemoryMessageRepository {
 		itemTemplates:   make(map[string]domain.ItemTemplate),
 		inventories:     make(map[string]domain.InventoryItem),
 		locations:         make(map[string]domain.Location),
+		macroRegions:      make(map[string]domain.MacroRegionFootprint),
 		locationVisuals:   make(map[string][]domain.LocationVisual),
 		chapters:          make(map[string]domain.Chapter),
 		storyParticipants: make(map[string]domain.StoryParticipant),

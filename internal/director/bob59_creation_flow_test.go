@@ -1,0 +1,375 @@
+package director_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/azurlanebob/go-chat/internal/director"
+	"github.com/azurlanebob/go-chat/internal/domain"
+	"github.com/azurlanebob/go-chat/internal/repository"
+)
+
+func confirmCreationPromptsFromStream(
+	t *testing.T,
+	d *director.SceneDirector,
+	events <-chan domain.WSEvent,
+	roomID string,
+) ([]domain.Message, bool) {
+	t.Helper()
+	var conf *domain.CreationPromptConfirmation
+	deadline := time.After(500 * time.Millisecond)
+drain:
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == "creation.prompt_required" && ev.CreationConfirmation != nil {
+				cp := *ev.CreationConfirmation
+				conf = &cp
+				break drain
+			}
+		case <-deadline:
+			break drain
+		}
+	}
+	if conf == nil {
+		return nil, false
+	}
+
+	res := domain.CreationPromptResolution{
+		PendingID:   conf.PendingID,
+		CharacterID: conf.CharacterID,
+	}
+	if conf.SceneDraft != nil {
+		res.SceneAction = &domain.SceneCreationAction{
+			DraftID:         conf.SceneDraft.DraftID,
+			Action:          "create_default",
+			MoveImmediately: domain.BoolPtr(true),
+		}
+	}
+	for _, nd := range conf.NPCDrafts {
+		res.NPCActions = append(res.NPCActions, domain.NPCCreationAction{
+			DraftID:                   nd.DraftID,
+			Action:                    "create",
+			EntityKind:                nd.EntityKind,
+			Race:                      nd.Race,
+			Gender:                    nd.Gender,
+			BodyType:                  nd.BodyType,
+			SizeTier:                  nd.SizeTier,
+			Name:                      nd.Name,
+			KnownByPlayer:             domain.BoolPtr(nd.KnownByPlayer),
+			Mobility:                  nd.Mobility,
+			InitialAcquaintanceStatus: nd.InitialAcquaintanceStatus,
+			Description:               nd.Description,
+			JoinFocus:                 domain.BoolPtr(nd.JoinFocus),
+		})
+	}
+	msgs, err := d.ResolveCreationPrompt(context.Background(), roomID, res)
+	if err != nil {
+		t.Fatalf("ResolveCreationPrompt failed: %v", err)
+	}
+	return msgs, true
+}
+
+func TestBOB59_ChatNeverAutoSpawnsAndPromptsStepOrderNPCThenScene(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+	d.SetTransitionCooldown(0)
+
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 10, Minute: 0}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-b59-1",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "羅蘭",
+		StartingLocation:     "港邊酒館",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: startTime.ToTimestamp(),
+	})
+
+	d.SetCompleter(&scriptCompleter{
+		resp: `{
+			"is_transition": true,
+			"reason": "走入星光廣場看見銀髮精靈",
+			"location": "星光廣場",
+			"engaged_npc_names": ["銀髮精靈女俠"],
+			"responding_npc_names": ["銀髮精靈女俠"],
+			"spawned_npcs": [{
+				"name": "銀髮精靈女俠",
+				"race": "精靈",
+				"gender": "female",
+				"appearance_summary": "身披月白斗篷的銀髮精靈"
+			}]
+		}`,
+	})
+
+	ch, unsub, err := mem.Subscribe(ctx, "tavern-1")
+	if err != nil {
+		t.Fatalf("subscribe failed: %v", err)
+	}
+	defer unsub()
+
+	msgs, err := d.HandleUserMessage(director.WithUserSub(ctx, "user-creator-1"), "tavern-1", "u1", "旅人", "我們走到星光廣場，迎面遇見一位銀髮精靈女俠。")
+	if err != nil {
+		t.Fatalf("HandleUserMessage failed: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("expected paused turn with 0 AI messages before confirmation, got %d", len(msgs))
+	}
+
+	// Verify ZERO silent spawn happened
+	rcBefore := d.GetOrDefaultRoom("tavern-1")
+	if rcBefore.Scene.Location != "港邊酒館" {
+		t.Fatalf("expected scene to remain 港邊酒館 until confirmed, got %q", rcBefore.Scene.Location)
+	}
+	for _, n := range rcBefore.NPCs {
+		if strings.Contains(n.Name, "銀髮精靈") {
+			t.Fatalf("expected zero silent NPC auto-spawn, found %+v", n)
+		}
+	}
+
+	var conf *domain.CreationPromptConfirmation
+	timeout := time.After(400 * time.Millisecond)
+loop:
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "creation.prompt_required" && ev.CreationConfirmation != nil {
+				cp := *ev.CreationConfirmation
+				conf = &cp
+				break loop
+			}
+		case <-timeout:
+			break loop
+		}
+	}
+	if conf == nil {
+		t.Fatalf("expected creation.prompt_required WSEvent")
+	}
+	if len(conf.Steps) != 2 || conf.Steps[0] != "npc" || conf.Steps[1] != "scene" {
+		t.Fatalf("expected step sequence ['npc','scene'] (NPC first, Scene second), got %v", conf.Steps)
+	}
+	if len(conf.NPCDrafts) != 1 || conf.SceneDraft == nil {
+		t.Fatalf("expected both NPC draft and Scene draft, got npc=%d scene=%v", len(conf.NPCDrafts), conf.SceneDraft)
+	}
+
+	// Resolve Step 1 NPC + Step 2 Scene -> scene must be resolved FIRST so NPC binds to 星光廣場!
+	msgsAfter, err := d.ResolveCreationPrompt(director.WithUserSub(ctx, "user-creator-1"), "tavern-1", domain.CreationPromptResolution{
+		PendingID:   conf.PendingID,
+		CharacterID: conf.CharacterID,
+		NPCActions: []domain.NPCCreationAction{
+			{
+				DraftID:       conf.NPCDrafts[0].DraftID,
+				Action:        "create",
+				Race:          "精靈",
+				Gender:        "女",
+				Name:          "希爾瓦娜",
+				KnownByPlayer: domain.BoolPtr(false),
+				Description:   "身披月白斗篷的銀髮精靈",
+			},
+		},
+		SceneAction: &domain.SceneCreationAction{
+			DraftID:         conf.SceneDraft.DraftID,
+			Action:          "create",
+			LocationName:    "星光廣場",
+			ScaleTier:       "outpost_park",
+			MoveImmediately: domain.BoolPtr(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreationPrompt failed: %v", err)
+	}
+	if len(msgsAfter) == 0 {
+		t.Fatalf("expected narrator/NPC replies after resolving creation prompt")
+	}
+
+	rcAfter := d.GetOrDefaultRoom("tavern-1")
+	if rcAfter.Scene.Location != "星光廣場" {
+		t.Fatalf("expected scene moved to confirmed 星光廣場, got %q", rcAfter.Scene.Location)
+	}
+	var spawned *domain.NPC
+	for i := range rcAfter.NPCs {
+		if rcAfter.NPCs[i].IsDynamic && rcAfter.NPCs[i].Race == "精靈" {
+			spawned = &rcAfter.NPCs[i]
+		}
+	}
+	if spawned == nil {
+		t.Fatalf("expected confirmed NPC in room, got %+v", rcAfter.NPCs)
+	}
+	if spawned.HomeLocation != "星光廣場" && spawned.Location != "星光廣場" {
+		t.Fatalf("expected newly created NPC landed in confirmed destination scene 星光廣場, got home=%q loc=%q", spawned.HomeLocation, spawned.Location)
+	}
+
+	// Because KnownByPlayer was false, unknown viewer sees appearance callout, not true name 希爾瓦娜
+	proj := d.ProjectSidebarNPCs(ctx, rcAfter, rcAfter.Scene.StarTimestamp)
+	for _, p := range proj {
+		if p.ID == spawned.ID && p.Name == "希爾瓦娜" {
+			t.Fatalf("expected true name 希爾瓦娜 hidden when known_by_player=false, got sidebar name %q", p.Name)
+		}
+	}
+
+	// Creator vs non-creator edit enforcement & race/gender lock
+	if _, err := d.EditCreatorNPC(ctx, director.EditCreatorNPCRequest{
+		WorldID:           domain.DefaultWorldID,
+		NPCID:             spawned.ID,
+		UserSub:           "other-player-sub",
+		AppearanceSummary: "改成矮人鬍鬚",
+	}); err == nil {
+		t.Fatalf("expected non-creator edit to fail with forbidden")
+	}
+	if _, err := d.EditCreatorNPC(ctx, director.EditCreatorNPCRequest{
+		WorldID: domain.DefaultWorldID,
+		NPCID:   spawned.ID,
+		UserSub: "user-creator-1",
+		Race:    "矮人",
+	}); err == nil {
+		t.Fatalf("expected race edit to be locked and fail")
+	}
+	updatedDetail, err := d.EditCreatorNPC(ctx, director.EditCreatorNPCRequest{
+		WorldID:           domain.DefaultWorldID,
+		NPCID:             spawned.ID,
+		UserSub:           "user-creator-1",
+		AppearanceSummary: "改披星辰藍斗篷的銀髮精靈",
+		OutwardDemeanor:   "沉靜凝望夜空",
+	})
+	if err != nil {
+		t.Fatalf("creator edit failed: %v", err)
+	}
+	if !updatedDetail.CanEdit || !updatedDetail.RaceLocked || !updatedDetail.GenderLocked {
+		t.Fatalf("expected CanEdit=true & RaceLocked/GenderLocked=true, got %+v", updatedDetail)
+	}
+}
+
+func TestBOB59_DuplicateTrueNameRejectedAndKnownByPlayerViewerIsolation(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 10, Minute: 0}
+	for _, cid := range []string{"char-a", "char-b"} {
+		_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+			ID:                   cid,
+			WorldID:              domain.DefaultWorldID,
+			Name:                 cid,
+			StartingLocation:     "港邊酒館",
+			StartingStarTime:     &startTime,
+			CurrentStarTime:      &startTime,
+			CurrentStarTimestamp: startTime.ToTimestamp(),
+		})
+	}
+
+	created, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:           domain.DefaultWorldID,
+		RoomID:            "tavern-1",
+		CharacterID:       "char-a",
+		UserSub:           "sub-a",
+		EntityKind:        domain.NPCEntityKindSentient,
+		Race:              "人類",
+		Gender:            "男",
+		Name:              "卡恩・維拉",
+		AppearanceCallout: "左眉帶疤的灰衣劍士",
+		KnownByPlayer:     true,
+		Description:       "身材修長、左眉帶著舊疤的旅人",
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedNPC failed: %v", err)
+	}
+	if created.Name != "卡恩・維拉" || !created.KnownByViewer {
+		t.Fatalf("expected creator char-a to know 卡恩・維拉 immediately, got name=%q known=%v", created.Name, created.KnownByViewer)
+	}
+
+	// Stranger char-b MUST NOT see 卡恩・維拉; must only see appearance callout!
+	strangerView, err := d.GetNPCDetailForViewer(ctx, domain.DefaultWorldID, created.ID, "char-b", "sub-b", startTime.ToTimestamp(), "zh-TW")
+	if err != nil {
+		t.Fatalf("GetNPCDetailForViewer failed: %v", err)
+	}
+	if strangerView.KnownByViewer || strangerView.DisplayName == "卡恩・維拉" {
+		t.Fatalf("expected stranger char-b NOT to know true name, got known=%v display=%q", strangerView.KnownByViewer, strangerView.DisplayName)
+	}
+	if strangerView.CanEdit {
+		t.Fatalf("expected non-creator sub-b CanEdit=false")
+	}
+
+	// Full-world true name uniqueness: creating a 2nd NPC with 卡恩・維拉 must fail!
+	if _, err := d.CreateConfirmedNPC(ctx, director.ManualNPCCreationRequest{
+		WorldID:       domain.DefaultWorldID,
+		RoomID:        "tavern-1",
+		CharacterID:   "char-b",
+		UserSub:       "sub-b",
+		Race:          "人類",
+		Gender:        "男",
+		Name:          "卡恩・維拉",
+		KnownByPlayer: true,
+		Description:   "冒名頂替者",
+	}); err == nil {
+		t.Fatalf("expected full-world duplicate true name to fail")
+	}
+}
+
+func TestBOB59_MacroRegionFootprint6kmAndLandmarkFusion(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewMemoryMessageRepository()
+	mem := repository.NewMemoryCacheAndBroker()
+	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
+
+	startTime := domain.StarTime{Year: 1100, Month: 1, Day: 1, Hour: 10, Minute: 0}
+	_ = repo.SaveCharacterVisibility(ctx, domain.PlayerCharacterContext{
+		ID:                   "char-macro",
+		WorldID:              domain.DefaultWorldID,
+		Name:                 "探索者",
+		StartingLocation:     "港邊酒館",
+		StartingStarTime:     &startTime,
+		CurrentStarTime:      &startTime,
+		CurrentStarTimestamp: startTime.ToTimestamp(),
+	})
+
+	loc1, macro, err := d.CreateConfirmedLocation(ctx, director.ManualSceneCreationRequest{
+		WorldID:         domain.DefaultWorldID,
+		RoomID:          "tavern-1",
+		CharacterID:     "char-macro",
+		UserSub:         "sub-macro",
+		LocationName:    "幽霧森林",
+		ScaleTier:       "macro_domain",
+		MacroTerrain:    domain.MacroTerrainForest,
+		Description:     "終年被白霧籠罩的古林",
+		MoveImmediately: domain.BoolPtr(true),
+		StarTimestamp:   startTime.ToTimestamp(),
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedLocation macro failed: %v", err)
+	}
+	if macro == nil || (macro.MaxX-macro.MinX) != domain.DefaultMacroFootprintMeters || (macro.MaxY-macro.MinY) != domain.DefaultMacroFootprintMeters {
+		t.Fatalf("expected 6kmx6km (6000m) macro footprint, got %+v", macro)
+	}
+	if loc1 == nil || !macro.Contains2D(loc1.CenterX, loc1.CenterY) {
+		t.Fatalf("expected first outskirts sector placed inside macro footprint, loc=%+v macro=%+v", loc1, macro)
+	}
+
+	// Next, while standing in macro outskirts, create "森林裡的小湖" -> should fuse into 「...・林間小湖」 inside the same macro region!
+	loc2, _, err := d.CreateConfirmedLocation(ctx, director.ManualSceneCreationRequest{
+		WorldID:         domain.DefaultWorldID,
+		RoomID:          "tavern-1",
+		CharacterID:     "char-macro",
+		UserSub:         "sub-macro",
+		LocationName:    "小湖",
+		ScaleTier:       "outpost_park",
+		Description:     "藏在林間的小湖",
+		MoveImmediately: domain.BoolPtr(true),
+		StarTimestamp:   startTime.ToTimestamp() + 5,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfirmedLocation lake fusion failed: %v", err)
+	}
+	if !strings.Contains(loc2.Name, "林間小湖") || !macro.Contains2D(loc2.CenterX, loc2.CenterY) {
+		t.Fatalf("expected fused landmark name containing 林間小湖 inside macro domain, got %q (%d,%d)", loc2.Name, loc2.CenterX, loc2.CenterY)
+	}
+
+	regions := d.ListMacroRegionsForMap(ctx, domain.DefaultWorldID, startTime.ToTimestamp()+10)
+	if len(regions) == 0 {
+		t.Fatalf("expected macro regions returned for map overlay")
+	}
+}

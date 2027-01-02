@@ -483,9 +483,12 @@ func TestBOB58_CrossLocationHistoryIsolationAndStrangerVsAcquaintancePrompt(t *t
 			StarTimestamp: tSpawn.ToTimestamp(),
 		},
 	})
+	chAcq, unsubAcq, _ := memB2.Subscribe(ctx, "room-iso-acq-live")
+	defer unsubAcq()
 	if _, err := d2.HandleUserMessageWithLocale(ctx, "room-iso-acq-live", "u1", "Meg", charID, nil, "造箭場裡那位剛停下工作的裸身女子其實是馬拉的徒弟，我走過去問她知不知道馬拉去哪了。", "zh-TW"); err != nil {
 		t.Fatalf("HandleUserMessageWithLocale failed: %v", err)
 	}
+	confirmCreationPromptsFromStream(t, d2, chAcq, "room-iso-acq-live")
 	d2.WaitBackgroundTasks()
 
 	if !strings.Contains(capturedAcqPrompt, "Known Absent Acquaintance") || !strings.Contains(capturedAcqPrompt, "馬拉是她的師父") {

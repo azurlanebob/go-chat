@@ -14,7 +14,7 @@ import (
 
 const locationSelectCols = `
 		id, world_id, COALESCE(region_id, ''), canonical_name, name,
-		COALESCE(subtitle, ''), subtitle_translations, translations, aliases,
+		COALESCE(subtitle, ''), subtitle_translations, translations, aliases, COALESCE(description, ''),
 		security_level, traffic_level, environment_type,
 		COALESCE(location_kind, 'landmark'), COALESCE(building_size, ''),
 		COALESCE(construction_start_star_timestamp, 0), COALESCE(built_at_star_timestamp, 0),
@@ -25,7 +25,7 @@ const locationSelectCols = `
 		COALESCE(min_z, -10), COALESCE(max_z, 30),
 		COALESCE(chunk_x, 0), COALESCE(chunk_y, 0),
 		default_status, COALESCE(visual_seed, 0), COALESCE(visual_seed_prompt, ''),
-		is_dynamic, created_star_timestamp`
+		is_dynamic, COALESCE(created_by_user_sub, ''), COALESCE(created_by_character_id, ''), created_star_timestamp`
 
 func (r *TiDBMessageRepository) ResolveOrCreateLocation(ctx context.Context, worldID, locationName, regionID string, starTs int64, wp *domain.WorldPack) (*domain.Location, error) {
 	if worldID == "" {
@@ -196,19 +196,19 @@ func (r *TiDBMessageRepository) CreateSpatialLocation(ctx context.Context, loc d
 
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO locations (
-			id, world_id, region_id, canonical_name, name, subtitle, subtitle_translations, translations, aliases,
+			id, world_id, region_id, canonical_name, name, subtitle, subtitle_translations, translations, aliases, description,
 			security_level, traffic_level, environment_type, location_kind, building_size,
 			construction_start_star_timestamp, built_at_star_timestamp, map_icon,
 			center_x, center_y, center_z, min_x, max_x, min_y, max_y, min_z, max_z, chunk_x, chunk_y,
-			default_status, visual_seed, visual_seed_prompt, is_dynamic, created_star_timestamp, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			default_status, visual_seed, visual_seed_prompt, is_dynamic, created_by_user_sub, created_by_character_id, created_star_timestamp, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, loc.ID, loc.WorldID, nullableStr(loc.RegionID), fallbackStrRepo(loc.CanonicalName, loc.Name), loc.Name,
-		nullableStr(loc.Subtitle), nullableBytes(subTrJSON), trJSON, aliasJSON,
+		nullableStr(loc.Subtitle), nullableBytes(subTrJSON), trJSON, aliasJSON, nullableStr(loc.Description),
 		fallbackStrRepo(loc.SecurityLevel, domain.SecurityNormal), fallbackStrRepo(loc.TrafficLevel, domain.TrafficMedium),
 		fallbackStrRepo(loc.EnvironmentType, domain.EnvOutdoorMild), fallbackStrRepo(loc.LocationKind, domain.LocationKindLandmark),
 		nullableStr(loc.BuildingSize), loc.ConstructionStartStarTimestamp, loc.BuiltAtStarTimestamp, nullableStr(loc.MapIcon),
 		loc.CenterX, loc.CenterY, loc.CenterZ, loc.MinX, loc.MaxX, loc.MinY, loc.MaxY, loc.MinZ, loc.MaxZ, loc.ChunkX, loc.ChunkY,
-		loc.DefaultStatus, loc.VisualSeed, nullableStr(loc.VisualSeedPrompt), loc.IsDynamic, loc.CreatedStarTimestamp, now, now)
+		loc.DefaultStatus, loc.VisualSeed, nullableStr(loc.VisualSeedPrompt), loc.IsDynamic, nullableStr(loc.CreatedByUserSub), nullableStr(loc.CreatedByCharacterID), loc.CreatedStarTimestamp, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +657,7 @@ func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID strin
 		worldID = domain.DefaultWorldID
 	}
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, world_id, COALESCE(canonical_name, ''), name, translations, COALESCE(race, ''),
+		SELECT id, world_id, COALESCE(canonical_name, ''), name, translations, aliases, COALESCE(race, ''),
 		       COALESCE(gender, ''), COALESCE(body_type, ''), COALESCE(size_tier, 'medium'),
 		       COALESCE(base_allure, 0), COALESCE(base_presence, 0), COALESCE(base_threat, 0),
 		       COALESCE(entity_kind, 'sentient'), COALESCE(can_speak, 1),
@@ -668,7 +668,8 @@ func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID strin
 		       COALESCE(life_goal, ''), COALESCE(current_activity, ''), COALESCE(short_term_goal, ''), COALESCE(activity_state, ''), personality_profile, COALESCE(surface_persona, ''),
 		       anomalies, COALESCE(mobility, 'anchored'), COALESCE(companion_tier, ''), COALESCE(companion_purpose, ''), active_time_slots, COALESCE(active_until_star_timestamp, 0),
 		       COALESCE(home_location, ''), COALESCE(appearance_summary, ''),
-		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, '')
+		       COALESCE(appearance_seed_prompt, ''), COALESCE(visual_seed, 0), is_dynamic, COALESCE(spawned_room_id, ''),
+		       COALESCE(created_by_user_sub, ''), COALESCE(created_by_character_id, '')
 		FROM npcs
 		WHERE world_id = ?
 		ORDER BY is_dynamic ASC, id ASC
@@ -685,6 +686,7 @@ func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID strin
 			npc             domain.NPC
 			canSpeakFlag    bool
 			translationsRaw []byte
+			aliasesRaw      []byte
 			timeSlotsRaw    []byte
 			profileRaw      []byte
 			anomaliesRaw    []byte
@@ -693,7 +695,7 @@ func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID strin
 			baseThreat      int
 		)
 		if err := rows.Scan(
-			&npc.ID, &npc.WorldID, &npc.CanonicalName, &npc.Name, &translationsRaw, &npc.Race,
+			&npc.ID, &npc.WorldID, &npc.CanonicalName, &npc.Name, &translationsRaw, &aliasesRaw, &npc.Race,
 			&npc.Gender, &npc.BodyType, &npc.SizeTier,
 			&baseAllure, &basePresence, &baseThreat,
 			&npc.EntityKind, &canSpeakFlag,
@@ -705,8 +707,15 @@ func (r *TiDBMessageRepository) ListWorldNPCs(ctx context.Context, worldID strin
 			&anomaliesRaw, &npc.Mobility, &npc.CompanionTier, &npc.CompanionPurpose, &timeSlotsRaw, &npc.ActiveUntilStarTimestamp,
 			&npc.HomeLocation, &npc.AppearanceSummary,
 			&npc.AppearanceSeedPrompt, &npc.VisualSeed, &npc.IsDynamic, &npc.SpawnedRoomID,
+			&npc.CreatedByUserSub, &npc.CreatedByCharacterID,
 		); err != nil {
 			return nil, err
+		}
+		if len(aliasesRaw) > 0 {
+			var al []string
+			if json.Unmarshal(aliasesRaw, &al) == nil && len(al) > 0 {
+				npc.Aliases = al
+			}
 		}
 		if npc.EffectiveEntityKind() == domain.NPCEntityKindCreature {
 			canSpeakFlag = false
@@ -1086,7 +1095,7 @@ func scanLocationRow(scanner interface{ Scan(dest ...any) error }) (domain.Locat
 	)
 	if err := scanner.Scan(
 		&loc.ID, &loc.WorldID, &loc.RegionID, &loc.CanonicalName, &loc.Name,
-		&loc.Subtitle, &subTrRaw, &trRaw, &aliasRaw,
+		&loc.Subtitle, &subTrRaw, &trRaw, &aliasRaw, &loc.Description,
 		&loc.SecurityLevel, &loc.TrafficLevel, &loc.EnvironmentType,
 		&loc.LocationKind, &loc.BuildingSize,
 		&loc.ConstructionStartStarTimestamp, &loc.BuiltAtStarTimestamp,
@@ -1094,7 +1103,8 @@ func scanLocationRow(scanner interface{ Scan(dest ...any) error }) (domain.Locat
 		&loc.CenterX, &loc.CenterY, &loc.CenterZ,
 		&loc.MinX, &loc.MaxX, &loc.MinY, &loc.MaxY, &loc.MinZ, &loc.MaxZ,
 		&loc.ChunkX, &loc.ChunkY,
-		&loc.DefaultStatus, &loc.VisualSeed, &loc.VisualSeedPrompt, &loc.IsDynamic, &loc.CreatedStarTimestamp,
+		&loc.DefaultStatus, &loc.VisualSeed, &loc.VisualSeedPrompt, &loc.IsDynamic,
+		&loc.CreatedByUserSub, &loc.CreatedByCharacterID, &loc.CreatedStarTimestamp,
 	); err != nil {
 		return domain.Location{}, err
 	}

@@ -79,6 +79,14 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/locations/{locationId}/state", h.handleGetLocationState)
 	mux.HandleFunc("GET /v1/worlds/{worldId}/map", h.handleGetWorldMap)
 	mux.HandleFunc("POST /v1/worlds/{worldId}/travel-estimate", h.handleEstimateTravel)
+	mux.HandleFunc("POST /v1/worlds/{worldId}/npcs/preview", h.handlePreviewNPCCreation)
+	mux.HandleFunc("POST /v1/worlds/{worldId}/npcs", h.handleCreateConfirmedNPC)
+	mux.HandleFunc("GET /v1/worlds/{worldId}/npcs/{npcId}/detail", h.handleGetNPCDetail)
+	mux.HandleFunc("PATCH /v1/worlds/{worldId}/npcs/{npcId}", h.handleEditCreatorNPC)
+	mux.HandleFunc("POST /v1/worlds/{worldId}/locations/preview", h.handlePreviewLocationCreation)
+	mux.HandleFunc("POST /v1/worlds/{worldId}/locations", h.handleCreateConfirmedLocation)
+	mux.HandleFunc("GET /v1/worlds/{worldId}/locations/{locationId}/detail", h.handleGetLocationDetail)
+	mux.HandleFunc("PATCH /v1/worlds/{worldId}/locations/{locationId}", h.handleEditCreatorLocation)
 	mux.HandleFunc("GET /ws/{roomId}", h.handleWebSocket)
 	return corsMiddleware(otelHTTPMiddleware(mux))
 }
@@ -127,7 +135,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
 		}
 		if r.Method == http.MethodOptions {
@@ -651,13 +659,18 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if initViewerTs <= 0 {
 		initViewerTs = sceneCopy.StarTimestamp
 	}
+	connSub := ""
+	if authClaims != nil {
+		connSub = authClaims.Sub
+	}
+	initNPCs := h.director.FilterNPCsCanEditForUser(ctx, rc.WorldID, h.director.ProjectSidebarNPCs(ctx, rc, initViewerTs), connSub)
 	_ = conn.WriteJSON(domain.WSEvent{
 		Type:            "scene.snapshot",
 		RoomID:          roomID,
 		Locale:          initialLocale,
 		CharacterID:     connCharID,
 		Scene:           func() *domain.SceneSnapshot { s := h.director.HydrateSceneForViewer(ctx, sceneCopy, initViewerTs, initialLocale); return &s }(),
-		NPCs:            h.director.ProjectSidebarNPCs(ctx, rc, initViewerTs),
+		NPCs:            initNPCs,
 		LocationHistory: append([]string(nil), rc.LocationHistory...),
 		LLM:             h.director.LLMStatus(),
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -683,6 +696,13 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			filtered, send := filterCausalityWSEvent(ctx, h.director, evt, viewerTs, getConnLocale())
 			if !send {
 				continue
+			}
+			if (filtered.Type == "scene.snapshot" || filtered.Type == "scene.updated") && len(filtered.NPCs) > 0 {
+				wID := worldID
+				if filtered.Scene != nil && filtered.Scene.WorldID != "" {
+					wID = filtered.Scene.WorldID
+				}
+				filtered.NPCs = h.director.FilterNPCsCanEditForUser(ctx, wID, filtered.NPCs, connSub)
 			}
 			localized, send := localizeWSEvent(filtered, getConnLocale())
 			if !send {
@@ -777,6 +797,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				// abort in-flight narration; reconnected clients receive events via Redis Pub/Sub.
 				turnCtx, turnCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 				defer turnCancel()
+				turnCtx = director.WithUserSub(turnCtx, evt.SenderID)
 				if _, err := h.director.HandleUserMessageWithComposite(turnCtx, roomID, evt.SenderID, evt.SenderName, evt.CharacterID, evt.VisibilityProfile, evt.Content, msgLocale, evt.Scene, evt.Segments, evt.SilentMode); err != nil && h.logger != nil {
 					if errors.Is(err, director.ErrTurnInProgress) {
 						h.logger.Warn("ws.user_message_ignored_turn_in_progress", "room_id", roomID, "character_id", evt.CharacterID)
@@ -809,11 +830,26 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if evt.TimeConfirmation == nil {
 					return
 				}
-				if _, err := h.director.ConfirmTimeAdvance(ctx, roomID, *evt.TimeConfirmation); err != nil && h.logger != nil {
+				confirmCtx := director.WithUserSub(ctx, evt.SenderID)
+				if _, err := h.director.ConfirmTimeAdvance(confirmCtx, roomID, *evt.TimeConfirmation); err != nil && h.logger != nil {
 					if errors.Is(err, director.ErrTurnInProgress) {
 						h.logger.Warn("ws.confirm_time_advance_ignored_turn_in_progress", "room_id", roomID)
 					} else {
 						h.logger.Error("ws.confirm_time_advance_failed", "room_id", roomID, "error", err.Error())
+					}
+				}
+			case "creation.prompt.resolve":
+				if evt.CreationResolution == nil {
+					return
+				}
+				turnCtx, turnCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer turnCancel()
+				turnCtx = director.WithUserSub(turnCtx, evt.SenderID)
+				if _, err := h.director.ResolveCreationPrompt(turnCtx, roomID, *evt.CreationResolution); err != nil && h.logger != nil {
+					if errors.Is(err, director.ErrTurnInProgress) {
+						h.logger.Warn("ws.resolve_creation_prompt_ignored_turn_in_progress", "room_id", roomID)
+					} else {
+						h.logger.Error("ws.resolve_creation_prompt_failed", "room_id", roomID, "error", err.Error())
 					}
 				}
 			}
@@ -1044,15 +1080,21 @@ func (h *Handler) handleGetWorldMap(w http.ResponseWriter, r *http.Request) {
 	if locations == nil {
 		locations = []director.WorldMapLocationEntry{}
 	}
+	regions := h.director.ListMacroRegionsForMap(r.Context(), worldID, asOfTs)
+	if regions == nil {
+		regions = []domain.MacroRegionFootprint{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"locations": locations,
+			"regions":   regions,
 		},
 		"meta": map[string]any{
 			"world_id":             worldID,
 			"as_of_star_timestamp": asOfTs,
 			"locale":               locale,
 			"total_locations":      len(locations),
+			"total_regions":        len(regions),
 		},
 	})
 }
@@ -1099,6 +1141,282 @@ func (h *Handler) handleEstimateTravel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": res})
+}
+
+func (h *Handler) resolveViewerAuthUserSub(w http.ResponseWriter, r *http.Request, charID string) (string, bool) {
+	if h.authVerifier != nil && h.authVerifier.Configured() {
+		claims, authErr := h.authVerifier.AuthenticateRequest(r)
+		if authErr != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"message": "Authentication required.",
+				"code":    "UNAUTHENTICATED",
+			})
+			return "", false
+		}
+		if charID != "" && !h.director.VerifyCharacterOwner(r.Context(), charID, claims.Sub) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"message": "Character ownership mismatch.",
+				"code":    "CHARACTER_FORBIDDEN",
+			})
+			return "", false
+		}
+		return claims.Sub, true
+	}
+	return strings.TrimSpace(r.Header.Get("X-User-Sub")), true
+}
+
+func (h *Handler) handlePreviewNPCCreation(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	var req director.ManualNPCCreationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	res, err := h.director.PreviewNPCCreation(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
+}
+
+func (h *Handler) handleCreateConfirmedNPC(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	var req director.ManualNPCCreationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	npc, err := h.director.CreateConfirmedNPC(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, director.ErrOutOfWorldCreation):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error(), "code": "OUT_OF_WORLD_CONCEPT"})
+		case errors.Is(err, director.ErrDuplicateTrueName):
+			writeJSON(w, http.StatusConflict, map[string]string{"message": err.Error(), "code": "DUPLICATE_NPC_TRUE_NAME"})
+		default:
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": npc})
+}
+
+func (h *Handler) handleGetNPCDetail(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	npcID := strings.TrimSpace(r.PathValue("npcId"))
+	charID := strings.TrimSpace(r.URL.Query().Get("character_id"))
+	locale := domain.NormalizeLocale(r.URL.Query().Get("locale"))
+	if r.URL.Query().Get("locale") == "" {
+		locale = domain.DefaultLocale
+	}
+	var asOfTs int64
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		if parsed, err := strconv.ParseInt(rawTs, 10, 64); err == nil && parsed >= 0 {
+			asOfTs = parsed
+		}
+	}
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, charID)
+	if !ok {
+		return
+	}
+	view, err := h.director.GetNPCDetailForViewer(r.Context(), worldID, npcID, charID, userSub, asOfTs, locale)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if view == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"message": "NPC not found.", "code": "NPC_NOT_FOUND"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": view})
+}
+
+func (h *Handler) handleEditCreatorNPC(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	npcID := strings.TrimSpace(r.PathValue("npcId"))
+	var req director.EditCreatorNPCRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	req.NPCID = npcID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	view, err := h.director.EditCreatorNPC(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, director.ErrCreationForbidden):
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": err.Error(), "code": "CREATION_FORBIDDEN"})
+		case errors.Is(err, director.ErrImmutableCreationAttr):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error(), "code": "IMMUTABLE_ATTRIBUTE"})
+		case errors.Is(err, director.ErrOutOfWorldCreation):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error(), "code": "OUT_OF_WORLD_CONCEPT"})
+		default:
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": view})
+}
+
+func (h *Handler) handlePreviewLocationCreation(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	var req director.ManualSceneCreationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	res, err := h.director.PreviewSceneCreation(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
+}
+
+func (h *Handler) handleCreateConfirmedLocation(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	var req director.ManualSceneCreationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	loc, macroReg, err := h.director.CreateConfirmedLocation(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, director.ErrOutOfWorldCreation) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error(), "code": "OUT_OF_WORLD_CONCEPT"})
+			return
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"data": map[string]any{
+			"location":     loc,
+			"macro_region": macroReg,
+		},
+	})
+}
+
+func (h *Handler) handleGetLocationDetail(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	locID := strings.TrimSpace(r.PathValue("locationId"))
+	charID := strings.TrimSpace(r.URL.Query().Get("character_id"))
+	locale := domain.NormalizeLocale(r.URL.Query().Get("locale"))
+	if r.URL.Query().Get("locale") == "" {
+		locale = domain.DefaultLocale
+	}
+	var asOfTs int64
+	if rawTs := r.URL.Query().Get("as_of_star_timestamp"); rawTs != "" {
+		if parsed, err := strconv.ParseInt(rawTs, 10, 64); err == nil && parsed >= 0 {
+			asOfTs = parsed
+		}
+	}
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, charID)
+	if !ok {
+		return
+	}
+	view, err := h.director.GetLocationDetailForViewer(r.Context(), worldID, locID, userSub, asOfTs, locale)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal server error"})
+		return
+	}
+	if view == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"message": "Location not found.", "code": "LOCATION_NOT_FOUND"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": view})
+}
+
+func (h *Handler) handleEditCreatorLocation(w http.ResponseWriter, r *http.Request) {
+	if h.director == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "director unavailable"})
+		return
+	}
+	worldID := strings.TrimSpace(r.PathValue("worldId"))
+	locID := strings.TrimSpace(r.PathValue("locationId"))
+	var req director.EditCreatorLocationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "invalid JSON payload"})
+		return
+	}
+	req.WorldID = worldID
+	req.LocationID = locID
+	userSub, ok := h.resolveViewerAuthUserSub(w, r, req.CharacterID)
+	if !ok {
+		return
+	}
+	req.UserSub = userSub
+	view, err := h.director.EditCreatorLocation(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, director.ErrCreationForbidden):
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": err.Error(), "code": "CREATION_FORBIDDEN"})
+		case errors.Is(err, director.ErrOutOfWorldCreation):
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error(), "code": "OUT_OF_WORLD_CONCEPT"})
+		default:
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": view})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

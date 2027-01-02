@@ -187,6 +187,7 @@ func TestSequentialAvatarQueueMultiSpawnAndLazyBackfill(t *testing.T) {
 	if _, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我看到角落坐著銀髮女精靈，吧台旁還有個獨眼矮人鐵匠。"); err != nil {
 		t.Fatalf("round 1 failed: %v", err)
 	}
+	confirmCreationPromptsFromStream(t, d, ch, "tavern-1")
 	d.WaitBackgroundTasks()
 
 	if gen.maxConcurrent != 1 {
@@ -311,9 +312,12 @@ func TestAvatarFailedGenerationRefundsDailyQuota(t *testing.T) {
 		}`,
 	})
 
+	chFail, unsubFail, _ := mem.Subscribe(context.Background(), "tavern-1")
+	defer unsubFail()
 	if _, err := d.HandleUserMessage(context.Background(), "tavern-1", "u1", "無名旅人", "我看向吧台旁的精靈少女。"); err != nil {
 		t.Fatalf("round 1 failed: %v", err)
 	}
+	confirmCreationPromptsFromStream(t, d, chFail, "tavern-1")
 	d.WaitBackgroundTasks()
 
 	if gen.calls.Load() != 1 {
@@ -404,6 +408,8 @@ func TestResolveSpawnedNPCPhysicalInfersGenderWhenEmptyAndCoopSpawnPopulatesGend
 	mem := repository.NewMemoryCacheAndBroker()
 	d := director.NewSceneDirector(repo, mem, mem, &spyNarratorStreamer{}, 3, nil)
 	rc := d.GetOrDefaultRoomForWorldAndCharacter("tavern-coop-gender", wp.ID, "char-1")
+	chCoop, unsubCoop, _ := mem.Subscribe(context.Background(), rc.RoomID)
+	defer unsubCoop()
 	_, err := d.HandleUserMessageWithComposite(
 		context.Background(),
 		rc.RoomID,
@@ -422,6 +428,7 @@ func TestResolveSpawnedNPCPhysicalInfersGenderWhenEmptyAndCoopSpawnPopulatesGend
 	if err != nil {
 		t.Fatalf("HandleUserMessageWithComposite failed: %v", err)
 	}
+	confirmCreationPromptsFromStream(t, d, chCoop, rc.RoomID)
 	updatedRC := d.GetOrDefaultRoomForWorldAndCharacter(rc.RoomID, wp.ID, "char-1")
 	var found *domain.NPC
 	for i := range updatedRC.NPCs {
